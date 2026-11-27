@@ -9,7 +9,8 @@
     "empty": "フォルダーがまだありません。+Fをクリックして作成してください。",
     "refresh": "更新",
     "sortAlphabetically": "アルファベット順に並べ替え",
-    "sharedFolder": "共有"
+    "sharedFolder": "共有",
+    "movedNotShown": "移動しましたが、セッション一覧を再読み込みできなかったため、以前の位置のまま表示されています。「更新」で現在の位置を表示します。"
   },
   "contextMenu": {
     "newSession": "新規セッション",

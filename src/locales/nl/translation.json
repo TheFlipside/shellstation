@@ -9,7 +9,8 @@
     "empty": "Nog geen mappen. Klik op +F om er een aan te maken.",
     "refresh": "Vernieuwen",
     "sortAlphabetically": "Alfabetisch sorteren",
-    "sharedFolder": "Gedeeld"
+    "sharedFolder": "Gedeeld",
+    "movedNotShown": "Verplaatst, maar de sessielijst kon niet opnieuw worden gelezen en toont nog de oude plek. ‘Vernieuwen’ toont waar het nu staat."
   },
   "contextMenu": {
     "newSession": "Nieuwe sessie",

@@ -141,6 +141,12 @@ export function SearchResults({
   const { selectedItemId, selectItem } = useSessionStore();
   const byId = useMemo(() => new Map(folders.map((f) => [f.id, f])), [folders]);
   const foundIds = useMemo(() => new Set(foundFolders.map((f) => f.id)), [foundFolders]);
+  // What the tree of each found folder is told, the same object from one
+  // render to the next, so that the tree is not rendered again for nothing.
+  const resultOf = useMemo(
+    () => new Map(foundFolders.map((f) => [f.id, { of: f.id, found: foundIds }])),
+    [foundFolders, foundIds],
+  );
 
   return (
     <>
@@ -206,7 +212,7 @@ export function SearchResults({
                 index={index}
                 onContextMenu={onContextMenu}
                 onSessionDoubleClick={onSessionDoubleClick}
-                result={{ of: folder.id, found: foundIds }}
+                result={resultOf.get(folder.id) ?? { of: folder.id, found: foundIds }}
               />
             )}
           </div>

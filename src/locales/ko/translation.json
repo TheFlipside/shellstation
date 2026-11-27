@@ -9,7 +9,8 @@
     "empty": "폴더가 없습니다. +F를 클릭하여 만드세요.",
     "refresh": "새로고침",
     "sortAlphabetically": "알파벳순 정렬",
-    "sharedFolder": "공유"
+    "sharedFolder": "공유",
+    "movedNotShown": "이동했지만 세션 목록을 다시 읽지 못해 이전 위치가 그대로 표시됩니다. '새로고침'을 누르면 현재 위치가 표시됩니다."
   },
   "contextMenu": {
     "newSession": "새 세션",

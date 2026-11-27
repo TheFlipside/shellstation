@@ -89,11 +89,25 @@ function layOut(under: Element): void {
   vi.spyOn(document, "elementFromPoint").mockReturnValue(under);
 }
 
+/** Where the pointer last moved, which is where a release lets go. */
+let lastAt = { clientX: 0, clientY: 0 };
+
+/** A move of the pointer, with the primary button held unless said otherwise. */
+function heldMove(init: {
+  clientX: number;
+  clientY: number;
+  isPrimary?: boolean;
+  buttons?: number;
+}): void {
+  lastAt = { clientX: init.clientX, clientY: init.clientY };
+  fireEvent.pointerMove(document, { isPrimary: true, buttons: 1, ...init });
+}
+
 /** The pointer over a button, `ratio` of the way across it. */
 function moveOver(name: Name, ratio: number): void {
   layOut(button(name));
   const left = 100 + NAMES.indexOf(name) * 44;
-  fireEvent.pointerMove(document, {
+  heldMove({
     isPrimary: true,
     clientX: left + 40 * ratio,
     clientY: TOP + 10,
@@ -109,7 +123,7 @@ function pickUp(name: Name): void {
     clientX: left + 20,
     clientY: TOP + 10,
   });
-  fireEvent.pointerMove(document, { isPrimary: true, clientX: left + 20, clientY: TOP + 30 });
+  heldMove({ isPrimary: true, clientX: left + 20, clientY: TOP + 30 });
 }
 
 /**
@@ -117,7 +131,7 @@ function pickUp(name: Name): void {
  * a browser when it is over the same button.
  */
 function release(pressed: Name): void {
-  fireEvent.pointerUp(document, { isPrimary: true, clientX: 0, clientY: TOP });
+  fireEvent.pointerUp(document, { isPrimary: true, ...lastAt });
   fireEvent.click(button(pressed));
 }
 
@@ -125,6 +139,7 @@ let terminalInput: HTMLTextAreaElement;
 const fakeTerm = { scrollToBottom: vi.fn() } as unknown as XTerm;
 
 beforeEach(() => {
+  lastAt = { clientX: 0, clientY: 0 };
   vi.clearAllMocks();
   useSettingsStore.setState({ commandButtons: [] });
   for (const name of NAMES) {
@@ -194,7 +209,7 @@ describe("CommandBar drag", () => {
       clientX: 160,
       clientY: 110,
     });
-    fireEvent.pointerMove(document, { isPrimary: true, clientX: 162, clientY: 112 });
+    heldMove({ isPrimary: true, clientX: 162, clientY: 112 });
     expect(preview()).toBeNull();
     release("two");
     expect(order()).toEqual(["one", "two", "three"]);
@@ -211,7 +226,7 @@ describe("CommandBar drag", () => {
       clientX: 120,
       clientY: 110,
     });
-    fireEvent.pointerMove(document, { isPrimary: true, clientX: 120, clientY: 140 });
+    heldMove({ isPrimary: true, clientX: 120, clientY: 140 });
     expect(preview()).toBeNull();
     moveOver("three", 0.75);
     expect(marks()).toEqual([]);
@@ -237,7 +252,7 @@ describe("CommandBar drag", () => {
     moveOver("three", 0.75);
     expect(marks()).toEqual(["after three"]);
     layOut(document.body);
-    fireEvent.pointerMove(document, { isPrimary: true, clientX: 500, clientY: 500 });
+    heldMove({ isPrimary: true, clientX: 500, clientY: 500 });
     expect(marks()).toEqual([]);
     release("one");
     expect(order()).toEqual(["one", "two", "three"]);
@@ -254,6 +269,50 @@ describe("CommandBar drag", () => {
     expect(order()).toEqual(["one", "two", "three"]);
   });
 
+  it("drops where the button is let go, not where the pointer last moved", () => {
+    render(<CommandBar uiScale={100} />);
+    pickUp("one");
+    moveOver("three", 0.25);
+    expect(marks()).toEqual(["before three"]);
+    // Lifted over the right half of "three" without a move there.
+    fireEvent.pointerUp(document, {
+      isPrimary: true,
+      clientX: 100 + 2 * 44 + 30,
+      clientY: TOP + 10,
+    });
+    fireEvent.click(button("one"));
+    expect(order()).toEqual(["two", "three", "one"]);
+  });
+
+  it("drops nothing after a release the window did not hear of, and picks up again", () => {
+    render(<CommandBar uiScale={100} />);
+    pickUp("one");
+    moveOver("three", 0.75);
+    expect(marks()).toEqual(["after three"]);
+    // Let go outside the window: the pointer comes back with the button up.
+    heldMove({ clientX: 150, clientY: TOP + 10, buttons: 0 });
+    expect(marks()).toEqual([]);
+    expect(preview()).toBeNull();
+    release("one");
+    expect(order()).toEqual(["one", "two", "three"]);
+
+    pickUp("one");
+    moveOver("three", 0.75);
+    release("one");
+    expect(order()).toEqual(["two", "three", "one"]);
+  });
+
+  it("opens no context menu while a button is held", () => {
+    render(<CommandBar uiScale={100} />);
+    pickUp("one");
+    moveOver("three", 0.75);
+    expect(fireEvent.contextMenu(button("two"), { clientX: 150, clientY: TOP + 10 })).toBe(false);
+    expect(screen.queryByText("commandBar.moveLeft")).toBeNull();
+    expect(marks()).toEqual(["after three"]);
+    release("one");
+    expect(order()).toEqual(["two", "three", "one"]);
+  });
+
   it("dims the dragged button and shows its preview, and leaves no tooltip meanwhile", () => {
     render(<CommandBar uiScale={125} />);
     expect(button("two").title).toBe("two\\n");
@@ -265,7 +324,7 @@ describe("CommandBar drag", () => {
     // Beside the pointer, and at the bar's scale. Until the pointer moves
     // again it is beside the press, 20 px from where the drag began.
     expect(preview()?.style.transform).toBe("translate(132px, 126px) scale(1.25)");
-    fireEvent.pointerMove(document, { isPrimary: true, clientX: 300, clientY: 50 });
+    heldMove({ isPrimary: true, clientX: 300, clientY: 50 });
     expect(preview()?.style.transform).toBe("translate(312px, 66px) scale(1.25)");
     release("one");
     expect(preview()).toBeNull();
@@ -330,11 +389,11 @@ describe("CommandBar drag", () => {
     });
     // The dialog opens between the press and the first move.
     render(<ConfirmDialog message="prompt" onConfirm={vi.fn()} onCancel={vi.fn()} />);
-    fireEvent.pointerMove(document, { isPrimary: true, clientX: 120, clientY: 140 });
+    heldMove({ isPrimary: true, clientX: 120, clientY: 140 });
     expect(preview()).toBeNull();
     moveOver("three", 0.75);
     expect(marks()).toEqual([]);
-    fireEvent.pointerUp(document, { isPrimary: true, clientX: 0, clientY: TOP });
+    fireEvent.pointerUp(document, { isPrimary: true, ...lastAt });
     expect(order()).toEqual(["one", "two", "three"]);
   });
 });

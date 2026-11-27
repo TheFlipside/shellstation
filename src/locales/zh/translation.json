@@ -9,7 +9,8 @@
     "empty": "还没有文件夹。点击 +F 创建一个。",
     "refresh": "刷新",
     "sortAlphabetically": "按字母顺序排列",
-    "sharedFolder": "共享"
+    "sharedFolder": "共享",
+    "movedNotShown": "已移动，但无法重新读取会话列表，列表仍显示原来的位置。点击“刷新”可显示当前位置。"
   },
   "contextMenu": {
     "newSession": "新建会话",

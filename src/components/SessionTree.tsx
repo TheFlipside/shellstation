@@ -1,5 +1,6 @@
-import React, { createContext, useContext } from "react";
+import React, { createContext, memo, useContext } from "react";
 import { useDraggable } from "@dnd-kit/core";
+import { createStore, useStore, type StoreApi } from "zustand";
 import type { Folder, Session } from "../stores/sessionStore";
 import { useSessionStore } from "../stores/sessionStore";
 import type { DragItem, DropMark } from "../treeDrop";
@@ -129,8 +130,8 @@ export function dndIdIn(resultOf: string | undefined, dndId: string): string {
  * picked up, and dims and marks none.
  *
  * The dragged row is the sidebar's to say, not the library's: the sidebar
- * ends a drag when a dialog opens, while the library has it going until the
- * button is let go.
+ * ends a drag when a dialog opens or a release was missed, and has the
+ * library end its own after that.
  */
 export interface TreeDrag {
   canDrag: (item: DragItem) => boolean;
@@ -145,7 +146,43 @@ function isDragged(drag: TreeDrag, type: DragItem["type"], id: string): boolean 
   return drag.dragged?.type === type && drag.dragged.id === id;
 }
 
-export const TreeDragContext = createContext<TreeDrag>(ANY_ROW);
+/**
+ * The sidebar's `TreeDrag`, in a store of its own, from which each row reads
+ * what it shows of it. A row is rendered again only when that changes: as a
+ * value of the context, every change of the mark, at each row the pointer
+ * passes, rendered every row of the tree again.
+ */
+export type TreeDragStore = StoreApi<TreeDrag>;
+
+/**
+ * What a sidebar's store holds until the sidebar has said what can be
+ * dragged: nothing, so that no row is ever taken for one that can be.
+ */
+export const NO_ROW: TreeDrag = { canDrag: () => false, dragged: null, mark: null };
+
+export function createTreeDragStore(initial: TreeDrag = ANY_ROW): TreeDragStore {
+  return createStore<TreeDrag>(() => initial);
+}
+
+/**
+ * Outside a sidebar every row can be picked up and none is marked. That
+ * store is shared by every such tree and is never changed.
+ */
+export const TreeDragContext = createContext<TreeDragStore>(createTreeDragStore());
+
+/** What a row of the tree shows of the drag. */
+function useRowDrag(
+  type: DragItem["type"],
+  id: string,
+  result: TreeResult | undefined,
+): { draggable: boolean; marked: string; isDragging: boolean } {
+  const drag = useContext(TreeDragContext);
+  const inTree = result === undefined;
+  const draggable = useStore(drag, (d) => inTree && d.canDrag({ type, id }));
+  const marked = useStore(drag, (d) => (inTree ? markClasses(d.mark, id) : ""));
+  const isDragging = useStore(drag, (d) => inTree && isDragged(d, type, id));
+  return { draggable, marked, isDragging };
+}
 
 /** The classes that show a drop's mark on a row. */
 function markClasses(mark: DropMark | null, id: string): string {
@@ -157,7 +194,7 @@ function markClasses(mark: DropMark | null, id: string): string {
   return "";
 }
 
-function DraggableFolder({
+const DraggableFolder = memo(function DraggableFolder({
   folder,
   depth,
   index,
@@ -172,14 +209,17 @@ function DraggableFolder({
   onSessionDoubleClick: SessionTreeProps["onSessionDoubleClick"];
   result: SessionTreeProps["result"];
 }): React.JSX.Element {
-  const { expandedFolderIds, toggleFolder, selectedItemId, selectItem } = useSessionStore();
+  // Each row reads what concerns it alone, so that a change of the
+  // selection or of another folder renders only the rows it changes.
+  const open = useSessionStore((s) => s.expandedFolderIds.has(folder.id));
+  const isSelected = useSessionStore((s) => s.selectedItemId === folder.id);
+  const toggleFolder = useSessionStore((s) => s.toggleFolder);
+  const selectItem = useSessionStore((s) => s.selectItem);
   // A folder that was found itself has its content as a result of its own.
   const listedApart = result?.found.has(folder.id) === true;
-  const isExpanded = !listedApart && expandedFolderIds.has(folder.id);
-  const isSelected = selectedItemId === folder.id;
+  const isExpanded = !listedApart && open;
 
-  const drag = useContext(TreeDragContext);
-  const draggable = result === undefined && drag.canDrag({ type: "folder", id: folder.id });
+  const { draggable, marked, isDragging } = useRowDrag("folder", folder.id, result);
   // The row is what is picked up; what the folder lists goes with it, dimmed.
   // The library's attributes for a draggable are left out: they call the row
   // a button to be picked up with the space bar, and it is a tree item that
@@ -189,8 +229,6 @@ function DraggableFolder({
     data: { type: "folder" as const, id: folder.id, parentId: folder.parent_id },
     disabled: !draggable,
   });
-  const marked = result === undefined ? markClasses(drag.mark, folder.id) : "";
-  const isDragging = result === undefined && isDragged(drag, "folder", folder.id);
 
   return (
     <div style={{ opacity: isDragging ? 0.4 : undefined }}>
@@ -259,9 +297,9 @@ function DraggableFolder({
       )}
     </div>
   );
-}
+});
 
-function DraggableSession({
+const DraggableSession = memo(function DraggableSession({
   session,
   depth,
   onContextMenu,
@@ -274,18 +312,15 @@ function DraggableSession({
   onSessionDoubleClick: SessionTreeProps["onSessionDoubleClick"];
   result: SessionTreeProps["result"];
 }): React.JSX.Element {
-  const { selectedItemId, selectItem } = useSessionStore();
-  const isSelected = selectedItemId === session.id;
+  const isSelected = useSessionStore((s) => s.selectedItemId === session.id);
+  const selectItem = useSessionStore((s) => s.selectItem);
 
-  const drag = useContext(TreeDragContext);
-  const draggable = result === undefined && drag.canDrag({ type: "session", id: session.id });
+  const { draggable, marked, isDragging } = useRowDrag("session", session.id, result);
   const { listeners, setNodeRef } = useDraggable({
     id: dndIdIn(result?.of, sessionDndId(session.id)),
     data: { type: "session" as const, id: session.id, folderId: session.folder_id },
     disabled: !draggable,
   });
-  const marked = result === undefined ? markClasses(drag.mark, session.id) : "";
-  const isDragging = result === undefined && isDragged(drag, "session", session.id);
 
   return (
     <div
@@ -326,9 +361,13 @@ function DraggableSession({
       <span className="tree-meta">{session.hostname}</span>
     </div>
   );
-}
+});
 
-export function SessionTree({
+/**
+ * The folders and sessions in `parentId`. Kept from rendering again while its
+ * props are the same, as when only the sidebar around it changes.
+ */
+export const SessionTree = memo(function SessionTree({
   parentId,
   depth,
   index,
@@ -365,4 +404,4 @@ export function SessionTree({
       ))}
     </div>
   );
-}
+});

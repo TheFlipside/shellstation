@@ -11,7 +11,9 @@
  * itself or below itself, no session goes to the top level, and in PostgreSQL
  * mode a user moves only what is their own, into folders that are their own
  * up to the top. There it goes beside any row, another user's as well: the
- * backend keeps where other users' rows are shown among the user's own.
+ * backend keeps where other users' rows are shown among the user's own. An
+ * item of the user's own in another user's folder gets another place there,
+ * and nothing goes into it.
  */
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Folder, Session } from "./stores/sessionStore";
@@ -389,6 +391,19 @@ describe("in PostgreSQL mode", () => {
     expect(dropAt(aFolder("Sub"), onFolder("Inside"), asAlice(["Theirs"]))).toBeNull();
   });
 
+  it("puts what is the user's own in another place in the other user's folder it is in", () => {
+    expect(dropAt(aSession("mine-there"), onSession("t1", 0.1), asAlice(["Theirs"]))).toEqual({
+      mark: { kind: "line", rowId: "t1", edge: "top" },
+      item: aSession("mine-there"),
+      parentId: "Theirs",
+      moves: false,
+      order: ["mine-there", "t1"],
+    });
+    // Not where it is already, and nothing else of the user's goes there.
+    expect(dropAt(aSession("mine-there"), onSession("t1", 0.9), asAlice(["Theirs"]))).toBeNull();
+    expect(dropAt(aSession("m1"), onSession("mine-there", 0.1), asAlice(["Theirs"]))).toBeNull();
+  });
+
   it("moves what is the user's own out of another user's folder", () => {
     expect(dropAt(aSession("mine-there"), onFolder("Mine"), asAlice())?.parentId).toBe("Mine");
     expect(dropAt(aFolder("Inside"), onFolder("Mine"), asAlice(["Theirs"]))?.parentId).toBe("Mine");
@@ -597,12 +612,23 @@ describe("a step up or down", () => {
       expect(stepDrop(aSession("m1"), "up", t)).toBeNull();
     });
 
-    it("moves nothing of another user's, nor in another user's folder", () => {
+    it("moves nothing of another user's", () => {
       expect(stepDrop(aFolder("Theirs"), "up", asAlice())).toBeNull();
       expect(stepDrop(aSession("theirs-here"), "up", asAlice())).toBeNull();
-      expect(stepDrop(aSession("mine-there"), "up", asAlice())).toBeNull();
-      expect(stepDrop(aFolder("Inside"), "down", asAlice())).toBeNull();
-      expect(stepDrop(aFolder("Next"), "up", asAlice())).toBeNull();
+      expect(stepDrop(aSession("t1"), "down", asAlice())).toBeNull();
+    });
+
+    it("steps what is the user's own in the other user's folder it is in", () => {
+      expect(stepDrop(aSession("mine-there"), "up", asAlice())).toEqual({
+        mark: { kind: "line", rowId: "t1", edge: "top" },
+        item: aSession("mine-there"),
+        parentId: "Theirs",
+        moves: false,
+        order: ["mine-there", "t1"],
+      });
+      expect(stepDrop(aSession("mine-there"), "down", asAlice())).toBeNull();
+      expect(stepDrop(aFolder("Inside"), "down", asAlice())?.order).toEqual(["Next", "Inside"]);
+      expect(stepDrop(aFolder("Next"), "up", asAlice())?.order).toEqual(["Next", "Inside"]);
     });
 
     it("moves nothing while the role is not known", () => {

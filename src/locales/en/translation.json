@@ -9,7 +9,8 @@
     "empty": "No folders yet. Click +F to create one.",
     "refresh": "Refresh",
     "sortAlphabetically": "Sort Alphabetically",
-    "sharedFolder": "Shared"
+    "sharedFolder": "Shared",
+    "movedNotShown": "Moved, but the session list could not be read again and still shows the old place. Refresh shows where it is now."
   },
   "contextMenu": {
     "newSession": "New Session",

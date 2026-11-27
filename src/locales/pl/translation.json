@@ -9,7 +9,8 @@
     "empty": "Brak folderów. Kliknij +F, aby utworzyć.",
     "refresh": "Odśwież",
     "sortAlphabetically": "Sortuj alfabetycznie",
-    "sharedFolder": "Udostępnione"
+    "sharedFolder": "Udostępnione",
+    "movedNotShown": "Przeniesiono, ale nie udało się ponownie odczytać listy sesji, która nadal pokazuje poprzednie miejsce. „Odśwież” pokaże, gdzie jest teraz."
   },
   "contextMenu": {
     "newSession": "Nowa sesja",

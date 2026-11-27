@@ -9,7 +9,8 @@
     "empty": "Henüz klasör yok. Oluşturmak için +F’ye tıklayın.",
     "refresh": "Yenile",
     "sortAlphabetically": "Alfabetik sırala",
-    "sharedFolder": "Paylaşılan"
+    "sharedFolder": "Paylaşılan",
+    "movedNotShown": "Taşındı, ancak oturum listesi yeniden okunamadı ve hâlâ eski yeri gösteriyor. “Yenile” şimdiki yerini gösterir."
   },
   "contextMenu": {
     "newSession": "Yeni Oturum",

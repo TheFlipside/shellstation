@@ -9,7 +9,8 @@
     "empty": "Inga mappar ännu. Klicka på +F för att skapa en.",
     "refresh": "Uppdatera",
     "sortAlphabetically": "Sortera alfabetiskt",
-    "sharedFolder": "Delad"
+    "sharedFolder": "Delad",
+    "movedNotShown": "Flyttat, men sessionslistan kunde inte läsas in igen och visar fortfarande den gamla platsen. ”Uppdatera” visar var den är nu."
   },
   "contextMenu": {
     "newSession": "Ny session",

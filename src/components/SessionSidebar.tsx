@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useTranslation } from "react-i18next";
 import { invoke } from "@tauri-apps/api/core";
@@ -9,12 +9,19 @@ import {
   useSensors,
   type DragStartEvent,
 } from "@dnd-kit/core";
-import { isJumpHostCandidate, jumpHostForCopy, useSessionStore } from "../stores/sessionStore";
+import {
+  TreeRefreshError,
+  isJumpHostCandidate,
+  jumpHostForCopy,
+  useSessionStore,
+} from "../stores/sessionStore";
 import type { Folder, Session } from "../stores/sessionStore";
 import { useToastStore } from "../stores/toastStore";
 import {
   SessionTree,
   TreeDragContext,
+  NO_ROW,
+  createTreeDragStore,
   indexTree,
   parseDndId,
   flattenVisibleItems,
@@ -33,6 +40,7 @@ import {
 import { ConfirmDialog } from "./ConfirmDialog";
 import { ContextMenu, type ContextMenuItem } from "./ContextMenu";
 import { dialogOpen, useOnDialogOpen } from "./DialogKeys";
+import { cancelPointerDrag, usePointerHold, type PointerAt } from "../pointerHold";
 import { FolderDialog } from "./FolderDialog";
 import { MoveDialog } from "./MoveDialog";
 import { SearchField } from "./SearchField";
@@ -168,8 +176,8 @@ export function SessionSidebar(): React.JSX.Element {
   const [activeItem, setActiveItem] = useState<DragItem | null>(null);
   const [drop, setDrop] = useState<Drop | null>(null);
   const dropRef = useRef<Drop | null>(null);
-  // Where the pointer was last, in the window.
-  const pointer = useRef<{ x: number; y: number } | null>(null);
+  // Where the pointer was last, in the window, or where it was let go.
+  const pointer = useRef<PointerAt | null>(null);
   const previewRef = useRef<HTMLDivElement | null>(null);
 
   // Whether a drop is being carried out. Nothing is picked up until the tree
@@ -381,6 +389,12 @@ export function SessionSidebar(): React.JSX.Element {
           setPendingScrollId(dropped.item.id);
         })
         .catch((err: unknown) => {
+          // The drop was carried out, and only the tree that shows it is
+          // missing: that is not told as the drop's failure.
+          if (err instanceof TreeRefreshError) {
+            useToastStore.getState().addToast(t("sidebar.movedNotShown"));
+            return;
+          }
           const msg = err instanceof Error ? err.message : String(err);
           useToastStore.getState().addToast(msg);
         })
@@ -389,15 +403,16 @@ export function SessionSidebar(): React.JSX.Element {
           setPlacing(false);
         });
     },
-    [expandFolder, selectItem],
+    [expandFolder, selectItem, t],
   );
 
   // One place up or down among its siblings, the way without a pointer.
-  // Not in what a search lists, whose order is not the tree's.
+  // Not in what a search lists, whose order is not the tree's, and not
+  // while an item is held, whose drop is judged by the tree as it is.
   const stepItem = useCallback(
     (item: DragItem, step: "up" | "down"): Drop | null =>
-      searching || placing ? null : stepDrop(item, step, dropData),
-    [searching, placing, dropData],
+      searching || placing || activeItem !== null ? null : stepDrop(item, step, dropData),
+    [searching, placing, activeItem, dropData],
   );
 
   // Arrow-key and Enter navigation within the session tree.
@@ -1090,6 +1105,15 @@ export function SessionSidebar(): React.JSX.Element {
     setActiveItem(null);
   }, []);
 
+  // Ends the drag without a drop, the library's with it, so that the next
+  // press can pick something up. Only a drag of the tree's own: the cancel
+  // goes to whatever drag the library has under way.
+  const cancelDrag = useCallback((): void => {
+    if (activeItem === null) return;
+    endDrag();
+    cancelPointerDrag();
+  }, [activeItem, endDrag]);
+
   const handleDragStart = useCallback((event: DragStartEvent): void => {
     const parsed = parseDndId(String(event.active.id));
     // Nothing is picked up under a dialog, as one that opened between the
@@ -1114,7 +1138,7 @@ export function SessionSidebar(): React.JSX.Element {
 
   // A dialog that opens while an item is held ends the drag: the release
   // that follows, under the dialog, drops nothing.
-  useOnDialogOpen(endDrag);
+  useOnDialogOpen(cancelDrag);
 
   const handleDragEnd = useCallback((): void => {
     // Asked again at the release, and not taken from the last move: the
@@ -1125,32 +1149,31 @@ export function SessionSidebar(): React.JSX.Element {
     if (dropped) placeDrop(dropped);
   }, [dropNow, endDrag, placeDrop]);
 
-  // While an item is dragged: where the pointer is, and what a drop there
-  // would do. The tree scrolls under a pointer that is held still, and it
-  // changes, as when a folder opens, so both are a reason to look again.
+  // While an item is dragged: what a drop where the pointer is would do.
+  // The tree scrolls under a pointer that is held still, and it changes, as
+  // when a folder opens, so both are a reason to look again, as a move is.
+  const judgeDrop = useCallback((): void => {
+    const next = dropNow();
+    if (sameDrop(dropRef.current, next)) return;
+    dropRef.current = next;
+    setDrop(next);
+  }, [dropNow]);
   useEffect(() => {
     if (!activeItem) return;
     const tree = treeRef.current;
-    const judge = (): void => {
-      const next = dropNow();
-      if (sameDrop(dropRef.current, next)) return;
-      dropRef.current = next;
-      setDrop(next);
-    };
-    const handleMove = (e: PointerEvent): void => {
-      if (!e.isPrimary) return;
-      pointer.current = { x: e.clientX, y: e.clientY };
-      placePreview();
-      judge();
-    };
-    document.addEventListener("pointermove", handleMove);
-    tree?.addEventListener("scroll", judge, { passive: true });
-    judge();
+    tree?.addEventListener("scroll", judgeDrop, { passive: true });
+    judgeDrop();
     return () => {
-      document.removeEventListener("pointermove", handleMove);
-      tree?.removeEventListener("scroll", judge);
+      tree?.removeEventListener("scroll", judgeDrop);
     };
-  }, [activeItem, dropNow, placePreview]);
+  }, [activeItem, judgeDrop]);
+  usePointerHold(activeItem !== null, pointer, {
+    onMove: () => {
+      placePreview();
+      judgeDrop();
+    },
+    onLost: endDrag,
+  });
 
   // A closed folder that an item is held over, to go into it, opens. Only
   // that folder's being closed counts, so that a folder opened or closed
@@ -1167,15 +1190,18 @@ export function SessionSidebar(): React.JSX.Element {
     };
   }, [heldOver, expandFolder]);
 
+  // What the rows show of the drag, in a store from which each reads its
+  // own part, so that a new mark renders only the rows it is on and was on.
   const dropMark = drop?.mark ?? null;
-  const treeDrag = useMemo<TreeDrag>(
-    () => ({
+  const [treeDrag] = useState(() => createTreeDragStore(NO_ROW));
+  useLayoutEffect(() => {
+    const next: TreeDrag = {
       canDrag: (item) => !placing && canDrag(item, dropData),
       dragged: activeItem,
       mark: dropMark,
-    }),
-    [placing, dropData, activeItem, dropMark],
-  );
+    };
+    treeDrag.setState(next, true);
+  }, [treeDrag, placing, dropData, activeItem, dropMark]);
 
   // The dragged item, for its preview. One that is gone from the tree while
   // it is held, as after a refresh, has none.

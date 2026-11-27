@@ -102,8 +102,9 @@ function owned(item: { owner: string }, tree: DropTree): boolean {
  * top, and in PostgreSQL mode it and every folder above it are the user's
  * own, as the database asks (`shellstation_own_folder`). `dragged` is the
  * folder being dragged, which goes neither into itself nor below itself.
+ * With `anyOwner`, only the first holds: the folder is in the tree.
  */
-function takes(folderId: string, tree: DropTree, dragged?: string): boolean {
+function takes(folderId: string, tree: DropTree, dragged?: string, anyOwner = false): boolean {
   const seen = new Set<string>();
   let current: string | null = folderId;
   while (current !== null) {
@@ -111,10 +112,28 @@ function takes(folderId: string, tree: DropTree, dragged?: string): boolean {
     if (current === dragged || seen.has(current)) return false;
     seen.add(current);
     const folder = tree.folders.get(current);
-    if (!folder || !owned(folder, tree)) return false;
+    if (!folder || (!anyOwner && !owned(folder, tree))) return false;
     current = folder.parent_id;
   }
   return true;
+}
+
+/**
+ * Whether an item can get a place among its siblings-to-be in `parentId`,
+ * coming from `from`. The top level is everyone's. Another place in the
+ * folder the item is in already is the user's to give, also where that
+ * folder is another user's, as it can be for an item of the user's own from
+ * before `shellstation_own_folder`: the backend numbers the user's own rows
+ * there and keeps where the others are shown. Only nothing goes into it.
+ */
+function placeTakes(
+  parentId: string | null,
+  from: string | null,
+  tree: DropTree,
+  dragged?: string,
+): boolean {
+  if (parentId === null) return true;
+  return takes(parentId, tree, dragged, parentId === from);
 }
 
 function ids(items: readonly { id: string }[] | undefined): string[] {
@@ -205,7 +224,7 @@ function dropFolder(dragged: Folder, point: DropPoint, tree: DropTree): Drop | n
   if (!before && !after) return into(item, from, row.id, tree, dragged.id);
 
   const parentId = row.parent_id;
-  if (parentId !== null && !takes(parentId, tree, dragged.id)) return null;
+  if (!placeTakes(parentId, from, tree, dragged.id)) return null;
   return beside(item, from, parentId, ids(tree.index.folders.get(parentId)), row.id, after);
 }
 
@@ -220,7 +239,7 @@ function dropSession(dragged: Session, point: DropPoint, tree: DropTree): Drop |
   const row = tree.sessions.get(point.id);
   if (!row || row.id === dragged.id) return null;
   const folderId = row.folder_id;
-  if (!takes(folderId, tree)) return null;
+  if (!placeTakes(folderId, from, tree)) return null;
   const siblings = ids(tree.index.sessions.get(folderId));
   return beside(item, from, folderId, siblings, row.id, point.ratio >= 0.5);
 }
@@ -250,8 +269,9 @@ export function dropAt(item: DragItem, point: DropPoint, tree: DropTree): Drop |
  * where it cannot go that way: the way to put an item in another place
  * without a pointer. It is a drop beside the next sibling of its kind in
  * that direction, whoever's it is, as the pointer would make it, under the
- * same rules. Folders and sessions are listed apart, so a session goes no
- * higher than the first session of its folder.
+ * same rules, and so also in another user's folder that the item is in.
+ * Folders and sessions are listed apart, so a session goes no higher than
+ * the first session of its folder.
  */
 export function stepDrop(item: DragItem, step: "up" | "down", tree: DropTree): Drop | null {
   if (!canDrag(item, tree)) return null;
@@ -261,13 +281,13 @@ export function stepDrop(item: DragItem, step: "up" | "down", tree: DropTree): D
     const folder = tree.folders.get(item.id);
     if (!folder) return null;
     parentId = folder.parent_id;
-    if (parentId !== null && !takes(parentId, tree, item.id)) return null;
+    if (!placeTakes(parentId, parentId, tree, item.id)) return null;
     siblings = ids(tree.index.folders.get(parentId));
   } else {
     const session = tree.sessions.get(item.id);
     if (!session) return null;
     parentId = session.folder_id;
-    if (!takes(parentId, tree)) return null;
+    if (!placeTakes(parentId, parentId, tree)) return null;
     siblings = ids(tree.index.sessions.get(parentId));
   }
   const at = siblings.indexOf(item.id);

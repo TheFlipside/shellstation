@@ -165,6 +165,20 @@ function marks(): string[] {
   return marked;
 }
 
+/** Where the pointer last moved, which is where a release lets go. */
+let lastAt = { clientX: 0, clientY: 0 };
+
+/** A move of the pointer, with the primary button held unless said otherwise. */
+function heldMove(init: {
+  clientX: number;
+  clientY: number;
+  isPrimary?: boolean;
+  buttons?: number;
+}): void {
+  lastAt = { clientX: init.clientX, clientY: init.clientY };
+  fireEvent.pointerMove(document, { isPrimary: true, buttons: 1, ...init });
+}
+
 const ROW_TOP = 200;
 const ROW_HEIGHT = 20;
 
@@ -185,7 +199,7 @@ function moveOver(target: HTMLElement, ratio = 0.5): void {
     y: ROW_TOP,
     toJSON: () => ({}),
   });
-  fireEvent.pointerMove(document, {
+  heldMove({
     isPrimary: true,
     clientX: 60,
     clientY: ROW_TOP + ROW_HEIGHT * ratio,
@@ -195,11 +209,12 @@ function moveOver(target: HTMLElement, ratio = 0.5): void {
 /** Presses on a row and moves far enough for the drag to begin. */
 function pickUp(id: string): void {
   fireEvent.pointerDown(row(id), { isPrimary: true, button: 0, clientX: 40, clientY: 40 });
-  fireEvent.pointerMove(document, { isPrimary: true, clientX: 40, clientY: 60 });
+  heldMove({ isPrimary: true, clientX: 40, clientY: 60 });
 }
 
+/** Lets go where the pointer last moved. */
 function release(): void {
-  fireEvent.pointerUp(document, { isPrimary: true, clientX: 60, clientY: ROW_TOP });
+  fireEvent.pointerUp(document, { isPrimary: true, ...lastAt });
 }
 
 /**
@@ -252,6 +267,7 @@ async function renderSidebar(open: string[] = ["Lab", "Prod"]): Promise<void> {
 }
 
 beforeEach(() => {
+  lastAt = { clientX: 0, clientY: 0 };
   vi.clearAllMocks();
   localStorage.clear();
   stored = { folders: initialFolders, sessions: initialSessions };
@@ -489,9 +505,9 @@ describe("dragging in the sidebar's tree", () => {
   it("begins no drag before the pointer has moved, and a click still selects", async () => {
     await renderSidebar();
     fireEvent.pointerDown(row("lab-1"), { isPrimary: true, button: 0, clientX: 40, clientY: 40 });
-    fireEvent.pointerMove(document, { isPrimary: true, clientX: 42, clientY: 42 });
+    heldMove({ isPrimary: true, clientX: 42, clientY: 42 });
     expect(preview()).toBeNull();
-    fireEvent.pointerUp(document, { isPrimary: true, clientX: 42, clientY: 42 });
+    release();
     fireEvent.click(row("lab-1"));
     expect(useSessionStore.getState().selectedItemId).toBe("lab-1");
     await settle();
@@ -629,7 +645,7 @@ describe("dragging in the sidebar's tree", () => {
     fireEvent.pointerDown(row("lab-1"), { isPrimary: true, button: 0, clientX: 40, clientY: 40 });
     fireEvent.keyDown(tree(), { key: "F2" });
     expect(document.querySelector(".dialog-overlay")).not.toBeNull();
-    fireEvent.pointerMove(document, { isPrimary: true, clientX: 40, clientY: 60 });
+    heldMove({ isPrimary: true, clientX: 40, clientY: 60 });
     expect(preview()).toBeNull();
     expect(tree().classList.contains("sidebar-tree-dragging")).toBe(false);
     moveOver(row("Spare"));
@@ -665,6 +681,117 @@ describe("dragging in the sidebar's tree", () => {
     release();
     await settle();
     expect(changes).toEqual([]);
+  });
+
+  it("drops where the button is let go, not where the pointer last moved", async () => {
+    stored = { ...stored, sessions: [...initialSessions, session("prod-2", "Prod")] };
+    await renderSidebar();
+    pickUp("lab-1");
+    moveOver(row("prod-1"), 0.2);
+    expect(marks()).toEqual(["before prod-1"]);
+    // A pen or a touch can be lifted where it last moved to without a move.
+    fireEvent.pointerUp(document, { isPrimary: true, clientX: 60, clientY: ROW_TOP + 18 });
+    await settle();
+    expect(changes).toEqual([
+      { command: "session_move", args: { id: "lab-1", newFolderId: "Prod" } },
+      {
+        command: "session_reorder",
+        args: { folderId: "Prod", orderedIds: ["prod-1", "lab-1", "prod-2"] },
+      },
+    ]);
+  });
+
+  it("drops nothing after a release the window did not hear of, and picks up again", async () => {
+    await renderSidebar();
+    pickUp("lab-1");
+    moveOver(row("Spare"));
+    expect(marks()).toEqual(["into Spare"]);
+    // Let go outside the window: the pointer comes back with the button up.
+    heldMove({ clientX: 60, clientY: ROW_TOP + 10, buttons: 0 });
+    expect(marks()).toEqual([]);
+    expect(preview()).toBeNull();
+    expect(tree().classList.contains("sidebar-tree-dragging")).toBe(false);
+    release();
+    await settle();
+    expect(changes).toEqual([]);
+
+    // The library's drag has ended too: the next press picks up.
+    await dragTo("lab-2", row("Spare"));
+    expect(changes).toEqual([
+      { command: "session_move", args: { id: "lab-2", newFolderId: "Spare" } },
+    ]);
+  });
+
+  it("ends a drag whose release was missed at the next press, which picks up its own", async () => {
+    await renderSidebar();
+    pickUp("lab-1");
+    moveOver(row("Spare"));
+    expect(marks()).toEqual(["into Spare"]);
+    // Let go outside the window, and pressed again on another row.
+    fireEvent.pointerDown(row("lab-3"), { isPrimary: true, button: 0, clientX: 40, clientY: 40 });
+    expect(marks()).toEqual([]);
+    expect(preview()).toBeNull();
+    heldMove({ clientX: 40, clientY: 60 });
+    expect(preview()?.textContent).toBe("lab-3");
+    moveOver(row("Spare"));
+    release();
+    await settle();
+    expect(changes).toEqual([
+      { command: "session_move", args: { id: "lab-3", newFolderId: "Spare" } },
+    ]);
+  });
+
+  it("ends the drag when the window loses the focus, and drops nothing", async () => {
+    await renderSidebar();
+    pickUp("lab-1");
+    moveOver(row("Spare"));
+    fireEvent.blur(window);
+    expect(marks()).toEqual([]);
+    expect(preview()).toBeNull();
+    release();
+    await settle();
+    expect(changes).toEqual([]);
+  });
+
+  it("opens no context menu and selects nothing while an item is held", async () => {
+    await renderSidebar();
+    pickUp("lab-1");
+    moveOver(row("Spare"));
+    const menu = fireEvent.contextMenu(row("lab-2"), { clientX: 40, clientY: 40 });
+    // The webview's own menu is not shown either.
+    expect(menu).toBe(false);
+    expect(screen.queryByText("contextMenu.connect")).toBeNull();
+    expect(useSessionStore.getState().selectedItemId).toBeNull();
+    // The drag goes on.
+    expect(marks()).toEqual(["into Spare"]);
+    release();
+    await settle();
+    expect(changes).toEqual([
+      { command: "session_move", args: { id: "lab-1", newFolderId: "Spare" } },
+    ]);
+    // Afterwards the menu opens again.
+    fireEvent.contextMenu(row("lab-2"), { clientX: 40, clientY: 40 });
+    expect(screen.queryByText("contextMenu.connect")).not.toBeNull();
+  });
+
+  it("steps nothing from the keys while an item is held", async () => {
+    await renderSidebar();
+    fireEvent.click(row("lab-2"));
+    pickUp("lab-1");
+    fireEvent.keyDown(tree(), { key: "ArrowDown", altKey: true });
+    await settle();
+    expect(changes).toEqual([]);
+    fireEvent.keyDown(document, { code: "Escape", key: "Escape" });
+    expect(preview()).toBeNull();
+    // Once the item is put down, the same keys step it.
+    fireEvent.keyDown(tree(), { key: "ArrowDown", altKey: true });
+    await settle();
+    expect(changes).toEqual([
+      {
+        command: "session_reorder",
+        args: { folderId: "Lab", orderedIds: ["lab-1", "lab-3", "lab-2"] },
+      },
+    ]);
   });
 
   it("shows no preview of an item that is gone from the tree while it is held", async () => {
@@ -723,6 +850,24 @@ describe("dragging in the sidebar's tree", () => {
     expect(useToastStore.getState().toasts.map((toast) => toast.message)).toEqual([
       "Failed to reorder sessions",
     ]);
+  });
+
+  it("tells a drop that was carried out as one when the tree cannot be read again", async () => {
+    await renderSidebar(["Lab"]);
+    vi.mocked(invoke).mockImplementation((command: string, args?: unknown) => {
+      const lists = command === "folder_list" || command === "session_list_all";
+      if (lists && changes.length > 0) return Promise.reject(new Error("Failed to list"));
+      return backend(command, args);
+    });
+    await dragTo("lab-2", row("Spare"));
+
+    expect(changes.map((c) => c.command)).toEqual(["session_move"]);
+    expect(useToastStore.getState().toasts.map((toast) => toast.message)).toEqual([
+      "sidebar.movedNotShown",
+    ]);
+    // The tree is as it was read last.
+    expect(rows()).toContain("1:lab-2");
+    expect(rows().slice(-1)).toEqual(["0:Spare"]);
   });
 
   it("shows a session where the move left it when its place is refused", async () => {
@@ -861,6 +1006,34 @@ describe("dragging in PostgreSQL mode", () => {
         args: { parentId: null, orderedIds: ["Mine", "Mine too", "Theirs"] },
       },
     ]);
+  });
+
+  it("puts an item of the user's own in another place in another user's folder it is in", async () => {
+    // alice's session in bob's folder, as one from before the rule.
+    stored = {
+      ...stored,
+      sessions: [...stored.sessions, session("mine-there", "Theirs", "alice")],
+    };
+    await renderSidebar(["Mine", "Theirs"]);
+    pickUp("mine-there");
+    moveOver(row("theirs-1"), 0.2);
+    expect(marks()).toEqual(["before theirs-1"]);
+    release();
+    await settle();
+    expect(changes).toEqual([
+      {
+        command: "session_reorder",
+        args: { folderId: "Theirs", orderedIds: ["mine-there", "theirs-1"] },
+      },
+    ]);
+    // Nothing else of the user's goes in there.
+    changes = [];
+    pickUp("mine-1");
+    moveOver(row("mine-there"), 0.2);
+    expect(marks()).toEqual([]);
+    release();
+    await settle();
+    expect(changes).toEqual([]);
   });
 
   it("picks nothing up while the role is not known", async () => {

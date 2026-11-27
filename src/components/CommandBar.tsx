@@ -22,6 +22,7 @@ import {
 import { ConfirmDialog } from "./ConfirmDialog";
 import { ContextMenu, type ContextMenuItem } from "./ContextMenu";
 import { dialogOpen, useOnDialogOpen } from "./DialogKeys";
+import { cancelPointerDrag, usePointerHold, type PointerAt } from "../pointerHold";
 import { buttonDropAt, buttonPointAt, sameButtonDrop, type ButtonDrop } from "../buttonDrop";
 import {
   isSessionClosedError,
@@ -340,8 +341,8 @@ export function CommandBar({ uiScale }: CommandBarProps): React.JSX.Element {
   const [draggedId, setDraggedId] = useState<string | null>(null);
   const [drop, setDrop] = useState<ButtonDrop | null>(null);
   const dropRef = useRef<ButtonDrop | null>(null);
-  // Where the pointer was last, in the window.
-  const pointer = useRef<{ x: number; y: number } | null>(null);
+  // Where the pointer was last, in the window, or where it was let go.
+  const pointer = useRef<PointerAt | null>(null);
   const rowRef = useRef<HTMLDivElement | null>(null);
   const previewRef = useRef<HTMLDivElement | null>(null);
 
@@ -403,9 +404,16 @@ export function CommandBar({ uiScale }: CommandBarProps): React.JSX.Element {
     return buttonDropAt(ids, draggedId, point);
   }, [draggedId, zoom]);
 
-  // A dialog that opens while a button is held ends the drag: the release
-  // that follows, under the dialog, drops nothing.
-  useOnDialogOpen(endDrag);
+  // A dialog that opens while a button is held ends the drag, the library's
+  // with it: the release that follows, under the dialog, drops nothing.
+  // Only a drag of the bar's own: the cancel goes to whatever drag the
+  // library has under way.
+  const cancelDrag = useCallback((): void => {
+    if (draggedId === null) return;
+    endDrag();
+    cancelPointerDrag();
+  }, [draggedId, endDrag]);
+  useOnDialogOpen(cancelDrag);
 
   const handleDragEnd = useCallback((): void => {
     // Asked again at the release, and not taken from the last move.
@@ -414,28 +422,26 @@ export function CommandBar({ uiScale }: CommandBarProps): React.JSX.Element {
     if (dropped) reorderCommandButtons(dropped.from, dropped.to);
   }, [dropNow, endDragAndRefocus, reorderCommandButtons]);
 
-  // While a button is dragged: where the pointer is, and what a drop there
-  // would do.
+  // While a button is dragged: what a drop where the pointer is would do.
+  const judgeDrop = useCallback((): void => {
+    const next = dropNow();
+    if (sameButtonDrop(dropRef.current, next)) return;
+    dropRef.current = next;
+    setDrop(next);
+  }, [dropNow]);
   useEffect(() => {
-    if (draggedId === null) return;
-    const judge = (): void => {
-      const next = dropNow();
-      if (sameButtonDrop(dropRef.current, next)) return;
-      dropRef.current = next;
-      setDrop(next);
-    };
-    const handleMove = (e: PointerEvent): void => {
-      if (!e.isPrimary) return;
-      pointer.current = { x: e.clientX, y: e.clientY };
+    if (draggedId !== null) judgeDrop();
+  }, [draggedId, judgeDrop]);
+  // A release the window does not hear of ends the drag at the first sign
+  // of it, and the library's `onDragCancel` gives the terminal the focus
+  // back.
+  usePointerHold(draggedId !== null, pointer, {
+    onMove: () => {
       placePreview();
-      judge();
-    };
-    document.addEventListener("pointermove", handleMove);
-    judge();
-    return () => {
-      document.removeEventListener("pointermove", handleMove);
-    };
-  }, [draggedId, dropNow, placePreview]);
+      judgeDrop();
+    },
+    onLost: endDrag,
+  });
 
   const openButtonMenu = useCallback((btn: CommandButton, x: number, y: number): void => {
     setBtnCtx({ x, y, buttonId: btn.id });

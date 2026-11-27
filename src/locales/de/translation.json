@@ -9,7 +9,8 @@
     "empty": "Noch keine Ordner vorhanden. Klicke +F um einen zu erstellen.",
     "refresh": "Aktualisieren",
     "sortAlphabetically": "Alphabetisch sortieren",
-    "sharedFolder": "Freigegeben"
+    "sharedFolder": "Freigegeben",
+    "movedNotShown": "Verschoben, aber die Sitzungsliste konnte nicht neu gelesen werden und zeigt noch den alten Platz. „Aktualisieren“ zeigt, wo es jetzt ist."
   },
   "contextMenu": {
     "newSession": "Neue Sitzung",

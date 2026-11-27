@@ -9,7 +9,8 @@
     "empty": "Nessuna cartella presente. Clicca +F per crearne una.",
     "refresh": "Aggiorna",
     "sortAlphabetically": "Ordina alfabeticamente",
-    "sharedFolder": "Condiviso"
+    "sharedFolder": "Condiviso",
+    "movedNotShown": "Spostato, ma non è stato possibile rileggere l’elenco delle sessioni, che mostra ancora la posizione precedente. «Aggiorna» mostra dove si trova ora."
   },
   "contextMenu": {
     "newSession": "Nuova sessione",

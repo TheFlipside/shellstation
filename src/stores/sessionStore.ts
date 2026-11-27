@@ -236,6 +236,18 @@ interface SessionState {
   connectSession: (id: string) => Promise<void>;
 }
 
+/**
+ * A drop that was carried out, after which the tree could not be read again,
+ * so that it still shows the item where it was. The message is the
+ * refresh's failure.
+ */
+export class TreeRefreshError extends Error {
+  constructor(failure: unknown) {
+    super(failure instanceof Error ? failure.message : String(failure));
+    this.name = "TreeRefreshError";
+  }
+}
+
 export interface CreateSessionParams {
   folderId: string;
   name: string;
@@ -599,7 +611,11 @@ export const useSessionStore = create<SessionState>((set, get) => ({
         .catch(() => undefined);
       throw failure;
     }
-    await get().loadAll();
+    try {
+      await get().loadAll();
+    } catch (failure) {
+      throw new TreeRefreshError(failure);
+    }
   },
 
   sortFolderAlphabetically: async (parentId, recursive) => {

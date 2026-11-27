@@ -9,7 +9,8 @@
     "empty": "Aún no hay carpetas. Haz clic en +F para crear una.",
     "refresh": "Actualizar",
     "sortAlphabetically": "Ordenar alfabéticamente",
-    "sharedFolder": "Compartido"
+    "sharedFolder": "Compartido",
+    "movedNotShown": "Movido, pero la lista de sesiones no se pudo volver a leer y aún muestra el lugar anterior. «Actualizar» muestra dónde está ahora."
   },
   "contextMenu": {
     "newSession": "Nueva sesión",
