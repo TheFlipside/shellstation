@@ -82,6 +82,8 @@ function searched(query: string): { folders: Folder[]; sessions: Session[] } {
 }
 
 const searches: string[] = [];
+/** The queries whose search the backend fails, as the database can. */
+const failing = new Set<string>();
 
 function rows(): string[] {
   return screen.getAllByRole("treeitem").map((row) => {
@@ -127,6 +129,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   localStorage.clear();
   searches.length = 0;
+  failing.clear();
   stored = { folders, sessions };
   useSessionStore.setState({
     folders: [],
@@ -136,6 +139,7 @@ beforeEach(() => {
     selectedItemType: null,
     searchQuery: "",
     searchResults: null,
+    searchFailed: false,
   });
   vi.mocked(invoke).mockImplementation((command: string, args?: unknown) => {
     switch (command) {
@@ -146,6 +150,9 @@ beforeEach(() => {
       case "session_search": {
         const { query } = args as { query: string };
         searches.push(query);
+        if (failing.has(query)) {
+          return Promise.reject(new Error("Failed to search sessions: canceling statement"));
+        }
         return Promise.resolve(searched(query));
       }
       default:
@@ -263,5 +270,42 @@ describe("the sidebar's search", () => {
       });
     });
     expect(rows()).toEqual(["0:Laboratory", "1:lab-prod", "1:lab-two", "0:lab-prod", "0:lab-two"]);
+  });
+
+  it("says that a search failed in place of what an earlier text found", async () => {
+    await renderSidebar();
+    await search("lab");
+    expect(rows()).toEqual(["0:Lab", "1:lab-prod", "0:lab-prod"]);
+    expect(screen.queryByRole("alert")).toBeNull();
+
+    failing.add("labs");
+    await search("labs");
+    // Nothing of what "lab" found, and the app's words, not the database's.
+    expect(screen.queryAllByRole("treeitem")).toEqual([]);
+    expect(screen.getByRole("alert").textContent).toBe("sidebar.searchFailed");
+    // Beside the tree, which holds tree items alone.
+    expect(screen.getByRole("tree").contains(screen.getByRole("alert"))).toBe(false);
+    expect(field().value).toBe("labs");
+
+    // Refresh searches for the same text again.
+    failing.clear();
+    await act(async () => {
+      await useSessionStore.getState().loadAll();
+    });
+    await waitFor(() => {
+      expect(screen.queryByRole("alert")).toBeNull();
+    });
+    expect(searches).toEqual(["lab", "labs", "labs"]);
+  });
+
+  it("takes the message away with the text", async () => {
+    await renderSidebar();
+    failing.add("lab");
+    await search("lab");
+    expect(screen.getByRole("alert")).toBeTruthy();
+
+    fireEvent.click(screen.getByTitle("sidebar.clearSearch"));
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(rows()).toEqual(["0:Customers", "0:Lab"]);
   });
 });

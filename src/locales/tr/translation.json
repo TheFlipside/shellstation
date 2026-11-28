@@ -6,6 +6,7 @@
     "createFolderFirst": "Önce bir klasör oluşturun.",
     "searchPlaceholder": "Oturumları ara…",
     "clearSearch": "Aramayı temizle",
+    "searchFailed": "Arama başarısız oldu. Metni değiştirin veya yeniden aramak için “Yenile”ye tıklayın.",
     "empty": "Henüz klasör yok. Oluşturmak için +F’ye tıklayın.",
     "refresh": "Yenile",
     "sortAlphabetically": "Alfabetik sırala",

@@ -6,6 +6,7 @@
     "createFolderFirst": "Crie uma pasta primeiro.",
     "searchPlaceholder": "Pesquisar sessões…",
     "clearSearch": "Limpar pesquisa",
+    "searchFailed": "A pesquisa falhou. Altere o texto ou clique em «Atualizar» para pesquisar novamente.",
     "empty": "Nenhuma pasta ainda. Clique em +F para criar uma.",
     "refresh": "Atualizar",
     "sortAlphabetically": "Ordenar alfabeticamente",

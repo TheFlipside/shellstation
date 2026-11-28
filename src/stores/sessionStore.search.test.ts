@@ -40,6 +40,9 @@ function found(name: string): SearchResults {
   return { folders: [folder], sessions: [] };
 }
 
+/** What a search that failed leaves in place of the results. */
+const NOTHING: SearchResults = { folders: [], sessions: [] };
+
 /** The queries of the searches that were sent. */
 function queries(): string[] {
   return asked.map((search) => search.query);
@@ -242,7 +245,7 @@ describe("the pace of the session search", () => {
     expect(queries()).toEqual(["ab", "cd"]);
   });
 
-  it("keeps the results at a search that fails, and goes on searching", async () => {
+  it("takes the results away at a search that fails, says so, and goes on searching", async () => {
     await typeAndPause("ab");
     asked[0].answer(found("ab"));
     await settle();
@@ -250,13 +253,61 @@ describe("the pace of the session search", () => {
     await typeAndPause("abc");
     asked[1].fail("Failed to search sessions");
     await settle();
-    expect(store.getState().searchResults).toEqual(found("ab"));
+    // Not what "ab" found under "abc": nothing, and that the search failed.
+    expect(store.getState().searchResults).toEqual(NOTHING);
+    expect(store.getState().searchFailed).toBe(true);
 
+    // The next text is searched for, and its answer ends the failure.
     await typeAndPause("abcd");
     expect(queries()).toEqual(["ab", "abc", "abcd"]);
     asked[2].answer(found("abcd"));
     await settle();
     expect(store.getState().searchResults).toEqual(found("abcd"));
+    expect(store.getState().searchFailed).toBe(false);
+  });
+
+  it("keeps the failure while the next search is under way", async () => {
+    await typeAndPause("ab");
+    asked[0].fail("Failed to search folders");
+    await settle();
+
+    // Typed and sent: until its answer the failure stands, as results do.
+    await typeAndPause("abc");
+    expect(queries()).toEqual(["ab", "abc"]);
+    expect(store.getState().searchFailed).toBe(true);
+    expect(store.getState().searchResults).toEqual(NOTHING);
+  });
+
+  it("ends the failure when the field is cleared or holds spaces alone", async () => {
+    await typeAndPause("ab");
+    asked[0].fail("Failed to search sessions");
+    await settle();
+    store.getState().clearSearch();
+    expect(store.getState().searchFailed).toBe(false);
+    expect(store.getState().searchResults).toBeNull();
+
+    await typeAndPause("cd");
+    asked[1].fail("Failed to search sessions");
+    await settle();
+    type("  ");
+    expect(store.getState().searchFailed).toBe(false);
+    expect(store.getState().searchResults).toBeNull();
+  });
+
+  it("leaves what is shown at a failure for a text the field no longer has", async () => {
+    await typeAndPause("ab");
+    asked[0].answer(found("ab"));
+    await settle();
+
+    await typeAndPause("abc");
+    type("abcd");
+    asked[1].fail("Failed to search sessions");
+    await settle();
+    // The failure was for "abc"; the search for "abcd" is still to come.
+    expect(store.getState().searchResults).toEqual(found("ab"));
+    expect(store.getState().searchFailed).toBe(false);
+    await vi.advanceTimersByTimeAsync(pause);
+    expect(queries()).toEqual(["ab", "abc", "abcd"]);
   });
 });
 
@@ -366,7 +417,7 @@ describe("the search after a refresh", () => {
     expect(queries()).toEqual(["lab"]);
   });
 
-  it("takes the results away when it fails, where a search of the field keeps them", async () => {
+  it("says that it failed, in place of the results, where the field has its text", async () => {
     await typeAndPause("lab");
     asked[0].answer(found("lab"));
     await settle();
@@ -374,44 +425,100 @@ describe("the search after a refresh", () => {
     await refresh();
     asked[1].fail("Failed to search folders");
     await settle();
-    // The tree is shown, with the text still in the field.
-    expect(store.getState().searchResults).toBeNull();
+    expect(store.getState().searchResults).toEqual(NOTHING);
+    expect(store.getState().searchFailed).toBe(true);
     expect(store.getState().searchQuery).toBe("lab");
 
-    // The failure was the refresh's own: the next search of the field that
-    // fails leaves what is shown.
-    await typeAndPause("labs");
-    asked[2].answer(found("labs"));
+    // Refresh is the way to search for the same text again.
+    await refresh();
+    asked[2].answer(found("lab"));
     await settle();
-    await typeAndPause("labs2");
-    asked[3].fail("Failed to search sessions");
-    await settle();
-    expect(store.getState().searchResults).toEqual(found("labs"));
+    expect(store.getState().searchResults).toEqual(found("lab"));
+    expect(store.getState().searchFailed).toBe(false);
   });
 
-  it("keeps the results when the search under way fails, and not when its own does", async () => {
+  it("shows the tree when it fails for a text the field no longer has", async () => {
     await typeAndPause("lab");
     asked[0].answer(found("lab"));
     await settle();
 
-    // A search of the field is under way when the refresh asks for its own.
-    await typeAndPause("labs");
+    // The refresh's search is sent, and the user types on before it fails.
     await refresh();
-    expect(queries()).toEqual(["lab", "labs"]);
-
-    // That one fails: it was the field's, and what is shown stays.
+    type("labs");
     asked[1].fail("Failed to search sessions");
     await settle();
-    expect(store.getState().searchResults).toEqual(found("lab"));
-    expect(queries()).toEqual(["lab", "labs", "labs"]);
-
-    // The refresh's own fails: what is shown may no longer be there.
-    asked[2].fail("Failed to search sessions");
-    await settle();
+    // What was found may be gone since the refresh: the tree, until the
+    // text's own search has its answer. That search failed for no text the
+    // field has, so nothing says a search failed.
     expect(store.getState().searchResults).toBeNull();
+    expect(store.getState().searchFailed).toBe(false);
+
+    await vi.advanceTimersByTimeAsync(pause);
+    expect(queries()).toEqual(["lab", "lab", "labs"]);
+    asked[2].answer(found("labs"));
+    await settle();
+    expect(store.getState().searchResults).toEqual(found("labs"));
   });
 
-  it("takes the results away when the search it shares with the field's text fails", async () => {
+  it("leaves a later failure for another text alone after a refresh with nothing to search", async () => {
+    // A refresh with the field empty, and one with spaces alone in it: no
+    // search is sent, and none is marked as the refresh's.
+    await refresh();
+    store.setState({ searchQuery: "  " });
+    await refresh();
+
+    store.setState({ searchQuery: "lab", searchResults: found("lab") });
+    await typeAndPause("labs");
+    type("labs2");
+    asked[0].fail("Failed to search sessions");
+    await settle();
+    expect(store.getState().searchResults).toEqual(found("lab"));
+    expect(store.getState().searchFailed).toBe(false);
+  });
+
+  it("leaves a later failure for another text alone when the field was cleared before its turn", async () => {
+    await typeAndPause("lab");
+    // A refresh asks for its search, and the field is cleared before the
+    // search under way has its answer: there is nothing to search for.
+    await refresh();
+    store.getState().clearSearch();
+    asked[0].answer(found("lab"));
+    await settle();
+    expect(queries()).toEqual(["lab"]);
+
+    // The next search is the field's own: where it fails for a text the
+    // field no longer has, what is shown stays.
+    store.setState({ searchResults: found("shown") });
+    await typeAndPause("ab");
+    type("abc");
+    asked[1].fail("Failed to search sessions");
+    await settle();
+    expect(store.getState().searchResults).toEqual(found("shown"));
+  });
+
+  it("is used up by its own failure, so a later failure for another text leaves what is shown", async () => {
+    await typeAndPause("lab");
+    asked[0].answer(found("lab"));
+    await settle();
+
+    // The refresh's search fails for the field's text.
+    await refresh();
+    asked[1].fail("Failed to search folders");
+    await settle();
+    expect(store.getState().searchFailed).toBe(true);
+
+    // The next search is the field's own, and fails for a text the field no
+    // longer has: the refresh's mark went with its search, so nothing
+    // changes, and the tree is not shown.
+    await typeAndPause("labs");
+    type("labs2");
+    asked[2].fail("Failed to search sessions");
+    await settle();
+    expect(store.getState().searchResults).toEqual(NOTHING);
+    expect(store.getState().searchFailed).toBe(true);
+  });
+
+  it("says that it failed where it is one search with the field's text", async () => {
     await typeAndPause("lab");
     asked[0].answer(found("lab"));
     await settle();
@@ -426,38 +533,7 @@ describe("the search after a refresh", () => {
     expect(queries()).toEqual(["lab", "labs", "labs2"]);
     asked[2].fail("Failed to search sessions");
     await settle();
-    expect(store.getState().searchResults).toBeNull();
-  });
-
-  it("leaves a later failure alone when the field was cleared before its turn came", async () => {
-    await typeAndPause("lab");
-    // A refresh asks for its search, and the field is cleared before the
-    // search under way has its answer: there is nothing to search for.
-    await refresh();
-    store.getState().clearSearch();
-    asked[0].answer(found("lab"));
-    await settle();
-    expect(queries()).toEqual(["lab"]);
-
-    // The next search of the field is the field's own: where it fails, what
-    // is shown stays.
-    store.setState({ searchResults: found("shown") });
-    await typeAndPause("ab");
-    asked[1].fail("Failed to search sessions");
-    await settle();
-    expect(store.getState().searchResults).toEqual(found("shown"));
-  });
-
-  it("leaves a later failure alone when it had no text to search for", async () => {
-    // A refresh with the field empty, and one with spaces alone in it.
-    await refresh();
-    store.setState({ searchQuery: "  " });
-    await refresh();
-
-    store.setState({ searchQuery: "lab", searchResults: found("lab") });
-    await typeAndPause("labs");
-    asked[0].fail("Failed to search sessions");
-    await settle();
-    expect(store.getState().searchResults).toEqual(found("lab"));
+    expect(store.getState().searchResults).toEqual(NOTHING);
+    expect(store.getState().searchFailed).toBe(true);
   });
 });

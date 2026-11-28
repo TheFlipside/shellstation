@@ -791,12 +791,19 @@ impl SearchGate {
         match tokio::time::timeout(limit, task).await {
             Ok(Ok(answer)) => answer,
             Ok(Err(e)) => {
-                tracing::error!("The search's task ended without an answer: {e}");
+                // Escaped: a panic's message can quote what the server said.
+                tracing::error!(
+                    "The search's task ended without an answer: {:?}",
+                    e.to_string()
+                );
                 Err(SEARCH_FAILED.to_string())
             }
-            Err(_) => Err(format!(
-                "Search given up: the database has not answered within {limit:?}"
-            )),
+            Err(_) => {
+                let given_up =
+                    format!("Search given up: the database has not answered within {limit:?}");
+                tracing::warn!("{given_up}");
+                Err(given_up)
+            }
         }
     }
 }
@@ -817,7 +824,15 @@ pub async fn session_search(
     let db = state.0.clone();
     let local = highlights.0.clone();
     gate.run(SEARCH_TURN_LIMIT, async move {
-        let mut results = search(db.as_ref(), &query).await?;
+        // The window says that a search failed in words of its own and not
+        // with this message, which is the database's: it is kept in the
+        // log. Escaped, since in PostgreSQL mode the server words it, and a
+        // line break in it must not start a log line. Only a search that
+        // ran is logged here: one the gate replaced or refused did not, and
+        // the gate logs one it gave up.
+        let mut results = search(db.as_ref(), &query)
+            .await
+            .inspect_err(|e| tracing::warn!("Session search failed: {e:?}"))?;
         if let Some(local) = local.as_ref() {
             local.overlay(&mut results.sessions).await;
         }

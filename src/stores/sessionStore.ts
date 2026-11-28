@@ -177,6 +177,12 @@ interface SessionState {
   selectedItemType: "folder" | "session" | null;
   searchQuery: string;
   searchResults: SearchResults | null;
+  /**
+   * Whether the last search for the field's text failed. `searchResults` is
+   * then empty, with no folder and no session, and the sidebar says so in
+   * place of the results.
+   */
+  searchFailed: boolean;
   lastFingerprint: string;
 
   loadAll: () => Promise<void>;
@@ -314,7 +320,8 @@ let searching = false;
 let searchWanted = false;
 /**
  * Whether the next search is one after a refresh, whose failure takes the
- * results away: what was found before may no longer be there.
+ * results away also where the field has another text by then: what was found
+ * before may no longer be there.
  */
 let searchFailureClears = false;
 
@@ -337,10 +344,23 @@ async function searchOnce(): Promise<void> {
     // now where the user went on typing or cleared it; the search for that
     // text is still to come, or there is none to show.
     if (useSessionStore.getState().searchQuery === query) {
-      useSessionStore.setState({ searchResults: results });
+      useSessionStore.setState({ searchResults: results, searchFailed: false });
     }
   } catch {
-    if (failureClears) useSessionStore.setState({ searchResults: null });
+    // The backend's message is the database's, in English and with whatever
+    // the server put in it, and is in the application log. The sidebar says
+    // in words of its own that the search failed, in place of what an
+    // earlier text found, which would otherwise stand under this one.
+    if (useSessionStore.getState().searchQuery === query) {
+      useSessionStore.setState({
+        searchResults: { folders: [], sessions: [] },
+        searchFailed: true,
+      });
+    } else if (failureClears) {
+      // For a text the field no longer has: its own search follows, and
+      // until then the tree, since what was found may be gone.
+      useSessionStore.setState({ searchResults: null, searchFailed: false });
+    }
   }
 }
 
@@ -388,6 +408,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
   selectedItemType: null,
   searchQuery: "",
   searchResults: null,
+  searchFailed: false,
   lastFingerprint: "",
 
   loadAll: async () => {
@@ -520,7 +541,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
   searchSessions: (query) => {
     endSearchPause();
     if (!query.trim()) {
-      set({ searchQuery: query, searchResults: null });
+      set({ searchQuery: query, searchResults: null, searchFailed: false });
       return;
     }
     set({ searchQuery: query });
@@ -532,7 +553,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
 
   clearSearch: () => {
     endSearchPause();
-    set({ searchQuery: "", searchResults: null });
+    set({ searchQuery: "", searchResults: null, searchFailed: false });
   },
 
   // ── Bulk operations ─────────────────────────────────────────────────

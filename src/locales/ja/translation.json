@@ -6,6 +6,7 @@
     "createFolderFirst": "最初にフォルダーを作成してください。",
     "searchPlaceholder": "セッションを検索…",
     "clearSearch": "検索をクリア",
+    "searchFailed": "検索に失敗しました。テキストを変更するか、「更新」をクリックして再検索してください。",
     "empty": "フォルダーがまだありません。+Fをクリックして作成してください。",
     "refresh": "更新",
     "sortAlphabetically": "アルファベット順に並べ替え",

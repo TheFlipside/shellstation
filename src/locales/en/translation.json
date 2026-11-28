@@ -6,6 +6,7 @@
     "createFolderFirst": "Create a folder first.",
     "searchPlaceholder": "Search sessions…",
     "clearSearch": "Clear search",
+    "searchFailed": "The search failed. Change the text, or click Refresh to search again.",
     "empty": "No folders yet. Click +F to create one.",
     "refresh": "Refresh",
     "sortAlphabetically": "Sort Alphabetically",

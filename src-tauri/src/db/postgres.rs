@@ -772,7 +772,12 @@ impl DatabaseProvider for PostgresProvider {
             tx.rollback().await
         };
         if let Err(e) = ended {
-            tracing::warn!("The search's transaction was not ended: {e}");
+            // Escaped: the server words it, and a line break in it must not
+            // start a log line.
+            tracing::warn!(
+                "The search's transaction was not ended: {:?}",
+                e.to_string()
+            );
         }
         found
     }
