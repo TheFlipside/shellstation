@@ -602,8 +602,11 @@ pub async fn session_delete(
     Ok(())
 }
 
-/// Cap the search term length to bound LIKE-query cost and prevent a
-/// pathologically long needle from forcing expensive full-table scans.
+/// The length a search's query is cut to, in bytes. The query is looked
+/// for in every name, host, user name and tag the user can see, and a
+/// search that waits for its turn holds it, so a caller does not decide how
+/// long the text is that is looked for and held. It is no limit on what is
+/// looked through.
 const MAX_SEARCH_QUERY_LEN: usize = 200;
 
 /// What a search found: the folders whose name has the query in it, and the
@@ -629,7 +632,7 @@ fn capped_query(query: &str) -> &str {
         .map_or(0, |(i, c)| i + c.len_utf8())]
 }
 
-/// Folders and sessions for one query. The two statements run one after the
+/// Folders and sessions for one query. The statements run one after the
 /// other, so a search holds one of the pool's connections at a time, and
 /// against `PostgreSQL` each has the time limit of a search's statements
 /// (`DatabaseProvider::search`).
@@ -653,9 +656,11 @@ const SEARCH_FAILED: &str = "Search failed";
 /// How long a search keeps its turn at the most.
 ///
 /// Against `PostgreSQL` a search waits up to 5 s for a connection
-/// (`db::postgres::pool_options`), and each of its two statements runs up to
-/// 10 s, the limit a search's statements have, which is 25 s. The other
-/// steps do not have that limit. The transaction's begin and end and the
+/// (`db::postgres::pool_options`), and each of its statements runs up to
+/// 10 s, the limit a search's statements have. There are four of them at
+/// the most, one that looks through the folders and one that reads those
+/// that were found, and the same for the sessions, which with the wait for
+/// a connection is 45 s. The other steps do not have that limit. The transaction's begin and end and the
 /// two statements that read and set the limit have the limit of the app's
 /// other statements, a minute as a rule, and none where a connection
 /// pooler drops the session's settings; the pool's check of the connection
@@ -678,14 +683,16 @@ const SEARCHES_UNENDED_AT_MOST: usize = 3;
 /// Lets one search run at a time, and of the searches that wait for it, the
 /// one that asked last.
 ///
-/// A search reads every folder and every session the user can see: its
-/// pattern begins with a wildcard, which no index serves. In `PostgreSQL`
-/// mode those are statements against the shared database, on one of the
-/// pool's ten connections and for as long as their time limit lets them
-/// run. Without the gate, searches that are asked for faster than the
-/// database answers them run side by side: they load the server by their
-/// number, and can take every connection of the pool, so that the user's
-/// other commands fail for want of one.
+/// A search goes through every folder and every session the user can see:
+/// no index serves what it looks for, and the app does the comparing
+/// (`db::SearchNeedle`). In `PostgreSQL` mode the server goes through them
+/// and sends the rows that may be found, which the app compares one at a
+/// time and keeps if they are. Those are statements against the shared
+/// database, on one of the pool's ten connections and for as long as
+/// their time limit lets them run. Without the gate, searches that are
+/// asked for faster than the database answers them run side by side: they
+/// load the server by their number, and can take every connection of the
+/// pool, so that the user's other commands fail for want of one.
 ///
 /// A search that is running is not called off. sqlx cannot cancel a
 /// statement, and a query whose future is dropped leaves the statement
@@ -2859,11 +2866,8 @@ mod tests {
             (vec![long_name.as_str()], vec![long_name.as_str()])
         );
         // Without the cut it finds neither.
-        assert!(db
-            .search_folders(&format!("{long_name}-and-more"))
-            .await
-            .unwrap()
-            .is_empty());
+        let (folders, sessions) = db.search(&format!("{long_name}-and-more")).await.unwrap();
+        assert!(folders.is_empty() && sessions.is_empty());
     }
 
     /// Lets the tasks that were spawned run until search number `number`

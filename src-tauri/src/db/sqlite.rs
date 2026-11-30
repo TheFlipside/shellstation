@@ -14,8 +14,7 @@ use super::models::{
 };
 use super::update_builder::{BindVal, Dialect, SessionColumn, UpdateBuilder};
 use super::{
-    cmp_hostname, first_of_each, search_pattern, BulkSessionEdit, DatabaseProvider, DbResult,
-    INTO_ITSELF,
+    cmp_hostname, first_of_each, BulkSessionEdit, DatabaseProvider, DbResult, INTO_ITSELF,
 };
 
 pub struct SqliteProvider {
@@ -238,25 +237,6 @@ impl DatabaseProvider for SqliteProvider {
         .fetch_all(&self.pool)
         .await
         .map_err(|e| format!("Failed to list folders: {e}"))?;
-
-        rows.iter().map(row_to_folder).collect()
-    }
-
-    // SQLite LIKE is case-insensitive for ASCII; PostgreSQL uses ILIKE.
-    async fn search_folders(&self, query: &str) -> DbResult<Vec<Folder>> {
-        let Some(pattern) = search_pattern(query) else {
-            return Ok(Vec::new());
-        };
-        let rows = sqlx::query(
-            "SELECT id, name, parent_id, sort_order, owner, visibility \
-             FROM folders \
-             WHERE name LIKE ? ESCAPE '\\' \
-             ORDER BY sort_order ASC, name ASC",
-        )
-        .bind(&pattern)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(|e| format!("Failed to search folders: {e}"))?;
 
         rows.iter().map(row_to_folder).collect()
     }
@@ -507,31 +487,6 @@ impl DatabaseProvider for SqliteProvider {
             return Err(format!("Session {id} not found"));
         }
         Ok(())
-    }
-
-    // SQLite LIKE is case-insensitive for ASCII; PostgreSQL uses ILIKE.
-    async fn search_sessions(&self, query: &str) -> DbResult<Vec<Session>> {
-        let Some(pattern) = search_pattern(query) else {
-            return Ok(Vec::new());
-        };
-        let rows = sqlx::query(
-            "SELECT id, folder_id, name, hostname, port, protocol, username, auth_method, jump_host_id, tags, icon, sort_order, highlight_profile_id, credential_profile_id, legacy_algorithms, owner, visibility, login_sequence_id \
-             FROM sessions \
-             WHERE name LIKE ? ESCAPE '\\' \
-                OR hostname LIKE ? ESCAPE '\\' \
-                OR username LIKE ? ESCAPE '\\' \
-                OR tags LIKE ? ESCAPE '\\' \
-             ORDER BY sort_order ASC, name ASC",
-        )
-        .bind(&pattern)
-        .bind(&pattern)
-        .bind(&pattern)
-        .bind(&pattern)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(|e| format!("Failed to search sessions: {e}"))?;
-
-        rows.iter().map(row_to_session).collect()
     }
 
     // ── Reordering ─────────────────────────────────────────────────────
@@ -1360,27 +1315,6 @@ mod tests {
     use super::*;
     use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 
-    #[test]
-    fn a_search_pattern_takes_the_query_as_written() {
-        assert_eq!(search_pattern("core").as_deref(), Some("%core%"));
-        assert_eq!(search_pattern("").as_deref(), Some("%%"));
-        // The wildcards and the escape character itself.
-        assert_eq!(search_pattern("50%_a").as_deref(), Some(r"%50\%\_a%"));
-        assert_eq!(
-            search_pattern(r"CORP\admin").as_deref(),
-            Some(r"%CORP\\admin%")
-        );
-        assert_eq!(search_pattern(r"core\").as_deref(), Some(r"%core\\%"));
-        // Characters of more than one byte go through as they are.
-        assert_eq!(
-            search_pattern("Zürich_東京").as_deref(),
-            Some(r"%Zürich\_東京%")
-        );
-        // No pattern for a query with a NUL in it.
-        assert_eq!(search_pattern("core\0"), None);
-        assert_eq!(search_pattern("\0"), None);
-    }
-
     async fn database_with(sessions: &[(&str, &str)]) -> SqliteProvider {
         let pool = SqlitePoolOptions::new()
             .max_connections(1)
@@ -1421,9 +1355,10 @@ mod tests {
 
     async fn found(db: &SqliteProvider, query: &str) -> Vec<String> {
         let mut names: Vec<String> = db
-            .search_sessions(query)
+            .search(query)
             .await
             .unwrap()
+            .1
             .into_iter()
             .map(|s| s.name)
             .collect();
@@ -1442,18 +1377,18 @@ mod tests {
         ])
         .await;
 
-        // A backslash was read as an escape of the character after it, so
-        // this found the session without one and not the session with it.
+        // A backslash is a backslash. While the search was a `LIKE`
+        // pattern it was once read as an escape of the character after it,
+        // and this found the session without one and not the one with it.
         assert_eq!(found(&db, r"CORP\admin").await, ["domain"]);
         assert_eq!(found(&db, r"CORP\").await, ["domain"]);
         assert_eq!(found(&db, r"\").await, ["domain"]);
         assert_eq!(found(&db, "corp").await, ["domain", "plain"]);
-        // A backslash before a wildcard escaped the backslash the search
-        // put there, and left the wildcard a wildcard: this found every
-        // session with a backslash in it.
+        // Nor does it make anything of the character after it: as a
+        // pattern, this found every session with a backslash in it.
         assert!(found(&db, r"\%").await.is_empty());
         assert!(found(&db, r"\_").await.is_empty());
-        // The wildcards, as before.
+        // What was a pattern's wildcard stands for itself.
         assert_eq!(found(&db, "%").await, ["percent"]);
         assert_eq!(found(&db, "a_b").await, ["underscore"]);
     }
@@ -1462,16 +1397,104 @@ mod tests {
     async fn a_search_with_a_nul_in_it_finds_nothing() {
         let db = database_with(&[("core", "admin")]).await;
         assert_eq!(found(&db, "core").await, ["core"]);
-        // SQLite reads the pattern up to the NUL: this was a search for
-        // "core", and found the session.
+        // Nothing, and not what the part before the NUL finds: SQLite read
+        // a pattern up to its first NUL, so this was once a search for
+        // "core".
         assert!(found(&db, "core\0x").await.is_empty());
         assert!(found(&db, "\0").await.is_empty());
     }
 
+    #[tokio::test]
+    async fn a_search_ignores_the_case_of_letters_beyond_ascii() {
+        // SQLite's LIKE ignores case for the letters of ASCII alone, so
+        // neither of these found the other.
+        let db = database_with(&[("ZÜRICH-gw", "admin"), ("zürich-db", "ÅSA")]).await;
+        assert_eq!(found(&db, "zürich").await, ["ZÜRICH-gw", "zürich-db"]);
+        assert_eq!(found(&db, "ZÜRICH").await, ["ZÜRICH-gw", "zürich-db"]);
+        assert_eq!(found(&db, "åsa").await, ["zürich-db"]);
+        assert_eq!(folders_found(&db, "LAB").await, ["lab"]);
+        db.create_folder(NewFolder {
+            name: "Ångström".to_string(),
+            parent_id: None,
+        })
+        .await
+        .unwrap();
+        assert_eq!(folders_found(&db, "ångSTRÖM").await, ["Ångström"]);
+    }
+
+    #[tokio::test]
+    async fn a_search_lists_the_sessions_it_finds_in_the_order_of_the_tree() {
+        let db = database_with(&[]).await;
+        let lab = db.list_folders().await.unwrap()[0].id;
+        let one = add_session(&db, lab, "gw-one", "a.example").await;
+        let two = add_session(&db, lab, "gw-two", "b.example").await;
+        add_session(&db, lab, "other", "c.example").await;
+        let three = add_session(&db, lab, "gw-three", "d.example").await;
+        db.reorder_sessions(lab, vec![three, one, two])
+            .await
+            .unwrap();
+
+        // By their place, as the tree lists them, and not by name or in
+        // the order they were made in.
+        let (_, sessions) = db.search("GW-").await.unwrap();
+        let names: Vec<&str> = sessions.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["gw-three", "gw-one", "gw-two"]);
+        // An empty query finds every folder and every session.
+        let (folders, sessions) = db.search("").await.unwrap();
+        assert_eq!((folders.len(), sessions.len()), (1, 4));
+    }
+
+    #[tokio::test]
+    async fn a_search_looks_at_each_tag_by_itself() {
+        let db = database_with(&[("tagged", "admin"), ("plain", "admin")]).await;
+        let lab = db.list_folders().await.unwrap()[0].id;
+        let tagged = db.list_all_sessions().await.unwrap();
+        let tagged = tagged.iter().find(|s| s.name == "tagged").unwrap().id;
+        db.update_session(
+            tagged,
+            UpdateSession {
+                tags: Some(r#"["Core","lab \"A\""]"#.to_string()),
+                ..UpdateSession::default()
+            },
+        )
+        .await
+        .unwrap();
+        // As an import leaves them, and as a row written by other means may.
+        for (name, tags) in [("empty", ""), ("text", "edge, dmz")] {
+            let id = add_session(&db, lab, name, "host.example").await;
+            sqlx::query("UPDATE sessions SET tags = ? WHERE id = ?")
+                .bind(tags)
+                .bind(id.to_string())
+                .execute(&db.pool)
+                .await
+                .unwrap();
+        }
+
+        // By a tag, whatever the case, and by a part of one.
+        assert_eq!(found(&db, "core").await, ["tagged"]);
+        assert_eq!(found(&db, "AB").await, ["tagged"]);
+        // A quotation mark that a tag has, and not the ones it is stored
+        // between, which found every session with a tag, as the bracket
+        // found every session the app has saved.
+        assert_eq!(found(&db, "\"").await, ["tagged"]);
+        assert_eq!(found(&db, "\"a\"").await, ["tagged"]);
+        assert!(found(&db, "[").await.is_empty());
+        assert!(found(&db, "]").await.is_empty());
+        assert!(found(&db, "[]").await.is_empty());
+        // Not across two tags, and not by the backslash the mark is
+        // stored with.
+        assert!(found(&db, "core\",\"lab").await.is_empty());
+        assert!(found(&db, r"\").await.is_empty());
+        // Text that is no list is looked at as it is.
+        assert_eq!(found(&db, "edge, dmz").await, ["text"]);
+        assert_eq!(found(&db, ",").await, ["text"]);
+    }
+
     async fn folders_found(db: &SqliteProvider, query: &str) -> Vec<String> {
-        db.search_folders(query)
+        db.search(query)
             .await
             .unwrap()
+            .0
             .into_iter()
             .map(|f| f.name)
             .collect()
@@ -1497,9 +1520,9 @@ mod tests {
             .unwrap();
         }
 
-        // Anywhere in the name, whatever the case of ASCII letters, at any
-        // depth, and in the order the folders are listed in: by place among
-        // their siblings, then by name.
+        // Anywhere in the name, whatever the case, at any depth, and in the
+        // order the folders are listed in: by place among their siblings,
+        // then by name.
         assert_eq!(folders_found(&db, "LAB").await, ["Alpha lab", "lab"]);
         assert_eq!(folders_found(&db, "zeb").await, ["Zebra"]);
         // Not by the name of a session in it.

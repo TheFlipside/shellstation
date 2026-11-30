@@ -3356,10 +3356,11 @@ mod tests {
     }
 
     /// The search against a real server: a role finds its own folders and
-    /// sessions and other users' shared ones, by `ILIKE` and with the query
-    /// taken as written, and a statement of a search gives up at the
-    /// search's own time limit, or at a shorter one that is in effect, which
-    /// takes some 25 s to see. Same server as for
+    /// sessions and other users' shared ones, whatever the case, by each
+    /// tag by itself and with the query taken as written; the server leaves
+    /// out no row that the app would find; and a statement of a search
+    /// gives up at the search's own time limit, or at a shorter one that is
+    /// in effect, which takes some 25 s to see. Same server as for
     /// `shared_rows_keep_their_owner`; run with `--ignored search_finds`.
     #[tokio::test]
     #[ignore = "needs a throwaway PostgreSQL server in SHELLSTATION_TEST_PG_URL"]
@@ -3374,6 +3375,7 @@ mod tests {
         bob: String,
     ) {
         use db::DatabaseProvider;
+        use sqlx::Row;
 
         // One connection, so each SET ROLE holds for the statements after
         // it, the app's own included.
@@ -3387,8 +3389,20 @@ mod tests {
 
         // Folders of both users with "lab" in the name, bob's one shared and
         // one personal, and a session of each kind in bob's shared folder.
+        // Beside them, shared sessions for what a search compares: a name
+        // in capitals beyond ASCII, with tags; tags that are no list; names
+        // with the two characters beyond ASCII that fold into it, the
+        // Kelvin sign and the dotted capital I, which count as `k` and `i`;
+        // a name that ends in the sigma Greek writes there; a tag, "vpn",
+        // that is written with JSON escapes alone; and tags longer than
+        // the app reads as a list, with a tag "wan" written the same way.
         // Made by a superuser, who may write any owner.
         let (shared, secret) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+        // What a JSON escape of a character by its number begins with.
+        let u = format!("{}u", '\\');
+        let padding = "x".repeat(db::TAGS_READ_AS_A_LIST);
+        // A name longer than a search looks into, of bob's own.
+        let long_name = format!("deep{}tail", "y".repeat(db::TEXT_LOOKED_AT));
         for sql in [
             "RESET ROLE".to_string(),
             format!(
@@ -3407,9 +3421,25 @@ mod tests {
                 uuid::Uuid::new_v4()
             ),
             format!(
-                "INSERT INTO sessions (id, folder_id, name, hostname, username, owner, visibility) VALUES \
-                 ('{}', '{shared}', 'lab-gw', 'host.example', '', '{bob}', 'shared'), \
-                 ('{}', '{shared}', 'lab-db', 'host.example', '', '{bob}', 'personal')",
+                "INSERT INTO sessions (id, folder_id, name, hostname, username, tags, owner, visibility) VALUES \
+                 ('{}', '{shared}', 'lab-gw', 'host.example', '', '[]', '{bob}', 'shared'), \
+                 ('{}', '{shared}', 'lab-db', 'host.example', '', '[]', '{bob}', 'personal'), \
+                 ('{}', '{shared}', 'ZÜRICH-fw', 'host.example', '', '[\"Core\",\"dmz\"]', '{bob}', 'shared'), \
+                 ('{}', '{shared}', 'no-list', 'host.example', '', 'edge, [x', '{bob}', 'shared'), \
+                 ('{}', '{shared}', '\u{212a}ELVIN-sw', 'host.example', '', '[]', '{bob}', 'shared'), \
+                 ('{}', '{shared}', '\u{130}stanbul-gw', 'host.example', '', '[]', '{bob}', 'shared'), \
+                 ('{}', '{shared}', '\u{3bf}\u{3b4}\u{3bf}\u{3c2}', 'host.example', '', '[]', '{bob}', 'shared'), \
+                 ('{}', '{shared}', 'escaped', 'host.example', '', '[\"{u}0076{u}0070{u}006e\"]', '{bob}', 'shared'), \
+                 ('{}', '{shared}', 'long-tags', 'host.example', '', '[\"{u}0077{u}0061{u}006e\",\"{padding}\"]', '{bob}', 'personal'), \
+                 ('{}', '{shared}', '{long_name}', 'host.example', '', '[]', '{bob}', 'personal')",
+                uuid::Uuid::new_v4(),
+                uuid::Uuid::new_v4(),
+                uuid::Uuid::new_v4(),
+                uuid::Uuid::new_v4(),
+                uuid::Uuid::new_v4(),
+                uuid::Uuid::new_v4(),
+                uuid::Uuid::new_v4(),
+                uuid::Uuid::new_v4(),
                 uuid::Uuid::new_v4(),
                 uuid::Uuid::new_v4()
             ),
@@ -3420,9 +3450,10 @@ mod tests {
         let folders = |query: &'static str| {
             let app = &app;
             async move {
-                app.search_folders(query)
+                app.search(query)
                     .await
                     .unwrap()
+                    .0
                     .into_iter()
                     .map(|f| f.name)
                     .collect::<Vec<_>>()
@@ -3431,9 +3462,10 @@ mod tests {
         let sessions = |query: &'static str| {
             let app = &app;
             async move {
-                app.search_sessions(query)
+                app.search(query)
                     .await
                     .unwrap()
+                    .1
                     .into_iter()
                     .map(|s| s.name)
                     .collect::<Vec<_>>()
@@ -3447,7 +3479,7 @@ mod tests {
         assert_eq!(folders("LAB").await, ["Core lab", "Lab shared"]);
         assert_eq!(sessions("lab").await, ["lab-gw"]);
         // The folder that was found is the row the tree has, with its owner.
-        let found = app.search_folders("lab shared").await.unwrap();
+        let found = app.search("lab shared").await.unwrap().0;
         assert_eq!(found.len(), 1);
         assert_eq!(
             (found[0].id, found[0].parent_id, found[0].owner.as_str()),
@@ -3455,7 +3487,8 @@ mod tests {
         );
         assert_eq!(found[0].visibility, "shared");
         // The backslash and the wildcards as written, and nothing for a
-        // query with a NUL in it, which the server would refuse.
+        // query with a NUL in it, which is not sent to the server, where
+        // it would be refused.
         assert_eq!(folders(r"corp\").await, [r"CORP\net"]);
         assert_eq!(folders("%").await, ["50%"]);
         assert_eq!(folders("a_b").await, ["a_b"]);
@@ -3463,11 +3496,116 @@ mod tests {
         assert!(folders("lab\0").await.is_empty());
         // Not by the name of a session in it.
         assert!(folders("gw").await.is_empty());
+        // Whatever the case, beyond ASCII as well. The app compares, so
+        // this does not go by the database's locale as `ILIKE` did; the
+        // test has one database, whose locale may have found the first of
+        // these before.
+        assert_eq!(sessions("zürich").await, ["ZÜRICH-fw"]);
+        assert_eq!(
+            sessions("\u{39f}\u{394}\u{39f}\u{3a3}").await,
+            ["\u{3bf}\u{3b4}\u{3bf}\u{3c2}"]
+        );
+        // By a tag and by a part of one, whatever the case.
+        assert_eq!(sessions("CORE").await, ["ZÜRICH-fw"]);
+        assert_eq!(sessions("dm").await, ["ZÜRICH-fw"]);
+        // Each tag by itself: not the brackets, quotation marks and commas
+        // the tags are stored between, which found every session with
+        // tags, not what a tag is written with as an escape, and not
+        // across two tags. Text that is no list is looked at as it is, and
+        // keeps no search from running.
+        assert!(sessions("\"").await.is_empty());
+        assert!(sessions("]").await.is_empty());
+        assert!(sessions("\\").await.is_empty());
+        assert!(sessions("0076").await.is_empty());
+        assert!(sessions("core\",\"dmz").await.is_empty());
+        assert_eq!(sessions("[").await, ["no-list"]);
+        assert_eq!(sessions(",").await, ["no-list"]);
+
+        // The server sends the rows that can be found, by the part of a
+        // query it can look for itself, and leaves out none that the app
+        // would find: a name with a character beyond ASCII that folds
+        // into it is sent for the letters around that character, and a
+        // tag that is written with escapes because its row has a
+        // backslash.
+        assert_eq!(sessions("kelvin").await, ["\u{212a}ELVIN-sw"]);
+        assert_eq!(sessions("ISTANBUL").await, ["\u{130}stanbul-gw"]);
+        assert_eq!(sessions("VPN").await, ["escaped"]);
+        // What the statements rest on: with the collation "C", `lower`
+        // changes the letters of ASCII and no others.
+        let awkward = "\u{c0}\u{c9}\u{dc}\u{130}\u{212a}\u{3a3}\u{1e9e}ABC xyz";
+        let lowered: String =
+            sqlx::query_scalar("SELECT pg_catalog.lower($1 COLLATE pg_catalog.\"C\")")
+                .bind(awkward)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            lowered,
+            "\u{c0}\u{c9}\u{dc}\u{130}\u{212a}\u{3a3}\u{1e9e}abc xyz"
+        );
+        // And the statement does leave rows out. Of the seven sessions
+        // alice can see, "elv" lets through the one that has it and the
+        // one whose tags have a backslash, a part that no row has only
+        // the latter, and an empty part all of them.
+        let sent = |part: &'static str| {
+            let pool = &pool;
+            async move {
+                let rows = sqlx::query(db::postgres::SESSIONS_FOR_SEARCH)
+                    .bind(part)
+                    .fetch_all(pool)
+                    .await
+                    .unwrap();
+                let mut names: Vec<String> = rows.iter().map(|row| row.get("name")).collect();
+                names.sort();
+                names
+            }
+        };
+        assert_eq!(sent("elv").await, ["escaped", "\u{212a}ELVIN-sw"]);
+        assert_eq!(sent("zz").await, ["escaped"]);
+        assert_eq!(
+            sent("").await,
+            [
+                "ZÜRICH-fw",
+                "escaped",
+                "lab-gw",
+                "no-list",
+                "\u{130}stanbul-gw",
+                "\u{3bf}\u{3b4}\u{3bf}\u{3c2}",
+                "\u{212a}ELVIN-sw"
+            ]
+        );
 
         // Bob finds his own two, and not alice's personal one.
         pg_exec(&pool, &format!("SET ROLE {bob}")).await.unwrap();
         assert_eq!(folders("lab").await, ["lab secret", "Lab shared"]);
         assert_eq!(sessions("lab").await, ["lab-db", "lab-gw"]);
+        // His session with tags longer than the app reads as a list, which
+        // are looked at as they are stored: the tag that is written with
+        // escapes there is not found, what the text has is, and the server
+        // does not send the row for its backslash.
+        assert!(sessions("wan").await.is_empty());
+        assert_eq!(sessions("XXXXXXXX").await, ["long-tags"]);
+        assert_eq!(sessions("0077").await, ["long-tags"]);
+        assert_eq!(sent("zz").await, ["escaped"]);
+        assert_eq!(sent("xx").await, ["escaped", "long-tags"]);
+        // His session with a name longer than a search looks into: found
+        // by what is within that, whole and under its whole name, and not
+        // by what is beyond it, though the server sends the row for that.
+        // What the server sends of a row is cut to what is looked at.
+        assert_eq!(sessions("DEEPYY").await, [long_name.as_str()]);
+        assert!(sessions("tail").await.is_empty());
+        let cut: String = long_name.chars().take(db::TEXT_LOOKED_AT).collect();
+        assert_eq!(sent("tail").await, [cut.as_str(), "escaped"]);
+        let rows = sqlx::query(db::postgres::SESSIONS_FOR_SEARCH)
+            .bind("xx")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        let tags_sent: Vec<usize> = rows
+            .iter()
+            .map(|row| row.get::<&str, _>("tags").chars().count())
+            .collect();
+        assert_eq!(tags_sent.iter().max(), Some(&db::TAGS_LOOKED_AT));
 
         // What the app searches by is the two together, and nothing for a
         // query with a NUL in it. The connection has no limit for a
