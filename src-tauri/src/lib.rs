@@ -35,6 +35,7 @@ mod db;
 mod highlight;
 mod import;
 mod limits;
+mod log_lines;
 mod login_pins;
 mod login_sequence;
 mod migrate_legacy;
@@ -1975,7 +1976,11 @@ fn init_tracing(
     let env_filter = EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| EnvFilter::new(app_log_directives(&level)));
 
-    let stdout_layer = fmt::layer().with_writer(std::io::stdout);
+    // Each entry is one line, whatever text from outside the app it quotes:
+    // see `log_lines`.
+    let stdout_layer = fmt::layer()
+        .fmt_fields(log_lines::EscapedFields::new())
+        .with_writer(std::io::stdout);
 
     let log_file = if cfg.enabled {
         open_app_log_file(config_dir, cfg)
@@ -1999,7 +2004,10 @@ fn init_tracing(
     // Lossy, which is the default: the writer logs from the thread that
     // writes the log, and must never wait for room in its own queue.
     let (non_blocking, guard) = tracing_appender::non_blocking(writer);
-    let file_layer = fmt::layer().with_ansi(false).with_writer(non_blocking);
+    let file_layer = fmt::layer()
+        .with_ansi(false)
+        .fmt_fields(log_lines::EscapedFields::new())
+        .with_writer(non_blocking);
     tracing_subscriber::registry()
         .with(env_filter)
         .with(stdout_layer)
@@ -2049,7 +2057,12 @@ fn open_app_log_file(
         Some(p) if !p.is_empty() => match validate_config_path(p, "Application log directory") {
             Ok(path) => path,
             Err(e) => {
-                eprintln!("{e} — application logging disabled for this session.");
+                eprintln!(
+                    "{}",
+                    log_lines::one_line(format_args!(
+                        "{e} — application logging disabled for this session."
+                    ))
+                );
                 return None;
             }
         },
@@ -2065,9 +2078,12 @@ fn open_app_log_file(
     // be restricted shows others their names and no more.
     if let Err(e) = crate::private_fs::create_private_dir(&log_dir) {
         eprintln!(
-            "Failed to create application log directory {}: {e} — \
+            "{}",
+            log_lines::one_line(format_args!(
+                "Failed to create application log directory {}: {e} — \
              application logging disabled for this session.",
-            log_dir.display()
+                log_dir.display()
+            ))
         );
         return None;
     }
@@ -2088,14 +2104,20 @@ fn open_app_log_file(
         )
     });
     if let Some(problem) = &dir_problem {
-        eprintln!("{problem} ({})", log_dir.display());
+        eprintln!(
+            "{}",
+            log_lines::one_line(format_args!("{problem} ({})", log_dir.display()))
+        );
     }
     // Creating the directory can succeed and opening the file still fail
     // (directory not writable, disk full); that falls back the same way.
     match app_log::DailyLog::open(&log_dir) {
         Ok((writer, file_note)) => {
             if let Some(note) = &file_note {
-                eprintln!("{note} ({})", log_dir.display());
+                eprintln!(
+                    "{}",
+                    log_lines::one_line(format_args!("{note} ({})", log_dir.display()))
+                );
             }
             Some(AppLogFile {
                 writer,
@@ -2106,9 +2128,12 @@ fn open_app_log_file(
         }
         Err(e) => {
             eprintln!(
-                "Failed to open application log file in {}: {e} — \
+                "{}",
+                log_lines::one_line(format_args!(
+                    "Failed to open application log file in {}: {e} — \
                  application logging disabled for this session.",
-                log_dir.display()
+                    log_dir.display()
+                ))
             );
             None
         }
@@ -2143,7 +2168,10 @@ pub fn run() {
         })
         .err();
     if let Some(problem) = &config_dir_problem {
-        eprintln!("{problem} ({})", config_dir.display());
+        eprintln!(
+            "{}",
+            log_lines::one_line(format_args!("{problem} ({})", config_dir.display()))
+        );
     }
 
     // Load config first so the tracing subscriber can be configured from it.
@@ -2322,6 +2350,7 @@ pub fn run() {
             let log_dir = match &app_config.logging.log_directory {
                 Some(p) if !p.is_empty() => validate_config_path(p, "Session log directory")
                     .unwrap_or_else(|e| {
+                        let e = log_lines::one_line(e);
                         eprintln!("{e} — using default log directory.");
                         config_dir.join("logs")
                     }),
