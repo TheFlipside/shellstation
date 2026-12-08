@@ -34,11 +34,17 @@ serde_json = "1"
 # SSH server). ShellStation is purely an SSH client — it signs with RSA keys
 # but never decrypts — so that code path was not reachable here either way.
 #
-# The `des` feature pulls in 3des-cbc so the per-session "Legacy algorithms"
-# toggle can negotiate with old network gear that only speaks 3DES. It is NOT
-# in russh's default cipher list and is only appended to `Preferred` when a
-# session explicitly opts in — see `legacy_preferred()` in src/ssh/mod.rs.
-russh = { version = "0.65.2", features = ["des"] }
+# From 0.66 the optional algorithms are crate features. The default ones are
+# kept, among them `cipher-aes-cbc`, `kex-dh` and `hash-sha1`, which the
+# "Legacy algorithms" toggle offers; `kex-sntrup` and `key-dsa` stay off, as
+# their algorithms were not offered before either.
+#
+# The `cipher-3des` feature (`des` before 0.66) pulls in 3des-cbc so the
+# per-session "Legacy algorithms" toggle can negotiate with old network gear
+# that only speaks 3DES. It is NOT in russh's default cipher list and is only
+# appended to `Preferred` when a session explicitly opts in — see
+# `legacy_preferred()` in src/ssh/mod.rs.
+russh = { version = "0.66.1", features = ["cipher-3des"] }
 # default-features disabled to exclude sqlx-mysql, which is unused. It has
 # the `rsa` crate as an optional dependency, which mattered while
 # RUSTSEC-2023-0071 (above) had no fixed version.
@@ -72,13 +78,13 @@ async-trait = "0.1"
 # brings the crate in already; nothing is added to the lock file's packages.
 futures-util = { version = "0.3", default-features = false }
 dirs = "7"
-sha2 = "0.11.0"
+sha2 = "0.11.3"
 # Hashed `known_hosts` names (`|1|salt|hash`) are HMAC-SHA1. The versions
 # match russh's own, so they add nothing to the dependency tree.
 hmac = "0.13"
 sha1 = "0.11"
 zeroize = { version = "1", features = ["serde"] }
-tauri-plugin-dialog = "2.6.0"
+tauri-plugin-dialog = "2.9.0"
 quick-xml = "0.42.0"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 tauri-plugin-clipboard-manager = "2.3.2"
