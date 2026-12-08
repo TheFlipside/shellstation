@@ -6,6 +6,7 @@ use uuid::Uuid;
 
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
+use std::sync::atomic::{AtomicI64, Ordering};
 
 use super::models::{
     Credential, CredentialProfile, DataFingerprint, Folder, HighlightProfile, LoginSequence,
@@ -293,6 +294,357 @@ fn row_to_credential(row: &PgRow) -> DbResult<Credential> {
     })
 }
 
+/// What the app reads of other roles' folder and session rows, of one row
+/// and in all (docs/DESIGN.md §4.5.1, "What the app reads").
+///
+/// Another role can share rows of any length, `PostgreSQL` takes up to 1 GB
+/// in one text, and as many rows as it likes; read whole, they could take
+/// more memory than the app has, and an app that runs out of it ends with
+/// every session open in it. So another role's row is read only if each
+/// text in it is no longer than the app writes one, with room to spare
+/// ([`folder_fits!`], [`session_fits!`]), and only as far as the texts of
+/// the rows read come to no more than [`FOLDER_TEXT_BUDGET`] or
+/// [`SESSION_TEXT_BUDGET`] bytes. The role's own rows are always read, as
+/// they always were: no one else writes them. They count first, so that
+/// they leave less of the budget to the others and are never pushed out by
+/// them; the others count by their place and name. A row that is left out
+/// is not listed, not searched, not connected to and not exported, and the
+/// application log says how many were ([`note_left_out`]).
+///
+/// The limits are in bytes, which `octet_length` counts whatever the
+/// encoding of the database, and without reading a text that is stored
+/// apart. A name or host may have 1024 bytes, where the app's commands
+/// take 255, since an earlier mRemoteNG or SecureCRT import cut a name to
+/// 255 characters, which can take four bytes each; a user name 4096,
+/// since versions before stored one of any length; tags 4096 and an icon
+/// 1024, four and eight times what the commands take. The sizes are
+/// summed as `bigint`, so that no row's overflows an `integer`, and the
+/// window's sum, which `sum` gives as a `numeric`, is cast to a `bigint`
+/// again, so that every comparison is of two `integer`s or two `bigint`s,
+/// for which `pg_catalog` has an operator of exactly those types, as for
+/// the search's (§4.5.1, on operators in `public`).
+pub(crate) const FOLDER_TEXT_BUDGET: i64 = 16 * 1024 * 1024;
+
+/// See [`FOLDER_TEXT_BUDGET`].
+pub(crate) const SESSION_TEXT_BUDGET: i64 = 64 * 1024 * 1024;
+
+/// The `sort_order` after the largest of the rows a statement selects, as
+/// an `integer`: at the end of a place. Summed as a `bigint`, and the
+/// largest `integer` where that is the largest already, so that another
+/// role's row with that `sort_order`, which is not this role's to change,
+/// does not make the sum overflow and every addition to the place fail.
+/// The comparison of `LEAST` goes by the type, not by an operator.
+macro_rules! next_sort_order {
+    () => {
+        "pg_catalog.int4(LEAST(COALESCE(pg_catalog.max(sort_order), -1)::pg_catalog.int8 + 1, \
+         2147483647))"
+    };
+}
+
+/// That the ID in the column `$col` is shaped as the app writes one, or is
+/// null: 36 characters, of hexadecimal digits in five groups. A row with
+/// another ID is none the app can make a folder or session of, and would
+/// fail every read that it is in, for every user who can see it. The
+/// length comes first, so that a long text is not matched; the pattern is
+/// matched by the function `textregexeq`, which resolves no operator.
+macro_rules! uuid_shaped {
+    ($col:literal) => {
+        concat!(
+            "CASE WHEN ",
+            $col,
+            " IS NULL THEN true WHEN pg_catalog.octet_length(",
+            $col,
+            ") = 36 THEN pg_catalog.textregexeq(",
+            $col,
+            ", '^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$') \
+             ELSE false END"
+        )
+    };
+}
+
+/// That each text of the folder `f` is no longer than the app writes one,
+/// and each ID shaped as one ([`uuid_shaped!`]).
+macro_rules! folder_fits {
+    () => {
+        concat!(
+            uuid_shaped!("f.id"),
+            " AND ",
+            uuid_shaped!("f.parent_id"),
+            " AND pg_catalog.octet_length(f.name) <= 1024 \
+             AND pg_catalog.octet_length(f.owner) <= 64 \
+             AND pg_catalog.octet_length(f.visibility) <= 32"
+        )
+    };
+}
+
+/// The bytes of the texts of the folder `f`.
+macro_rules! folder_size {
+    () => {
+        "pg_catalog.octet_length(f.id)::pg_catalog.int8 \
+         + pg_catalog.octet_length(COALESCE(f.parent_id, ''))::pg_catalog.int8 \
+         + pg_catalog.octet_length(f.name)::pg_catalog.int8 \
+         + pg_catalog.octet_length(f.owner)::pg_catalog.int8 \
+         + pg_catalog.octet_length(f.visibility)::pg_catalog.int8"
+    };
+}
+
+/// The folders the app may read, as `readable`: the role's own, and the
+/// others that fit. With each, whether it is the role's own (`own`) and the
+/// bytes read up to and with it (`read_up_to`); a statement keeps to the
+/// budget with [`within_folder_budget!`]. The window goes over every such
+/// folder, so a row's place in it does not depend on what else the
+/// statement asks for.
+macro_rules! readable_folders {
+    () => {
+        concat!(
+            "WITH readable AS (SELECT f.id, f.name, f.parent_id, f.sort_order, f.owner, \
+                 f.visibility, (f.owner = current_user) AS own, (pg_catalog.sum(",
+            folder_size!(),
+            ") OVER (ORDER BY (f.owner = current_user) DESC, f.sort_order, f.name, f.id \
+                 ROWS UNBOUNDED PRECEDING))::pg_catalog.int8 AS read_up_to \
+             FROM folders f WHERE f.owner = current_user OR (",
+            folder_fits!(),
+            ")) "
+        )
+    };
+}
+
+/// That a row of [`readable_folders!`] is read: the role's own, or within
+/// the budget. The number is [`FOLDER_TEXT_BUDGET`].
+macro_rules! within_folder_budget {
+    () => {
+        "(own OR read_up_to <= 16777216::pg_catalog.int8)"
+    };
+}
+
+/// That each text of the session `s` is no longer than the app writes
+/// one, and each ID shaped as one ([`uuid_shaped!`]).
+macro_rules! session_fits {
+    () => {
+        concat!(
+            uuid_shaped!("s.id"),
+            " AND ",
+            uuid_shaped!("s.folder_id"),
+            " AND ",
+            uuid_shaped!("s.jump_host_id"),
+            " AND ",
+            uuid_shaped!("s.highlight_profile_id"),
+            " AND ",
+            uuid_shaped!("s.credential_profile_id"),
+            " AND ",
+            uuid_shaped!("s.login_sequence_id"),
+            " AND pg_catalog.octet_length(s.name) <= 1024 \
+             AND pg_catalog.octet_length(s.hostname) <= 1024 \
+             AND pg_catalog.octet_length(s.protocol) <= 32 \
+             AND pg_catalog.octet_length(s.username) <= 4096 \
+             AND pg_catalog.octet_length(s.auth_method) <= 32 \
+             AND pg_catalog.octet_length(s.tags) <= 4096 \
+             AND pg_catalog.octet_length(s.icon) <= 1024 \
+             AND pg_catalog.octet_length(s.owner) <= 64 \
+             AND pg_catalog.octet_length(s.visibility) <= 32"
+        )
+    };
+}
+
+/// The bytes of the texts of the session `s`.
+macro_rules! session_size {
+    () => {
+        "pg_catalog.octet_length(s.id)::pg_catalog.int8 \
+         + pg_catalog.octet_length(s.folder_id)::pg_catalog.int8 \
+         + pg_catalog.octet_length(s.name)::pg_catalog.int8 \
+         + pg_catalog.octet_length(s.hostname)::pg_catalog.int8 \
+         + pg_catalog.octet_length(s.protocol)::pg_catalog.int8 \
+         + pg_catalog.octet_length(s.username)::pg_catalog.int8 \
+         + pg_catalog.octet_length(s.auth_method)::pg_catalog.int8 \
+         + pg_catalog.octet_length(COALESCE(s.jump_host_id, ''))::pg_catalog.int8 \
+         + pg_catalog.octet_length(s.tags)::pg_catalog.int8 \
+         + pg_catalog.octet_length(s.icon)::pg_catalog.int8 \
+         + pg_catalog.octet_length(COALESCE(s.highlight_profile_id, ''))::pg_catalog.int8 \
+         + pg_catalog.octet_length(COALESCE(s.credential_profile_id, ''))::pg_catalog.int8 \
+         + pg_catalog.octet_length(s.owner)::pg_catalog.int8 \
+         + pg_catalog.octet_length(s.visibility)::pg_catalog.int8 \
+         + pg_catalog.octet_length(COALESCE(s.login_sequence_id, ''))::pg_catalog.int8"
+    };
+}
+
+/// The columns of a session that a [`Session`] is made of.
+macro_rules! session_columns {
+    () => {
+        "s.id, s.folder_id, s.name, s.hostname, s.port, s.protocol, s.username, \
+         s.auth_method, s.jump_host_id, s.tags, s.icon, s.sort_order, \
+         s.highlight_profile_id, s.credential_profile_id, s.legacy_algorithms, s.owner, \
+         s.visibility, s.login_sequence_id"
+    };
+}
+
+/// The sessions the app reads, as [`readable_folders!`] has the folders.
+macro_rules! readable_sessions {
+    () => {
+        concat!(
+            "WITH readable AS (SELECT ",
+            session_columns!(),
+            ", (s.owner = current_user) AS own, (pg_catalog.sum(",
+            session_size!(),
+            ") OVER (ORDER BY (s.owner = current_user) DESC, s.sort_order, s.name, s.id \
+                 ROWS UNBOUNDED PRECEDING))::pg_catalog.int8 AS read_up_to \
+             FROM sessions s WHERE s.owner = current_user OR (",
+            session_fits!(),
+            ")) "
+        )
+    };
+}
+
+/// That a row of [`readable_sessions!`] is read: the role's own, or within
+/// the budget. The number is [`SESSION_TEXT_BUDGET`].
+macro_rules! within_session_budget {
+    () => {
+        "(own OR read_up_to <= 67108864::pg_catalog.int8)"
+    };
+}
+
+/// The folders of the tree, with how many folders the role can see in all
+/// (`seen`), for [`note_left_out`].
+const LIST_FOLDERS: &str = concat!(
+    readable_folders!(),
+    "SELECT id, name, parent_id, sort_order, owner, visibility, \
+         (SELECT pg_catalog.count(*) FROM folders) AS seen \
+     FROM readable WHERE ",
+    within_folder_budget!(),
+    " ORDER BY sort_order ASC, name ASC"
+);
+
+/// The sessions of the tree, as [`LIST_FOLDERS`] has the folders.
+const LIST_SESSIONS: &str = concat!(
+    readable_sessions!(),
+    "SELECT id, folder_id, name, hostname, port, protocol, username, auth_method, \
+         jump_host_id, tags, icon, sort_order, highlight_profile_id, credential_profile_id, \
+         legacy_algorithms, owner, visibility, login_sequence_id, \
+         (SELECT pg_catalog.count(*) FROM sessions) AS seen \
+     FROM readable WHERE ",
+    within_session_budget!(),
+    " ORDER BY sort_order ASC, name ASC"
+);
+
+/// How many folders the role can see, where [`LIST_FOLDERS`] read none.
+const COUNT_FOLDERS: &str = "SELECT pg_catalog.count(*) FROM folders";
+
+/// How many sessions the role can see, where [`LIST_SESSIONS`] read none.
+const COUNT_SESSIONS: &str = "SELECT pg_catalog.count(*) FROM sessions";
+
+/// One session, by its ID `$1`, if it is the role's own or each of its
+/// texts fits. Another role's session that the tree does not list for the
+/// budget is still read here, as the jump host of one it lists can be: one
+/// row is not much.
+const GET_SESSION: &str = concat!(
+    "SELECT ",
+    session_columns!(),
+    " FROM sessions s WHERE s.id = $1 AND (s.owner = current_user OR (",
+    session_fits!(),
+    "))"
+);
+
+/// The folders the tree lists in the folder `$1`, or at the top level for
+/// a null, with their owners.
+const FOLDER_OWNERS_IN: &str = concat!(
+    readable_folders!(),
+    "SELECT id, owner FROM readable WHERE ",
+    within_folder_budget!(),
+    " AND parent_id IS NOT DISTINCT FROM $1"
+);
+
+/// The sessions the tree lists in the folder `$1`, with their owners.
+const SESSION_OWNERS_IN: &str = concat!(
+    readable_sessions!(),
+    "SELECT id, owner FROM readable WHERE ",
+    within_session_budget!(),
+    " AND folder_id = $1"
+);
+
+/// The folders the tree lists in the folder `$1`, or at the top level for
+/// a null, by name: what a sort orders.
+const FOLDER_IDS_BY_NAME: &str = concat!(
+    readable_folders!(),
+    "SELECT id FROM readable WHERE ",
+    within_folder_budget!(),
+    " AND parent_id IS NOT DISTINCT FROM $1 ORDER BY name ASC, id ASC"
+);
+
+/// The sessions the tree lists in the folder `$1`, by name.
+const SESSION_IDS_BY_NAME: &str = concat!(
+    readable_sessions!(),
+    "SELECT id FROM readable WHERE ",
+    within_session_budget!(),
+    " AND folder_id = $1 ORDER BY name ASC, id ASC"
+);
+
+/// The sessions the tree lists in the folder `$1`, by name, with their
+/// hosts, which a sort by host goes by.
+const SESSION_HOSTS_BY_NAME: &str = concat!(
+    readable_sessions!(),
+    "SELECT id, hostname FROM readable WHERE ",
+    within_session_budget!(),
+    " AND folder_id = $1 ORDER BY name ASC, id ASC"
+);
+
+/// What the check for changes made elsewhere goes by of the folders the
+/// tree lists.
+const FINGERPRINT_FOLDERS: &str = concat!(
+    readable_folders!(),
+    "SELECT id, name, sort_order, visibility FROM readable WHERE ",
+    within_folder_budget!(),
+    " ORDER BY id"
+);
+
+/// What the check for changes made elsewhere goes by of the sessions the
+/// tree lists.
+const FINGERPRINT_SESSIONS: &str = concat!(
+    readable_sessions!(),
+    "SELECT id, name, hostname, port, folder_id, sort_order, visibility FROM readable WHERE ",
+    within_session_budget!(),
+    " ORDER BY id"
+);
+
+/// How many folders the last read of the tree left out, so that the
+/// application log says so once when that changes, and not at every read.
+static LEFT_OUT_FOLDERS: AtomicI64 = AtomicI64::new(0);
+
+/// How many sessions the last read of the tree left out, as
+/// [`LEFT_OUT_FOLDERS`] has the folders.
+static LEFT_OUT_SESSIONS: AtomicI64 = AtomicI64::new(0);
+
+/// Log how many of the `seen` rows of `table` a read of the tree left out,
+/// other roles' rows for being longer than the app writes or beyond
+/// `budget`, where that is
+/// another number than the read before it gave.
+fn note_left_out(table: &str, budget: i64, last: &AtomicI64, seen: i64, read: usize) {
+    let read = i64::try_from(read).unwrap_or(i64::MAX);
+    let left_out = seen.saturating_sub(read).max(0);
+    let before = last.swap(left_out, Ordering::Relaxed);
+    if left_out > 0 && left_out != before {
+        tracing::warn!(
+            table,
+            left_out,
+            budget_mib = budget / (1024 * 1024),
+            "Rows of the shared database were not read: a text in them is longer than \
+             the app writes one, or they are past what the app reads of the table"
+        );
+    }
+}
+
+/// How many rows the role can see, as a statement with `seen` in each row
+/// counted them, or as `count` counts them where there is no row.
+async fn seen_rows(pool: &PgPool, rows: &[PgRow], count: &'static str) -> DbResult<i64> {
+    match rows.first() {
+        Some(row) => row
+            .try_get("seen")
+            .map_err(|e| format!("Failed to count rows: {e}")),
+        None => sqlx::query_scalar(count)
+            .fetch_one(pool)
+            .await
+            .map_err(|e| format!("Failed to count rows: {e}")),
+    }
+}
+
 /// What a search looks at of the folders: the ID and the beginning of the
 /// name of each folder whose name has `$1` in it, which is the query's
 /// [`SearchNeedle::database_part`], once the letters of ASCII in the name
@@ -312,11 +664,13 @@ fn row_to_credential(row: &PgRow) -> DbResult<Credential> {
 /// at, as far as it looks, [`TEXT_LOOKED_AT`](super::TEXT_LOOKED_AT)
 /// characters of a name; the rows that are found are read whole afterwards,
 /// by their IDs ([`FOLDERS_FOUND`]). An ID is cut as well, to 64
-/// characters, so that a row is not long by its ID. One of the app's has
-/// 36, and a row with another is no row the app can list: found with an ID
-/// that was cut, it is not read by the second statement, and found with a
-/// shorter one that is none, it fails the search when it is read, as it
-/// fails a read of the tree.
+/// characters, so that a row of the role's own is not long by its ID;
+/// another role's row is read only with IDs shaped as the app's
+/// ([`folder_fits!`]). One of the app's has 36, and a row of the role's
+/// own with another is no row the app can list: found with an ID that was
+/// cut, it is not read by the second statement, and found with a shorter
+/// one that is none, it fails the search when it is read, as it fails a
+/// read of the tree.
 ///
 /// `left` and `length` count characters, in the encoding of the database.
 /// A database of the encoding `SQL_ASCII` has none, and they count bytes
@@ -332,10 +686,15 @@ fn row_to_credential(row: &PgRow) -> DbResult<Credential> {
 /// one comparison is of two `integer`s, for which `pg_catalog` has an
 /// operator of exactly those types (docs/DESIGN.md §4.5.1, on operators in
 /// `public`).
-pub(crate) const FOLDERS_FOR_SEARCH: &str = "SELECT pg_catalog.left(id, 64) AS id, \
+pub(crate) const FOLDERS_FOR_SEARCH: &str = concat!(
+    readable_folders!(),
+    "SELECT pg_catalog.left(id, 64) AS id, \
         pg_catalog.left(name, 4096) AS name \
-     FROM folders \
-     WHERE pg_catalog.strpos(pg_catalog.lower(name COLLATE pg_catalog.\"C\"), $1) > 0";
+     FROM readable \
+     WHERE ",
+    within_folder_budget!(),
+    " AND pg_catalog.strpos(pg_catalog.lower(name COLLATE pg_catalog.\"C\"), $1) > 0"
+);
 
 /// What a search looks at of the sessions, as [`FOLDERS_FOR_SEARCH`] has it
 /// of the folders: the ID and the beginnings of the name, host, user name
@@ -354,30 +713,47 @@ pub(crate) const FOLDERS_FOR_SEARCH: &str = "SELECT pg_catalog.left(id, 64) AS i
 /// row sent for every search, by a backslash in its tags, and every row is
 /// sent for a query with an empty `$1`; what is sent of a row has the
 /// lengths above, whatever the row holds.
-pub(crate) const SESSIONS_FOR_SEARCH: &str = "SELECT pg_catalog.left(id, 64) AS id, \
+pub(crate) const SESSIONS_FOR_SEARCH: &str = concat!(
+    readable_sessions!(),
+    "SELECT pg_catalog.left(id, 64) AS id, \
         pg_catalog.left(name, 4096) AS name, \
         pg_catalog.left(hostname, 4096) AS hostname, \
         pg_catalog.left(username, 4096) AS username, \
         pg_catalog.left(tags, 65537) AS tags \
-     FROM sessions \
-     WHERE pg_catalog.strpos(pg_catalog.lower(name COLLATE pg_catalog.\"C\"), $1) > 0 \
+     FROM readable \
+     WHERE ",
+    within_session_budget!(),
+    " AND (pg_catalog.strpos(pg_catalog.lower(name COLLATE pg_catalog.\"C\"), $1) > 0 \
         OR pg_catalog.strpos(pg_catalog.lower(hostname COLLATE pg_catalog.\"C\"), $1) > 0 \
         OR pg_catalog.strpos(pg_catalog.lower(username COLLATE pg_catalog.\"C\"), $1) > 0 \
         OR pg_catalog.strpos(pg_catalog.lower(tags COLLATE pg_catalog.\"C\"), $1) > 0 \
         OR (pg_catalog.length(tags) <= 65536 \
-            AND pg_catalog.strpos(tags COLLATE pg_catalog.\"C\", pg_catalog.chr(92)) > 0)";
+            AND pg_catalog.strpos(tags COLLATE pg_catalog.\"C\", pg_catalog.chr(92)) > 0))"
+);
 
 /// The folders a search found, whole and in the order the tree lists them:
 /// those with one of the IDs in `$1`. The comparison is of two `text`s, as
 /// the app's other statements compare an ID.
-const FOLDERS_FOUND: &str = "SELECT id, name, parent_id, sort_order, owner, visibility \
-     FROM folders WHERE id = ANY($1) \
-     ORDER BY sort_order ASC, name ASC";
+const FOLDERS_FOUND: &str = concat!(
+    readable_folders!(),
+    "SELECT id, name, parent_id, sort_order, owner, visibility \
+     FROM readable WHERE ",
+    within_folder_budget!(),
+    " AND id = ANY($1) \
+     ORDER BY sort_order ASC, name ASC"
+);
 
 /// The sessions a search found, as [`FOLDERS_FOUND`] has the folders.
-const SESSIONS_FOUND: &str = "SELECT id, folder_id, name, hostname, port, protocol, username, auth_method, jump_host_id, tags, icon, sort_order, highlight_profile_id, credential_profile_id, legacy_algorithms, owner, visibility, login_sequence_id \
-     FROM sessions WHERE id = ANY($1) \
-     ORDER BY sort_order ASC, name ASC";
+const SESSIONS_FOUND: &str = concat!(
+    readable_sessions!(),
+    "SELECT id, folder_id, name, hostname, port, protocol, username, auth_method, \
+         jump_host_id, tags, icon, sort_order, highlight_profile_id, credential_profile_id, \
+         legacy_algorithms, owner, visibility, login_sequence_id \
+     FROM readable WHERE ",
+    within_session_budget!(),
+    " AND id = ANY($1) \
+     ORDER BY sort_order ASC, name ASC"
+);
 
 /// The statements of a search, in the transaction on `conn` and with the
 /// time limit of a search's statements: the rows of the folders and of the
@@ -699,10 +1075,12 @@ async fn try_move_folder(
     .await
     .map_err(move_failed("Failed to lock sibling folders"))?;
 
-    let sort_order: i32 = sqlx::query_scalar(
-        "SELECT COALESCE(MAX(sort_order), -1) + 1 FROM folders \
-         WHERE parent_id IS NOT DISTINCT FROM $1",
-    )
+    let sort_order: i32 = sqlx::query_scalar(concat!(
+        "SELECT ",
+        next_sort_order!(),
+        " FROM folders \
+         WHERE parent_id IS NOT DISTINCT FROM $1"
+    ))
     .bind(&parent_str)
     .fetch_one(&mut *tx)
     .await
@@ -771,10 +1149,12 @@ impl DatabaseProvider for PostgresProvider {
         .await
         .map_err(|e| format!("Failed to lock sibling folders: {e}"))?;
 
-        let sort_order: i32 = sqlx::query_scalar(
-            "SELECT COALESCE(MAX(sort_order), -1) + 1 FROM folders \
-             WHERE parent_id IS NOT DISTINCT FROM $1",
-        )
+        let sort_order: i32 = sqlx::query_scalar(concat!(
+            "SELECT ",
+            next_sort_order!(),
+            " FROM folders \
+             WHERE parent_id IS NOT DISTINCT FROM $1"
+        ))
         .bind(&parent_str)
         .fetch_one(&mut *tx)
         .await
@@ -812,31 +1192,35 @@ impl DatabaseProvider for PostgresProvider {
     }
 
     async fn list_folders(&self) -> DbResult<Vec<Folder>> {
-        let rows = sqlx::query(
-            "SELECT id, name, parent_id, sort_order, owner, visibility \
-             FROM folders ORDER BY sort_order ASC, name ASC",
-        )
-        .fetch_all(&self.pool)
-        .await
-        .map_err(|e| format!("Failed to list folders: {e}"))?;
+        let rows = sqlx::query(LIST_FOLDERS)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| format!("Failed to list folders: {e}"))?;
+        let seen = seen_rows(&self.pool, &rows, COUNT_FOLDERS).await?;
+        note_left_out(
+            "folders",
+            FOLDER_TEXT_BUDGET,
+            &LEFT_OUT_FOLDERS,
+            seen,
+            rows.len(),
+        );
 
         rows.iter().map(row_to_folder).collect()
     }
 
     async fn folder_owners_in(&self, parent: Option<Uuid>) -> DbResult<Vec<(Uuid, String)>> {
-        let rows =
-            sqlx::query("SELECT id, owner FROM folders WHERE parent_id IS NOT DISTINCT FROM $1")
-                .bind(parent.map(|id| id.to_string()))
-                .fetch_all(&self.pool)
-                .await
-                .map_err(|e| format!("Failed to list folders: {e}"))?;
+        let rows = sqlx::query(FOLDER_OWNERS_IN)
+            .bind(parent.map(|id| id.to_string()))
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| format!("Failed to list folders: {e}"))?;
         rows.iter()
             .map(|row| Ok((parse_uuid(row.get("id"))?, row.get("owner"))))
             .collect()
     }
 
     async fn session_owners_in(&self, folder: Uuid) -> DbResult<Vec<(Uuid, String)>> {
-        let rows = sqlx::query("SELECT id, owner FROM sessions WHERE folder_id = $1")
+        let rows = sqlx::query(SESSION_OWNERS_IN)
             .bind(folder.to_string())
             .fetch_all(&self.pool)
             .await
@@ -1000,9 +1384,11 @@ impl DatabaseProvider for PostgresProvider {
         .await
         .map_err(|e| format!("Failed to lock sibling sessions: {e}"))?;
 
-        let sort_order: i32 = sqlx::query_scalar(
-            "SELECT COALESCE(MAX(sort_order), -1) + 1 FROM sessions WHERE folder_id = $1",
-        )
+        let sort_order: i32 = sqlx::query_scalar(concat!(
+            "SELECT ",
+            next_sort_order!(),
+            " FROM sessions WHERE folder_id = $1"
+        ))
         .bind(&folder_str)
         .fetch_one(&mut *tx)
         .await
@@ -1068,14 +1454,11 @@ impl DatabaseProvider for PostgresProvider {
     }
 
     async fn get_session(&self, id: Uuid) -> DbResult<Option<Session>> {
-        let row = sqlx::query(
-            "SELECT id, folder_id, name, hostname, port, protocol, username, auth_method, jump_host_id, tags, icon, sort_order, highlight_profile_id, credential_profile_id, legacy_algorithms, owner, visibility, login_sequence_id \
-             FROM sessions WHERE id = $1",
-        )
-        .bind(id.to_string())
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(|e| format!("Failed to get session: {e}"))?;
+        let row = sqlx::query(GET_SESSION)
+            .bind(id.to_string())
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| format!("Failed to get session: {e}"))?;
 
         match row {
             Some(r) => Ok(Some(row_to_session(&r)?)),
@@ -1084,13 +1467,18 @@ impl DatabaseProvider for PostgresProvider {
     }
 
     async fn list_all_sessions(&self) -> DbResult<Vec<Session>> {
-        let rows = sqlx::query(
-            "SELECT id, folder_id, name, hostname, port, protocol, username, auth_method, jump_host_id, tags, icon, sort_order, highlight_profile_id, credential_profile_id, legacy_algorithms, owner, visibility, login_sequence_id \
-             FROM sessions ORDER BY sort_order ASC, name ASC",
-        )
-        .fetch_all(&self.pool)
-        .await
-        .map_err(|e| format!("Failed to list sessions: {e}"))?;
+        let rows = sqlx::query(LIST_SESSIONS)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| format!("Failed to list sessions: {e}"))?;
+        let seen = seen_rows(&self.pool, &rows, COUNT_SESSIONS).await?;
+        note_left_out(
+            "sessions",
+            SESSION_TEXT_BUDGET,
+            &LEFT_OUT_SESSIONS,
+            seen,
+            rows.len(),
+        );
 
         rows.iter().map(row_to_session).collect()
     }
@@ -1202,9 +1590,11 @@ impl DatabaseProvider for PostgresProvider {
         .await
         .map_err(|e| format!("Failed to lock sibling sessions: {e}"))?;
 
-        let sort_order: i32 = sqlx::query_scalar(
-            "SELECT COALESCE(MAX(sort_order), -1) + 1 FROM sessions WHERE folder_id = $1",
-        )
+        let sort_order: i32 = sqlx::query_scalar(concat!(
+            "SELECT ",
+            next_sort_order!(),
+            " FROM sessions WHERE folder_id = $1"
+        ))
         .bind(&folder_str)
         .fetch_one(&mut *tx)
         .await
@@ -1302,15 +1692,11 @@ impl DatabaseProvider for PostgresProvider {
             .map_err(|e| format!("Failed to begin transaction: {e}"))?;
 
         lock_own_folders(&mut tx, parent_str.as_deref()).await?;
-        let rows = sqlx::query(
-            "SELECT id FROM folders \
-             WHERE parent_id IS NOT DISTINCT FROM $1 \
-             ORDER BY name ASC, id ASC",
-        )
-        .bind(&parent_str)
-        .fetch_all(&mut *tx)
-        .await
-        .map_err(|e| format!("Failed to sort folders: {e}"))?;
+        let rows = sqlx::query(FOLDER_IDS_BY_NAME)
+            .bind(&parent_str)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(|e| format!("Failed to sort folders: {e}"))?;
         let ids: Vec<String> = rows.iter().map(|row| row.get("id")).collect();
 
         number_own_folders(&mut tx, parent_str.as_deref(), &ids).await?;
@@ -1330,12 +1716,11 @@ impl DatabaseProvider for PostgresProvider {
             .map_err(|e| format!("Failed to begin transaction: {e}"))?;
 
         lock_own_sessions(&mut tx, &folder_str).await?;
-        let rows =
-            sqlx::query("SELECT id FROM sessions WHERE folder_id = $1 ORDER BY name ASC, id ASC")
-                .bind(&folder_str)
-                .fetch_all(&mut *tx)
-                .await
-                .map_err(|e| format!("Failed to sort sessions: {e}"))?;
+        let rows = sqlx::query(SESSION_IDS_BY_NAME)
+            .bind(&folder_str)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(|e| format!("Failed to sort sessions: {e}"))?;
         let ids: Vec<String> = rows.iter().map(|row| row.get("id")).collect();
 
         number_own_sessions(&mut tx, &folder_str, &ids).await?;
@@ -1357,13 +1742,11 @@ impl DatabaseProvider for PostgresProvider {
         lock_own_sessions(&mut tx, &folder_str).await?;
         // By name first, so that sessions with the same host come in the
         // same order every time.
-        let rows = sqlx::query(
-            "SELECT id, hostname FROM sessions WHERE folder_id = $1 ORDER BY name ASC, id ASC",
-        )
-        .bind(&folder_str)
-        .fetch_all(&mut *tx)
-        .await
-        .map_err(|e| format!("Failed to sort sessions: {e}"))?;
+        let rows = sqlx::query(SESSION_HOSTS_BY_NAME)
+            .bind(&folder_str)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(|e| format!("Failed to sort sessions: {e}"))?;
 
         let mut pairs: Vec<(String, String)> = rows
             .iter()
@@ -2009,18 +2392,14 @@ impl DatabaseProvider for PostgresProvider {
     }
 
     async fn data_fingerprint(&self) -> DbResult<DataFingerprint> {
-        let folder_rows =
-            sqlx::query("SELECT id, name, sort_order, visibility FROM folders ORDER BY id")
-                .fetch_all(&self.pool)
-                .await
-                .map_err(|e| format!("Failed to fingerprint folders: {e}"))?;
-        let session_rows = sqlx::query(
-            "SELECT id, name, hostname, port, folder_id, sort_order, visibility \
-             FROM sessions ORDER BY id",
-        )
-        .fetch_all(&self.pool)
-        .await
-        .map_err(|e| format!("Failed to fingerprint sessions: {e}"))?;
+        let folder_rows = sqlx::query(FINGERPRINT_FOLDERS)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| format!("Failed to fingerprint folders: {e}"))?;
+        let session_rows = sqlx::query(FINGERPRINT_SESSIONS)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| format!("Failed to fingerprint sessions: {e}"))?;
 
         let mut hasher = DefaultHasher::new();
         folder_rows.len().hash(&mut hasher);
@@ -2054,5 +2433,52 @@ impl DatabaseProvider for PostgresProvider {
         Ok(DataFingerprint {
             hash: format!("{:x}", hasher.finish()),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_read_of_the_tree_keeps_to_the_budgets() {
+        let folders = format!("read_up_to <= {FOLDER_TEXT_BUDGET}::pg_catalog.int8");
+        let sessions = format!("read_up_to <= {SESSION_TEXT_BUDGET}::pg_catalog.int8");
+        for statement in [
+            LIST_FOLDERS,
+            FOLDER_OWNERS_IN,
+            FOLDER_IDS_BY_NAME,
+            FOLDERS_FOR_SEARCH,
+            FOLDERS_FOUND,
+            FINGERPRINT_FOLDERS,
+        ] {
+            assert!(statement.contains(&folders), "{statement}");
+            assert!(statement.contains(folder_fits!()), "{statement}");
+        }
+        for statement in [
+            LIST_SESSIONS,
+            SESSION_OWNERS_IN,
+            SESSION_IDS_BY_NAME,
+            SESSION_HOSTS_BY_NAME,
+            SESSIONS_FOR_SEARCH,
+            SESSIONS_FOUND,
+            FINGERPRINT_SESSIONS,
+        ] {
+            assert!(statement.contains(&sessions), "{statement}");
+            assert!(statement.contains(session_fits!()), "{statement}");
+        }
+        assert!(GET_SESSION.contains(session_fits!()));
+    }
+
+    #[test]
+    fn rows_left_out_are_logged_when_their_number_changes() {
+        let last = AtomicI64::new(0);
+        note_left_out("t", 1, &last, 10, 10);
+        assert_eq!(last.load(Ordering::Relaxed), 0);
+        note_left_out("t", 1, &last, 12, 10);
+        assert_eq!(last.load(Ordering::Relaxed), 2);
+        // Rows that came in between the read and the count are no less.
+        note_left_out("t", 1, &last, 9, 10);
+        assert_eq!(last.load(Ordering::Relaxed), 0);
     }
 }

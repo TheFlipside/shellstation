@@ -1048,7 +1048,7 @@ mod tests {
         // The server's statements send that much of a text, and no more,
         // and of an ID what is more than one of the app's has.
         for statement in [postgres::FOLDERS_FOR_SEARCH, postgres::SESSIONS_FOR_SEARCH] {
-            assert!(statement.starts_with("SELECT pg_catalog.left(id, 64) AS id,"));
+            assert!(statement.contains("SELECT pg_catalog.left(id, 64) AS id,"));
         }
         assert!(Uuid::new_v4().to_string().len() < 64);
         assert!(postgres::FOLDERS_FOR_SEARCH

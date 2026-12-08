@@ -3759,6 +3759,220 @@ mod tests {
         assert_eq!(limit().await, "1min");
     }
 
+    /// What the app reads of other roles' rows, against a real server: one
+    /// with a text longer than the app writes is left out, the role's own
+    /// are always read, and the others only as far as the budget goes.
+    /// Same server as for `shared_rows_keep_their_owner`; run with
+    /// `--ignored long_rows`.
+    #[tokio::test]
+    #[ignore = "needs a throwaway PostgreSQL server in SHELLSTATION_TEST_PG_URL"]
+    async fn long_rows_of_others_are_not_read() {
+        with_rls_test_database(check_long_rows_of_others_are_not_read).await;
+    }
+
+    async fn check_long_rows_of_others_are_not_read(
+        opts: sqlx::postgres::PgConnectOptions,
+        admin: String,
+        alice: String,
+        bob: String,
+    ) {
+        use db::DatabaseProvider;
+
+        // One connection, so each SET ROLE holds for the app's statements.
+        let pool = PgPoolOptions::new()
+            .max_connections(1)
+            .connect_with(opts.clone())
+            .await
+            .unwrap();
+        prepare_rls_test_database(&pool, &admin, &alice, &bob).await;
+        let app = PostgresProvider::new(pool.clone());
+
+        // Bob shares a folder, one with a name longer than the app writes,
+        // and in the first a session that fits and two that do not, by
+        // their host and by their tags. Alice has a session of her own
+        // with a host as long. Made by a superuser, who may write any
+        // owner and any length.
+        let (shared, long_folder, own) = (
+            uuid::Uuid::new_v4(),
+            uuid::Uuid::new_v4(),
+            uuid::Uuid::new_v4(),
+        );
+        let (long_host, alices_long) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+        for sql in [
+            "RESET ROLE".to_string(),
+            format!(
+                "INSERT INTO folders (id, name, parent_id, sort_order, owner, visibility) VALUES \
+                 ('{shared}', 'shared', NULL, 0, '{bob}', 'shared'), \
+                 ('{long_folder}', repeat('n', 1025), NULL, 1, '{bob}', 'shared'), \
+                 ('{own}', 'own', NULL, 2, '{alice}', 'personal')"
+            ),
+            format!(
+                "INSERT INTO sessions (id, folder_id, name, hostname, username, tags, owner, visibility) VALUES \
+                 ('{}', '{shared}', 'bob-fits', repeat('h', 1024), repeat('u', 4096), '[]', '{bob}', 'shared'), \
+                 ('{long_host}', '{shared}', 'bob-long-host', repeat('h', 1025), '', '[]', '{bob}', 'shared'), \
+                 ('{}', '{shared}', 'bob-long-tags', 'h', '', repeat('t', 4097), '{bob}', 'shared'), \
+                 ('{alices_long}', '{own}', 'alice-long', repeat('h', 100000), '', '[]', '{alice}', 'personal')",
+                uuid::Uuid::new_v4(),
+                uuid::Uuid::new_v4()
+            ),
+            // IDs that are none, of a folder, of a session, and of what a
+            // session names, which made every read fail; and the largest
+            // place at the top level, after which the next overflowed.
+            format!(
+                "INSERT INTO folders (id, name, parent_id, sort_order, owner, visibility) VALUES \
+                 ('not-an-id', 'bad-id', NULL, 2147483647, '{bob}', 'shared')"
+            ),
+            format!(
+                "INSERT INTO sessions (id, folder_id, name, hostname, username, tags, owner, visibility, login_sequence_id) VALUES \
+                 ('not-an-id', '{shared}', 'bob-bad-id', 'h', '', '[]', '{bob}', 'shared', NULL), \
+                 ('{}', '{shared}', 'bob-bad-sequence', 'h', '', '[]', '{bob}', 'shared', 'x')",
+                uuid::Uuid::new_v4()
+            ),
+        ] {
+            pg_exec(&pool, &sql).await.expect(&sql);
+        }
+        let folder_names = || {
+            let app = &app;
+            async move {
+                let mut names: Vec<String> = app
+                    .list_folders()
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .map(|f| f.name)
+                    .collect();
+                names.sort();
+                names
+            }
+        };
+        let session_names = || {
+            let app = &app;
+            async move {
+                let mut names: Vec<String> = app
+                    .list_all_sessions()
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .map(|s| s.name)
+                    .collect();
+                names.sort();
+                names
+            }
+        };
+
+        // Alice reads bob's rows that fit and her own, however long.
+        pg_exec(&pool, &format!("SET ROLE {alice}")).await.unwrap();
+        assert_eq!(folder_names().await, ["own", "shared"]);
+        // And can still put a folder at the end of the top level.
+        let top = app
+            .create_folder(db::models::NewFolder {
+                name: "new".to_string(),
+                parent_id: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(top.sort_order, i32::MAX);
+        app.delete_folder(top.id).await.unwrap();
+        assert_eq!(session_names().await, ["alice-long", "bob-fits"]);
+        assert!(app.get_session(long_host).await.unwrap().is_none());
+        assert!(app.get_session(alices_long).await.unwrap().is_some());
+        let names =
+            |found: Vec<db::models::Session>| found.into_iter().map(|s| s.name).collect::<Vec<_>>();
+        assert_eq!(names(app.search("bob").await.unwrap().1), ["bob-fits"]);
+        assert!(app.search("nnn").await.unwrap().0.is_empty());
+        let mut top: Vec<uuid::Uuid> = app
+            .folder_owners_in(None)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        top.sort();
+        let mut expected = vec![shared, own];
+        expected.sort();
+        assert_eq!(top, expected);
+        assert_eq!(app.session_owners_in(shared).await.unwrap().len(), 1);
+        // A change to a row that is not read is no change to what the
+        // tree shows.
+        let before = app.data_fingerprint().await.unwrap().hash;
+        pg_exec(&pool, "RESET ROLE").await.unwrap();
+        pg_exec(
+            &pool,
+            &format!("UPDATE sessions SET hostname = repeat('g', 2000) WHERE id = '{long_host}'"),
+        )
+        .await
+        .unwrap();
+        pg_exec(&pool, &format!("SET ROLE {alice}")).await.unwrap();
+        assert_eq!(app.data_fingerprint().await.unwrap().hash, before);
+        // Bob reads all of his own, but for the rows with IDs that are none,
+        // which fail his reads as they did before: they are his to remove.
+        pg_exec(&pool, "RESET ROLE").await.unwrap();
+        for table in ["sessions", "folders"] {
+            pg_exec(
+                &pool,
+                &format!("DELETE FROM {table} WHERE id = 'not-an-id' OR name = 'bob-bad-sequence'"),
+            )
+            .await
+            .unwrap();
+        }
+        pg_exec(&pool, &format!("SET ROLE {bob}")).await.unwrap();
+        assert_eq!(folder_names().await.len(), 2);
+        assert_eq!(
+            session_names().await,
+            ["bob-fits", "bob-long-host", "bob-long-tags"]
+        );
+        assert!(app.get_session(long_host).await.unwrap().is_some());
+
+        // More of bob's shared rows than the budgets take: alice reads her
+        // own and as many of his as fit in them, and bob all of his.
+        // Each a little over 1000 and 4000 bytes, and a thousand more of
+        // each than the budgets take of that.
+        let folder_bulk = usize::try_from(db::postgres::FOLDER_TEXT_BUDGET / 1000).unwrap() + 1000;
+        let session_bulk =
+            usize::try_from(db::postgres::SESSION_TEXT_BUDGET / 4000).unwrap() + 1000;
+        pg_exec(&pool, "RESET ROLE").await.unwrap();
+        for sql in [
+            format!(
+                "INSERT INTO folders (id, name, parent_id, sort_order, owner, visibility) \
+                 SELECT gen_random_uuid()::text, repeat('b', 1000) || i, NULL, 10, '{bob}', 'shared' \
+                 FROM generate_series(1, {folder_bulk}) i"
+            ),
+            format!(
+                "INSERT INTO sessions (id, folder_id, name, hostname, username, tags, owner, visibility) \
+                 SELECT gen_random_uuid()::text, '{shared}', 'bulk' || i, 'h', repeat('u', 4000), '[]', '{bob}', 'shared' \
+                 FROM generate_series(1, {session_bulk}) i"
+            ),
+        ] {
+            pg_exec(&pool, &sql).await.expect(&sql);
+        }
+        pg_exec(&pool, &format!("SET ROLE {alice}")).await.unwrap();
+        let folders = app.list_folders().await.unwrap();
+        let read = folders.iter().filter(|f| f.name.starts_with("bbb")).count();
+        assert!(read > 0 && read < folder_bulk, "{read}");
+        assert!(folders.iter().any(|f| f.id == own));
+        assert!(folders.iter().any(|f| f.id == shared));
+        let text: usize = folders
+            .iter()
+            .map(|f| f.id.to_string().len() + f.name.len() + f.owner.len() + f.visibility.len())
+            .sum();
+        assert!(text <= 16 * 1024 * 1024, "{text}");
+        let sessions = app.list_all_sessions().await.unwrap();
+        let read = sessions
+            .iter()
+            .filter(|s| s.name.starts_with("bulk"))
+            .count();
+        assert!(read > 0 && read < session_bulk, "{read}");
+        assert!(sessions.iter().any(|s| s.id == alices_long));
+        assert!(sessions.iter().any(|s| s.name == "bob-fits"));
+        pg_exec(&pool, &format!("SET ROLE {bob}")).await.unwrap();
+        assert_eq!(app.list_folders().await.unwrap().len(), folder_bulk + 2);
+        assert_eq!(
+            app.list_all_sessions().await.unwrap().len(),
+            session_bulk + 3
+        );
+        pg_exec(&pool, "RESET ROLE").await.unwrap();
+    }
+
     /// Where other users' rows come among a role's own after a reorder or a
     /// sort, against a real server: the role's own rows are numbered, the
     /// others' keep their owner's numbers, and the order kept locally lays
