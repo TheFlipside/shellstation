@@ -200,6 +200,11 @@ pub async fn establish_telnet_connection(
         login_sequence,
     } = params;
 
+    // A host that no host name is, as an SSH connect refuses it: one with an
+    // invisible or reordering character in it shows as another host than
+    // the one connected to.
+    crate::ssh::validate_host_name(&host)?;
+
     // The lookup and the connection share one timeout, as they do when the
     // name is connected to.
     let deadline =

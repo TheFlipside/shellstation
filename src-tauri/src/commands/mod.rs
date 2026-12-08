@@ -1057,12 +1057,29 @@ fn validate_port(port: i32) -> Result<(), String> {
 
 /// Maximum length for session string fields to prevent resource exhaustion.
 const MAX_NAME_LEN: usize = 255;
-const MAX_HOSTNAME_LEN: usize = 255;
+pub(crate) const MAX_HOSTNAME_LEN: usize = 255;
 const MAX_TAGS_LEN: usize = 1024;
 const MAX_ICON_LEN: usize = 128;
 /// A session's user name, in bytes, as **My Login** can confirm it
 /// (`login_pins`). The imports leave a longer one empty.
 pub(crate) const MAX_USERNAME_LEN: usize = 255;
+
+/// Refuse a folder or session name with a character that the imports drop
+/// from one: a control character, or one that reorders or hides text
+/// ([`crate::import::is_display_spoofing_char`]), with which a name could
+/// show as another.
+pub(crate) fn validate_name_characters(name: &str) -> Result<(), String> {
+    if name
+        .chars()
+        .any(|c| c.is_control() || crate::import::is_display_spoofing_char(c))
+    {
+        return Err(
+            "Name must not contain control characters or characters that reorder or hide text"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
 
 fn validate_session_fields(
     name: Option<&str>,
@@ -1074,12 +1091,18 @@ fn validate_session_fields(
         if v.len() > MAX_NAME_LEN {
             return Err(format!("Name too long (max {MAX_NAME_LEN} characters)"));
         }
+        validate_name_characters(v)?;
     }
     if let Some(v) = hostname {
         if v.len() > MAX_HOSTNAME_LEN {
             return Err(format!(
                 "Hostname too long (max {MAX_HOSTNAME_LEN} characters)"
             ));
+        }
+        // What **My Login** cannot confirm, and no session that connects
+        // has: a host that could show as another, or that a connect refuses.
+        if let Some(why) = crate::login_pins::unconfirmable_host(v) {
+            return Err(format!("The session cannot be saved: {why}"));
         }
     }
     if let Some(v) = username {
@@ -1227,6 +1250,72 @@ mod tests {
         ] {
             assert_eq!(user(&at), Ok(()));
             assert!(confirmable(&at));
+        }
+    }
+
+    #[test]
+    fn validate_session_fields_refuses_a_host_my_login_cannot_confirm() {
+        use crate::login_pins::{tests::session, unconfirmable, UsedAs};
+        let host = |h: &str| validate_session_fields(None, Some(h), None, None);
+        let confirmable = |h: &str| {
+            let mut s = session("s");
+            s.hostname = h.to_string();
+            unconfirmable(&s, UsedAs::Target).is_none()
+        };
+        for fine in [
+            "example.com",
+            "10.0.0.1",
+            "[::1]",
+            "fe80::1%eth0",
+            "münchen.example",
+            "router-1_a",
+        ] {
+            assert_eq!(host(fine), Ok(()), "{fine:?}");
+            assert!(confirmable(fine), "{fine:?}");
+        }
+        let cyrillic = "ж".repeat(40);
+        for refused in [
+            "",
+            " example.com",
+            "example.com ",
+            "exa mple.com",
+            "example.com\t",
+            "ex\\ample.com",
+            "exa\u{200B}mple.com",
+            "moc.elpmaxe\u{202E}",
+            "a\u{2066}b",
+            "example.com\u{FE0F}",
+            "x,example.com",
+            "a\u{1b}b",
+            // Each letter written out takes several characters.
+            cyrillic.as_str(),
+        ] {
+            assert!(
+                host(refused)
+                    .unwrap_err()
+                    .starts_with("The session cannot be saved: "),
+                "{refused:?}"
+            );
+            assert!(!confirmable(refused), "{refused:?}");
+        }
+    }
+
+    #[test]
+    fn validate_session_fields_refuses_a_name_with_a_character_the_imports_drop() {
+        let name = |n: &str| validate_session_fields(Some(n), None, None, None);
+        for fine in ["web 1", "Ärger", "שלום", "a\u{200D}b", "x\u{200F}y"] {
+            assert_eq!(name(fine), Ok(()), "{fine:?}");
+            assert_eq!(validate_name_characters(fine), Ok(()), "{fine:?}");
+        }
+        for refused in [
+            "prod\u{202E}txt.exe",
+            "a\u{200B}",
+            "a\nb",
+            "\u{1b}[2J",
+            "a\u{2029}b",
+        ] {
+            assert!(name(refused).is_err(), "{refused:?}");
+            assert!(validate_name_characters(refused).is_err(), "{refused:?}");
         }
     }
 

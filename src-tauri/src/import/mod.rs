@@ -79,9 +79,55 @@ fn strip_and_cap(raw: &str, max_len: usize) -> String {
     }
 }
 
-/// Sanitize an imported folder, session, host or jump-host name.
+/// Sanitize an imported folder or session name.
 fn sanitize_imported_name(raw: &str) -> String {
     strip_and_cap(raw, MAX_IMPORTED_NAME_LEN)
+}
+
+/// A host of an import: with the characters dropped that
+/// [`sanitize_imported_name`] drops, and the other invisible characters
+/// that no host name has ([`crate::ssh::is_invisible_in_host`]), so that it
+/// does not show as another host; and without whitespace at either end,
+/// which no host has and which does not show. Not cut: the data import
+/// refuses a file with a longer one, and the other imports skip the
+/// session, since a host cut short is another host.
+pub(crate) fn strip_imported_host(raw: &str) -> String {
+    strip_imported_text(raw)
+        .chars()
+        .filter(|c| !crate::ssh::is_invisible_in_host(*c))
+        .collect::<String>()
+        .trim_matches(char::is_whitespace)
+        .to_string()
+}
+
+/// A session's tags as the data import stores them. They are kept as a
+/// JSON list of texts, which the session dialog shows each by itself, so
+/// a list has the characters a name drops dropped from each text, as it
+/// reads and not as it may be written with escapes, and whitespace at its
+/// ends; a text that is then empty is left out, as the dialog leaves out an
+/// empty tag, and so is an element that is no text, which no tag is. Tags
+/// that are no such list are taken as text, with those characters dropped.
+/// Never longer than `raw`: the list is written without whitespace, with
+/// the texts' characters beyond ASCII as they are and only those escaped
+/// that must be, of which a control character is not left.
+#[must_use]
+pub(crate) fn strip_imported_tags(raw: &str) -> String {
+    match serde_json::from_str::<Vec<serde_json::Value>>(raw) {
+        Ok(list) => {
+            let tags: Vec<String> = list
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .map(|tag| {
+                    strip_imported_text(tag)
+                        .trim_matches(char::is_whitespace)
+                        .to_string()
+                })
+                .filter(|tag| !tag.is_empty())
+                .collect();
+            serde_json::to_string(&tags).unwrap_or_default()
+        }
+        Err(_) => strip_imported_text(raw),
+    }
 }
 
 /// A folder name, a session name or a host of the data import, with the
@@ -654,7 +700,7 @@ async fn persist_import(
             .unwrap_or(root_folder.id);
 
         let safe_name = sanitize_imported_name(&session.name);
-        let safe_hostname = sanitize_imported_name(&session.hostname);
+        let safe_hostname = strip_imported_host(&session.hostname);
         // `None` for one that is too long, which leaves the session without.
         let safe_username = match session.username.as_deref() {
             Some(raw) => sanitize_imported_username(raw),
@@ -677,11 +723,21 @@ async fn persist_import(
                 None
             }
             // The parsers reject an empty hostname, but one made only of
-            // control or formatting characters is empty only from here on.
+            // control, formatting or space characters is empty only from
+            // here on.
             Some(_) if safe_hostname.is_empty() => {
                 warnings.push(format!(
-                    "Skipped session \"{safe_name}\": no hostname once control and \
-                     formatting characters are removed"
+                    "Skipped session \"{safe_name}\": no hostname once control, \
+                     formatting and space characters are removed"
+                ));
+                None
+            }
+            // Cut short, it would be another host; the app's commands take
+            // no longer one.
+            Some(_) if safe_hostname.len() > crate::commands::MAX_HOSTNAME_LEN => {
+                warnings.push(format!(
+                    "Skipped session \"{safe_name}\": its host is longer than {} bytes",
+                    crate::commands::MAX_HOSTNAME_LEN
                 ));
                 None
             }
@@ -786,6 +842,73 @@ async fn persist_import(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn imported_hosts_lose_whitespace_at_their_ends_and_invisible_characters() {
+        assert_eq!(
+            strip_imported_host(" \u{a0}host.example\t\u{3000}"),
+            "host.example"
+        );
+        assert_eq!(strip_imported_host("ho\u{200B}st"), "host");
+        assert_eq!(strip_imported_host(" \u{202E} "), "");
+        // What a name keeps and no host has.
+        for invisible in [
+            '\u{200C}',
+            '\u{200D}',
+            '\u{200E}',
+            '\u{200F}',
+            '\u{061C}',
+            '\u{FE0F}',
+            '\u{E0041}',
+            '\u{2800}',
+            '\u{115F}',
+            '\u{034F}',
+            '\u{180E}',
+        ] {
+            let host = format!("exa{invisible}mple.com");
+            assert_eq!(strip_imported_host(&host), "example.com", "{invisible:?}");
+        }
+        // An invisible character between whitespace and the host goes too.
+        assert_eq!(strip_imported_host(" \u{2800} host "), "host");
+        // Whitespace inside stays, for a connect to refuse; it shows.
+        assert_eq!(strip_imported_host(" a b "), "a b");
+        // Not cut: the imports skip a host that is too long.
+        let long = format!(" {}", "h".repeat(300));
+        assert_eq!(strip_imported_host(&long).len(), 300);
+    }
+
+    #[test]
+    fn imported_tags_are_cleaned_tag_by_tag() {
+        // Escaped or not, a character a name drops is dropped from a tag.
+        assert_eq!(
+            strip_imported_tags(r#"[" core ","la\u202eb","\u200b", 5, null, "jump\u0007host"]"#),
+            r#"["core","lab","jumphost"]"#
+        );
+        assert_eq!(strip_imported_tags("[\"a\u{202E}\"]"), r#"["a"]"#);
+        assert_eq!(strip_imported_tags(r#"["é", "\u00e9"]"#), r#"["é","é"]"#);
+        assert_eq!(strip_imported_tags("[]"), "[]");
+        assert_eq!(strip_imported_tags(""), "");
+        // What is no list is text.
+        assert_eq!(strip_imported_tags("core,\u{202E}lab\n"), "core,lab");
+        assert_eq!(strip_imported_tags("{\"a\":1}"), "{\"a\":1}");
+        // A tag of whitespace alone is empty; escaped quotes and
+        // backslashes stay, and control characters go.
+        assert_eq!(strip_imported_tags(r#"["\u00a0", "a\tb"]"#), r#"["ab"]"#);
+        assert_eq!(
+            strip_imported_tags(r#"["\u0022", "\\", "x\u007f"]"#),
+            r#"["\"","\\","x"]"#
+        );
+        // Never longer than the file's.
+        for raw in [
+            r#"["\u0022", "\\", "x\u007fy", "\u00a0", "a\nb"]"#,
+            r#"[ "a" , "b" ]"#,
+            r#"["\u00e9\u00e9","\/","\"q\""]"#,
+            r#"["\ud83d\ude00"]"#,
+        ] {
+            let cleaned = strip_imported_tags(raw);
+            assert!(cleaned.len() <= raw.len(), "{raw} -> {cleaned}");
+        }
+    }
 
     #[test]
     fn sanitize_strips_control_characters_but_keeps_spaces() {

@@ -44,6 +44,7 @@ pub async fn folder_create(
             super::MAX_NAME_LEN
         ));
     }
+    super::validate_name_characters(&name)?;
     let parent = parent_id.map(|s| parse_uuid(&s)).transpose()?;
     state
         .0
@@ -81,6 +82,7 @@ pub async fn folder_rename(
             super::MAX_NAME_LEN
         ));
     }
+    super::validate_name_characters(&name)?;
     state.0.rename_folder(parse_uuid(&id)?, &name).await
 }
 

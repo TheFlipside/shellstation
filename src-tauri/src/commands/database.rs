@@ -638,9 +638,9 @@ fn validate_import_data(data: &ExportData) -> Result<(), String> {
                 "Folder name too long: \"{preview}...\" (max 255 chars)",
             ));
         }
-        if made_only_of_dropped_characters(&folder.name) {
+        if empty_once_cleaned(&folder.name) {
             return Err(
-                "A folder name in the file is made only of control and formatting characters"
+                "A folder name in the file is made only of control, formatting and space characters"
                     .to_string(),
             );
         }
@@ -652,18 +652,21 @@ fn validate_import_data(data: &ExportData) -> Result<(), String> {
                 "Session name too long: \"{preview}...\" (max 255 chars)",
             ));
         }
-        if made_only_of_dropped_characters(&session.name) {
+        if empty_once_cleaned(&session.name) {
             return Err(
-                "A session name in the file is made only of control and formatting characters"
+                "A session name in the file is made only of control, formatting and space characters"
                     .to_string(),
             );
         }
         if session.hostname.len() > 255 {
             return Err("Session hostname too long (max 255 chars)".to_string());
         }
-        if made_only_of_dropped_characters(&session.hostname) {
+        // As the import takes a host, which drops more than from a name.
+        if !session.hostname.is_empty()
+            && crate::import::strip_imported_host(&session.hostname).is_empty()
+        {
             return Err(format!(
-                "Session \"{}\" has a host made only of control and formatting characters",
+                "Session \"{}\" has a host made only of control, formatting and space characters",
                 shown(&session.name)
             ));
         }
@@ -707,13 +710,22 @@ fn validate_import_data(data: &ExportData) -> Result<(), String> {
                 "Highlight profile name too long: \"{preview}...\" (max 255 chars)",
             ));
         }
+        if empty_once_cleaned(&profile.name) {
+            return Err(
+                "A highlight profile name in the file is made only of control, formatting and space characters"
+                    .to_string(),
+            );
+        }
         // Rules must be a rule list, as every stored profile's are. The size
         // and count limits of creating one in the app are not applied: a
         // SecureCRT highlight import stores profiles without them.
         serde_json::from_str::<Vec<crate::highlight::HighlightRule>>(&profile.rules).map_err(
             |e| {
+                // The parser's message quotes the file, which may be
+                // someone else's.
+                let error: String = shown(&e.to_string()).chars().take(200).collect();
                 format!(
-                    "Highlight profile \"{}\": invalid rules: {e}",
+                    "Highlight profile \"{}\": invalid rules: {error}",
                     shown(&profile.name)
                 )
             },
@@ -725,6 +737,12 @@ fn validate_import_data(data: &ExportData) -> Result<(), String> {
             return Err(format!(
                 "Login sequence name too long: \"{preview}...\" (max 255 chars)",
             ));
+        }
+        if empty_once_cleaned(&seq.name) {
+            return Err(
+                "A login sequence name in the file is made only of control, formatting and space characters"
+                    .to_string(),
+            );
         }
         super::login_sequence::check_step_limits(&seq.steps)
             .map_err(|e| format!("Login sequence \"{}\": {e}", shown(&seq.name)))?;
@@ -739,12 +757,12 @@ fn shown(name: &str) -> String {
     crate::import::strip_imported_text(name)
 }
 
-/// Whether a folder name, session name or host of the file is made only of
-/// characters that the import drops, and so would be imported empty, which
-/// the app's commands do not save. One that is empty in the file is taken
-/// as it is, as before.
-fn made_only_of_dropped_characters(text: &str) -> bool {
-    !text.is_empty() && shown(text).is_empty()
+/// Whether a name or host of the file is made only of characters that the
+/// import drops and of whitespace, and so would be imported empty, or as
+/// spaces, which the app's dialogs do not save and which is no host. One
+/// that is empty in the file is taken as it is, as before.
+fn empty_once_cleaned(text: &str) -> bool {
+    !text.is_empty() && shown(text).trim_matches(char::is_whitespace).is_empty()
 }
 
 /// Import a JSON export into the live database.
@@ -864,7 +882,9 @@ pub async fn db_import(
 
         let fields = session_fields_to_import(session);
 
-        // Skip sessions that already exist at the same host:port in the same folder.
+        // Skip sessions that already exist at the same host:port in the same
+        // folder. A host stored with whitespace at its ends, as the session
+        // dialog never saved one, does not match its file's copy.
         let key = (fields.hostname.clone(), session.port, remapped_folder);
         if let Some(&existing_id) = existing_session_key.get(&key) {
             session_id_map.insert(session.id, existing_id);
@@ -886,7 +906,7 @@ pub async fn db_import(
                 username: fields.username.unwrap_or_default(),
                 auth_method: session.auth_method.clone(),
                 jump_host_id: None,
-                tags: session.tags.clone(),
+                tags: crate::import::strip_imported_tags(&session.tags),
                 icon: session.icon.clone(),
                 highlight_profile_id: None,
                 credential_profile_id: None,
@@ -962,19 +982,25 @@ pub async fn db_import(
         .list_highlight_profiles()
         .await
         .map_err(|e| format!("Failed to list existing highlight profiles: {e}"))?;
-    let existing_profile_names: HashSet<String> =
+    // The names taken, those of the file's profiles created here included:
+    // two of the file's whose names differ only by characters that are
+    // dropped would otherwise be created under one name.
+    let mut existing_profile_names: HashSet<String> =
         existing_profiles.iter().map(|p| p.name.clone()).collect();
     let mut profile_count = 0u32;
     let mut skipped_profiles = 0u32;
     for profile in &data.highlight_profiles {
-        if existing_profile_names.contains(&profile.name) {
+        // Without the characters a name drops, never empty where the file's
+        // was not (`validate_import_data`).
+        let name = shown(&profile.name);
+        if !existing_profile_names.insert(name.clone()) {
             skipped_profiles += 1;
             continue;
         }
         highlight_db
             .0
             .create_highlight_profile(crate::db::models::NewHighlightProfile {
-                name: profile.name.clone(),
+                name,
                 rules: profile.rules.clone(),
             })
             .await
@@ -993,19 +1019,22 @@ pub async fn db_import(
         .list_login_sequences()
         .await
         .map_err(|e| format!("Failed to list existing login sequences: {e}"))?;
-    let existing_seq_names: HashSet<String> =
+    // As for the highlight profiles.
+    let mut existing_seq_names: HashSet<String> =
         existing_sequences.iter().map(|s| s.name.clone()).collect();
     let mut login_seq_count = 0u32;
     let mut skipped_sequences = 0u32;
     for seq in &data.login_sequences {
-        if existing_seq_names.contains(&seq.name) {
+        // As a highlight profile's name.
+        let name = shown(&seq.name);
+        if !existing_seq_names.insert(name.clone()) {
             skipped_sequences += 1;
             continue;
         }
         login_seq_db
             .0
             .create_login_sequence(crate::db::models::NewLoginSequence {
-                name: seq.name.clone(),
+                name,
                 send_initial_cr: seq.send_initial_cr,
                 steps: seq.steps.clone(),
             })
@@ -1053,8 +1082,12 @@ struct SessionFields {
 /// A session's name, host and user name as the mRemoteNG and `SecureCRT`
 /// imports take them: without control characters and without those that
 /// let text display as something it is not, so that a host connects where
-/// it shows it does, and a user name without whitespace at either end, as
-/// **My Login** can confirm one. A user name longer than the app's commands
+/// it shows it does, and a host and a user name without whitespace at
+/// either end, as **My Login** can confirm one. A host that is still no host
+/// name is taken all the same, since the app's commands took one before and
+/// an export of it is to import again: a connect refuses it, and the
+/// session dialog saves the session only with a host that is one. A user
+/// name longer than the app's commands
 /// take ([`super::MAX_USERNAME_LEN`]) leaves the session without one, and
 /// the summary says so: not refused, as an over-long name or host is, since
 /// the app stored user names of any length before, and an export of them is
@@ -1062,7 +1095,7 @@ struct SessionFields {
 fn session_fields_to_import(session: &Session) -> SessionFields {
     SessionFields {
         name: crate::import::strip_imported_text(&session.name),
-        hostname: crate::import::strip_imported_text(&session.hostname),
+        hostname: crate::import::strip_imported_host(&session.hostname),
         username: crate::import::sanitize_imported_username(&session.username),
     }
 }
@@ -1142,7 +1175,12 @@ fn credentials_to_import(
             Some(Credential {
                 id: Uuid::new_v4(),
                 session_id,
-                username: cred.username.clone(),
+                // As a session's user name; one too long to be one is left
+                // out, as there. Not counted in the summary: these rows are
+                // legacy metadata, which a start turns into a credential
+                // profile whose user name the user sees and can set.
+                username: crate::import::sanitize_imported_username(&cred.username)
+                    .unwrap_or_default(),
                 auth_type: cred.auth_type.clone(),
                 keychain_ref: crate::migrate_legacy::legacy_keychain_ref(session_id),
             })
@@ -1468,6 +1506,58 @@ mod tests {
         assert!(err.contains("Login sequence name too long"));
     }
 
+    #[test]
+    fn a_profile_or_sequence_name_made_only_of_dropped_characters_refuses_the_file() {
+        for blank in ["\u{202E}\u{200B}", " \u{1b}", "\u{3000}"] {
+            let data = ExportData {
+                highlight_profiles: vec![HighlightProfile {
+                    id: Uuid::new_v4(),
+                    name: blank.to_string(),
+                    rules: "[]".to_string(),
+                    sort_order: 0,
+                }],
+                ..Default::default()
+            };
+            assert!(validate_import_data(&data)
+                .unwrap_err()
+                .starts_with("A highlight profile name in the file"));
+            let data = ExportData {
+                login_sequences: vec![LoginSequence {
+                    id: Uuid::new_v4(),
+                    name: blank.to_string(),
+                    send_initial_cr: true,
+                    steps: vec![],
+                    sort_order: 0,
+                }],
+                ..Default::default()
+            };
+            assert!(validate_import_data(&data)
+                .unwrap_err()
+                .starts_with("A login sequence name in the file"));
+        }
+    }
+
+    #[test]
+    fn invalid_rules_are_quoted_without_the_dropped_characters_and_cut() {
+        let data = ExportData {
+            highlight_profiles: vec![HighlightProfile {
+                id: Uuid::new_v4(),
+                name: "p".to_string(),
+                rules: format!("\"\u{202E}evil{}\"", "x".repeat(1000)),
+                sort_order: 0,
+            }],
+            ..Default::default()
+        };
+        let err = validate_import_data(&data).unwrap_err();
+        assert!(
+            err.starts_with("Highlight profile \"p\": invalid rules: "),
+            "{err}"
+        );
+        assert!(!err.contains('\u{202E}'), "{err}");
+        assert!(err.contains("evil"), "{err}");
+        assert!(err.chars().count() < 300, "{err}");
+    }
+
     fn import_of_session(session: Session) -> Result<(), String> {
         validate_import_data(&ExportData {
             sessions: vec![session],
@@ -1557,10 +1647,38 @@ mod tests {
         assert_eq!(
             import_of_session(s),
             Err(
-                "Session \"abc\" has a host made only of control and formatting characters"
+                "Session \"abc\" has a host made only of control, formatting and space characters"
                     .to_string()
             )
         );
+        // Whitespace alone is as empty.
+        for blank in [" ", "\u{3000}\u{200B}", "\t \u{a0}"] {
+            assert!(
+                import_of_session(session("a", blank, 22))
+                    .unwrap_err()
+                    .contains("has a host made only of"),
+                "{blank:?}"
+            );
+            assert!(import_of_session(session(blank, "h", 22))
+                .unwrap_err()
+                .starts_with("A session name in the file"));
+        }
+        // A host made only of invisible characters that no host name has,
+        // which a name keeps.
+        for invisible in ["\u{2800}", " \u{200C}\u{FE0F} ", "\u{E0041}"] {
+            assert!(
+                import_of_session(session("a", invisible, 22))
+                    .unwrap_err()
+                    .contains("has a host made only of"),
+                "{invisible:?}"
+            );
+            // A name keeps them (see the Known issues of `CHANGELOG.md`).
+            assert_eq!(
+                import_of_session(session(invisible, "h", 22)),
+                Ok(()),
+                "{invisible:?}"
+            );
+        }
         // Empty in the file is taken as it is, as before, and so is what
         // keeps a character.
         assert_eq!(import_of_session(session("", "", 22)), Ok(()));
@@ -1587,6 +1705,9 @@ mod tests {
         assert_eq!(fields.name, "prodtxt.exe");
         assert_eq!(fields.hostname, "example.com");
         assert_eq!(fields.username.as_deref(), Some("ad[31mmin"));
+        // A host without whitespace at its ends, which does not show.
+        s.hostname = "\u{a0} example.com\u{3000}\t".to_string();
+        assert_eq!(session_fields_to_import(&s).hostname, "example.com");
         // What the session commands save, then.
         assert_eq!(
             super::super::validate_session_fields(
@@ -1715,6 +1836,19 @@ mod tests {
         );
         assert_ne!(rows[0].id, file[0].id);
         assert_eq!(rows[0].username, "admin");
+    }
+
+    #[test]
+    fn credentials_to_import_take_a_user_name_as_a_session_does() {
+        let created = Uuid::new_v4();
+        let created_sessions = HashMap::from([(created, Uuid::new_v4())]);
+        let mut spoofed = credential_for(created, "x");
+        spoofed.username = " ad\u{202E}min\u{1b}\u{3000}".to_string();
+        let mut long = credential_for(created, "y");
+        long.username = "u".repeat(crate::commands::MAX_USERNAME_LEN + 1);
+        let (rows, _) = credentials_to_import(&[spoofed, long], &created_sessions);
+        assert_eq!(rows[0].username, "admin");
+        assert_eq!(rows[1].username, "");
     }
 
     #[test]

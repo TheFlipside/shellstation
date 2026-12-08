@@ -200,38 +200,14 @@ const MAX_FIELD_CHARS: usize = 255;
 /// longer than is shown, and a user name longer than is shown, with a
 /// control character in it, which a login sequence would type at the host
 /// as a key, or with whitespace at its start or end, which does not show;
-/// the app's own commands refuse all of them (`validate_session_fields`,
-/// which holds a user name to this function's own checks). They take the
-/// rest, though no session that works has any of it: no host at all, or
-/// one with a backslash in it, which reads like a character written out, or
-/// with a space or a control character in it, of which a space at its end
-/// does not show, or with any other character that no host name has and an
-/// SSH connect refuses, an invisible one among them
-/// (`validate_host_name` in `ssh/mod.rs`; a Telnet connect does not ask); or
-/// one that takes more room written out than a host may take, as one of many
-/// letters of another script does, each of them eight characters, which
-/// would put its end far from its start. Such a session is not confirmed
-/// and nothing the user assigned is used for it.
+/// the app's own commands refuse all of them, and a host that
+/// [`unconfirmable_host`] refuses (`validate_session_fields`, which holds a
+/// host and a user name to this function's own checks). Such a session is
+/// not confirmed and nothing the user assigned is used for it.
 #[must_use]
 pub fn unconfirmable(session: &Session, used_as: UsedAs) -> Option<&'static str> {
-    let host = &session.hostname;
-    if host.is_empty() {
-        return Some("it names no host");
-    }
-    if host.chars().count() > MAX_FIELD_CHARS {
-        return Some("its host is longer than a host can be");
-    }
-    if host.contains('\\') {
-        return Some("its host has a backslash in it");
-    }
-    if host.chars().any(|c| c.is_whitespace() || c.is_control()) {
-        return Some("its host has a space or a control character in it");
-    }
-    if crate::ssh::validate_host_name(host).is_err() {
-        return Some("its host has a character in it that no host name has");
-    }
-    if written_out_len(host) > MAX_FIELD_CHARS {
-        return Some("its host takes more room written out than a host can");
+    if let Some(why) = unconfirmable_host(&session.hostname) {
+        return Some(why);
     }
     if !(1..=65535).contains(&session.port) {
         return Some("its port is none");
@@ -250,6 +226,38 @@ pub fn unconfirmable(session: &Session, used_as: UsedAs) -> Option<&'static str>
         if user.starts_with(char::is_whitespace) || user.ends_with(char::is_whitespace) {
             return Some("its user name starts or ends with a space");
         }
+    }
+    None
+}
+
+/// Why a host cannot be confirmed, or `None`: no host at all, one longer
+/// than a host can be, one with a backslash in it, which reads like a
+/// character written out, or with a space or a control character in it, of
+/// which a space at its end does not show, or with any other character that
+/// no host name has and a connect refuses, an invisible one among them
+/// (`validate_host_name` in `ssh/mod.rs`); or one that takes more room
+/// written out than a host may take, as one of many letters of another
+/// script does, each of them eight characters, which would put its end far
+/// from its start. No session that works has any of it.
+#[must_use]
+pub(crate) fn unconfirmable_host(host: &str) -> Option<&'static str> {
+    if host.is_empty() {
+        return Some("it names no host");
+    }
+    if host.chars().count() > MAX_FIELD_CHARS {
+        return Some("its host is longer than a host can be");
+    }
+    if host.contains('\\') {
+        return Some("its host has a backslash in it");
+    }
+    if host.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Some("its host has a space or a control character in it");
+    }
+    if crate::ssh::validate_host_name(host).is_err() {
+        return Some("its host has a character in it that no host name has");
+    }
+    if written_out_len(host) > MAX_FIELD_CHARS {
+        return Some("its host takes more room written out than a host can");
     }
     None
 }

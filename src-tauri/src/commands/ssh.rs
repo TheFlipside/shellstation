@@ -11,6 +11,27 @@ use super::{
     MAX_JUMP_HOPS, MAX_WRITE_SIZE,
 };
 
+/// Refuse a user name typed into Quick Connect that a saved session could
+/// not have (`validate_session_fields`): one longer than 255 bytes, or with
+/// a control character in it, which the tab's title would show as it is,
+/// or with whitespace at its start or end, which does not show there.
+/// Quick Connect trims that whitespace before it sends one.
+fn validate_quick_connect_username(user: &str) -> Result<(), String> {
+    if user.len() > super::MAX_USERNAME_LEN {
+        return Err(format!(
+            "Username too long (max {} bytes)",
+            super::MAX_USERNAME_LEN
+        ));
+    }
+    if user.chars().any(char::is_control) {
+        return Err("Username must not contain control characters".to_string());
+    }
+    if user.starts_with(char::is_whitespace) || user.ends_with(char::is_whitespace) {
+        return Err("Username must not start or end with whitespace".to_string());
+    }
+    Ok(())
+}
+
 /// Connect to a remote host via SSH. Returns the session `ID`.
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
@@ -36,6 +57,13 @@ pub async fn ssh_connect(
     let hops = jump_hops.unwrap_or_default();
     if hops.len() > MAX_JUMP_HOPS {
         return Err(format!("Too many jump hops (max {MAX_JUMP_HOPS})"));
+    }
+    for user in hops
+        .iter()
+        .map(|hop| hop.username.as_str())
+        .chain([username.as_str()])
+    {
+        validate_quick_connect_username(user)?;
     }
     let id = Uuid::new_v4().to_string();
 
@@ -222,4 +250,37 @@ pub async fn ssh_host_verify_response(
     sender
         .send(accept)
         .map_err(|_| "Verification channel closed".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_quick_connect_username;
+
+    #[test]
+    fn quick_connect_takes_a_user_name_a_session_could_have() {
+        for fine in ["admin", "ad min", "Ärger", ""] {
+            assert_eq!(validate_quick_connect_username(fine), Ok(()), "{fine:?}");
+        }
+        for control in ["ad\tmin", "admin\n", "\u{1b}[31m", "a\u{85}b", "a\u{7f}"] {
+            assert!(
+                validate_quick_connect_username(control)
+                    .unwrap_err()
+                    .contains("control"),
+                "{control:?}"
+            );
+        }
+        for spaced in [" admin", "admin ", "\u{a0}admin", "admin\u{3000}"] {
+            assert!(
+                validate_quick_connect_username(spaced)
+                    .unwrap_err()
+                    .contains("whitespace"),
+                "{spaced:?}"
+            );
+        }
+        let at = "u".repeat(crate::commands::MAX_USERNAME_LEN);
+        assert_eq!(validate_quick_connect_username(&at), Ok(()));
+        assert!(validate_quick_connect_username(&format!("{at}u"))
+            .unwrap_err()
+            .starts_with("Username too long"));
+    }
 }

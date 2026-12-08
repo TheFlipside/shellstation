@@ -1176,33 +1176,42 @@ pub(crate) fn validate_host_name(host: &str) -> Result<(), String> {
                     c,
                     '\'' | '"' | '`' | '$' | '\\' | ';' | '&' | '<' | '>' | '(' | ')' | '{' | '}'
                 )
-                || matches!(
-                    c,
-                    '\u{00AD}'
-                        | '\u{034F}'
-                        | '\u{061C}'
-                        | '\u{115F}'..='\u{1160}'
-                        | '\u{17B4}'..='\u{17B5}'
-                        | '\u{180B}'..='\u{180F}'
-                        | '\u{200B}'..='\u{200F}'
-                        | '\u{202A}'..='\u{202E}'
-                        | '\u{2060}'..='\u{2064}'
-                        | '\u{2066}'..='\u{206F}'
-                        | '\u{2800}'
-                        | '\u{3164}'
-                        | '\u{FE00}'..='\u{FE0F}'
-                        | '\u{FEFF}'
-                        | '\u{FFA0}'
-                        | '\u{FFF9}'..='\u{FFFB}'
-                        | '\u{E0000}'..='\u{E007F}'
-                        | '\u{E0100}'..='\u{E01EF}'
-                )
+                || is_invisible_in_host(c)
         });
     if invalid {
         // Debug formatting escapes control characters.
         return Err(format!("Invalid host name {host:?}"));
     }
     Ok(())
+}
+
+/// Whether `c` is one of the invisible characters that [`validate_host_name`]
+/// refuses in a host: bidi controls and marks, zero-width and filler
+/// characters, soft hyphens, variation selectors and tags. No host name has
+/// one, so the imports drop them from a host, where they keep the marks and
+/// joiners that a name in some scripts needs.
+pub(crate) fn is_invisible_in_host(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AD}'
+            | '\u{034F}'
+            | '\u{061C}'
+            | '\u{115F}'..='\u{1160}'
+            | '\u{17B4}'..='\u{17B5}'
+            | '\u{180B}'..='\u{180F}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{206F}'
+            | '\u{2800}'
+            | '\u{3164}'
+            | '\u{FE00}'..='\u{FE0F}'
+            | '\u{FEFF}'
+            | '\u{FFA0}'
+            | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{E0000}'..='\u{E007F}'
+            | '\u{E0100}'..='\u{E01EF}'
+    )
 }
 
 /// The `known_hosts` contents `old` with `name` taken out of every entry (see

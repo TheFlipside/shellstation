@@ -64,6 +64,15 @@ import { useLoginSequenceStore } from "../stores/loginSequenceStore";
 // eslint-disable-next-line @typescript-eslint/no-empty-function
 const noop = (): void => {};
 
+/**
+ * Show why the backend refused to save a folder or session, which it does
+ * for a name or host it does not take. The dialog has closed by then.
+ */
+const toastSaveError = (err: unknown): void => {
+  const msg = err instanceof Error ? err.message : String(err);
+  useToastStore.getState().addToast(msg);
+};
+
 /** Convert a JSON tags array (e.g. '["prod","eu"]') to a display string ("prod, eu"). */
 function tagsToDisplay(json: string): string {
   try {
@@ -970,9 +979,9 @@ export function SessionSidebar(): React.JSX.Element {
               setPendingScrollId(parentId);
             }
           })
-          .catch(noop);
+          .catch(toastSaveError);
       } else if (folderDialog.folderId) {
-        renameFolder(folderDialog.folderId, name).catch(noop);
+        renameFolder(folderDialog.folderId, name).catch(toastSaveError);
       }
       setFolderDialog(null);
       treeRef.current?.focus();
@@ -1012,7 +1021,7 @@ export function SessionSidebar(): React.JSX.Element {
             selectItem(data.folderId, "folder");
             setPendingScrollId(data.folderId);
           })
-          .catch(noop);
+          .catch(toastSaveError);
       } else if (sessionDialog.sessionId) {
         const sid = sessionDialog.sessionId;
         const originalFolderId = sessionDialog.folderId;
@@ -1035,7 +1044,7 @@ export function SessionSidebar(): React.JSX.Element {
             await moveSession(sid, data.folderId);
           }
         };
-        doUpdate().catch(noop);
+        doUpdate().catch(toastSaveError);
       }
       setSessionDialog(null);
       treeRef.current?.focus();
