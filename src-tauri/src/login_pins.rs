@@ -196,9 +196,13 @@ const MAX_FIELD_CHARS: usize = 255;
 /// longer than a host may be. That does not hold for everything a row can
 /// name. A statement of its owner's own can write a protocol that is neither
 /// of the two, which a connect takes for SSH, a port outside 1 to 65535,
-/// which a connect would cut down to another port than is shown, and a host
-/// longer than is shown; the app's own commands refuse all three. They take
-/// the rest, though no session that works has any of it: no host at all, or
+/// which a connect would cut down to another port than is shown, a host
+/// longer than is shown, and a user name longer than is shown, with a
+/// control character in it, which a login sequence would type at the host
+/// as a key, or with whitespace at its start or end, which does not show;
+/// the app's own commands refuse all of them (`validate_session_fields`,
+/// which holds a user name to this function's own checks). They take the
+/// rest, though no session that works has any of it: no host at all, or
 /// one with a backslash in it, which reads like a character written out, or
 /// with a space or a control character in it, of which a space at its end
 /// does not show, or with any other character that no host name has and an
@@ -206,10 +210,8 @@ const MAX_FIELD_CHARS: usize = 255;
 /// (`validate_host_name` in `ssh/mod.rs`; a Telnet connect does not ask); or
 /// one that takes more room written out than a host may take, as one of many
 /// letters of another script does, each of them eight characters, which
-/// would put its end far from its start; and a user name longer than is
-/// shown, with a control character in it, which a login sequence would type
-/// at the host as a key, or with a space at its start or end. Such a session
-/// is not confirmed and nothing the user assigned is used for it.
+/// would put its end far from its start. Such a session is not confirmed
+/// and nothing the user assigned is used for it.
 #[must_use]
 pub fn unconfirmable(session: &Session, used_as: UsedAs) -> Option<&'static str> {
     let host = &session.hostname;

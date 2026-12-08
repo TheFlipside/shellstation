@@ -1086,6 +1086,13 @@ fn validate_session_fields(
         if v.len() > MAX_USERNAME_LEN {
             return Err(format!("Username too long (max {MAX_USERNAME_LEN} bytes)"));
         }
+        // What **My Login** cannot confirm (`login_pins::unconfirmable`).
+        if v.chars().any(char::is_control) {
+            return Err("Username must not contain control characters".to_string());
+        }
+        if v.starts_with(char::is_whitespace) || v.ends_with(char::is_whitespace) {
+            return Err("Username must not start or end with whitespace".to_string());
+        }
     }
     if let Some(v) = tags {
         if v.len() > MAX_TAGS_LEN {
@@ -1183,6 +1190,44 @@ mod tests {
         // Not given is not changed, and empty is no user name.
         assert_eq!(validate_session_fields(None, None, None, None), Ok(()));
         assert_eq!(validate_session_fields(None, None, Some(""), None), Ok(()));
+    }
+
+    #[test]
+    fn validate_session_fields_refuses_a_username_my_login_cannot_confirm() {
+        use crate::login_pins::{tests::session, unconfirmable, UsedAs};
+        let user = |u: &str| validate_session_fields(None, None, Some(u), None);
+        let confirmable = |u: &str| {
+            let mut s = session("s");
+            s.username = u.to_string();
+            unconfirmable(&s, UsedAs::Target).is_none()
+        };
+        for fine in ["admin", "ad min", "Ärger", "\u{202E}admin"] {
+            assert_eq!(user(fine), Ok(()), "{fine:?}");
+            assert!(confirmable(fine), "{fine:?}");
+        }
+        for control in ["ad\tmin", "admin\n", "\u{1b}[31m", "a\u{85}b", "a\u{7f}"] {
+            assert!(
+                user(control).unwrap_err().contains("control"),
+                "{control:?}"
+            );
+            assert!(!confirmable(control), "{control:?}");
+        }
+        for spaced in [" admin", "admin ", "\u{a0}admin", "admin\u{3000}"] {
+            assert!(
+                user(spaced).unwrap_err().contains("whitespace"),
+                "{spaced:?}"
+            );
+            assert!(!confirmable(spaced), "{spaced:?}");
+        }
+        // The longest the commands save can be confirmed, also in letters
+        // of two bytes.
+        for at in [
+            "u".repeat(MAX_USERNAME_LEN),
+            "é".repeat(MAX_USERNAME_LEN / 2),
+        ] {
+            assert_eq!(user(&at), Ok(()));
+            assert!(confirmable(&at));
+        }
     }
 
     #[test]

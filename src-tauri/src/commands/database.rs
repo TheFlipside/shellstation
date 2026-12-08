@@ -633,21 +633,39 @@ fn validate_import_data(data: &ExportData) -> Result<(), String> {
     // Validate individual field lengths.
     for folder in &data.folders {
         if folder.name.len() > 255 {
-            let preview: String = folder.name.chars().take(50).collect();
+            let preview: String = shown(&folder.name).chars().take(50).collect();
             return Err(format!(
                 "Folder name too long: \"{preview}...\" (max 255 chars)",
             ));
         }
+        if made_only_of_dropped_characters(&folder.name) {
+            return Err(
+                "A folder name in the file is made only of control and formatting characters"
+                    .to_string(),
+            );
+        }
     }
     for session in &data.sessions {
         if session.name.len() > 255 {
-            let preview: String = session.name.chars().take(50).collect();
+            let preview: String = shown(&session.name).chars().take(50).collect();
             return Err(format!(
                 "Session name too long: \"{preview}...\" (max 255 chars)",
             ));
         }
+        if made_only_of_dropped_characters(&session.name) {
+            return Err(
+                "A session name in the file is made only of control and formatting characters"
+                    .to_string(),
+            );
+        }
         if session.hostname.len() > 255 {
             return Err("Session hostname too long (max 255 chars)".to_string());
+        }
+        if made_only_of_dropped_characters(&session.hostname) {
+            return Err(format!(
+                "Session \"{}\" has a host made only of control and formatting characters",
+                shown(&session.name)
+            ));
         }
         if session.tags.len() > 1024 {
             return Err("Session tags too long (max 1024 chars)".to_string());
@@ -655,7 +673,8 @@ fn validate_import_data(data: &ExportData) -> Result<(), String> {
         if !(1..=65535).contains(&session.port) {
             return Err(format!(
                 "Invalid port {} in session \"{}\"",
-                session.port, session.name
+                session.port,
+                shown(&session.name)
             ));
         }
         // Only limits the app has always applied to what it stores, so that
@@ -670,20 +689,20 @@ fn validate_import_data(data: &ExportData) -> Result<(), String> {
         if !SESSION_PROTOCOLS.contains(&session.protocol.as_str()) {
             return Err(format!(
                 "Unsupported protocol in session \"{}\"",
-                session.name
+                shown(&session.name)
             ));
         }
         if !SESSION_AUTH_METHODS.contains(&session.auth_method.as_str()) {
             return Err(format!(
                 "Unsupported auth method in session \"{}\"",
-                session.name
+                shown(&session.name)
             ));
         }
     }
 
     for profile in &data.highlight_profiles {
         if profile.name.len() > 255 {
-            let preview: String = profile.name.chars().take(50).collect();
+            let preview: String = shown(&profile.name).chars().take(50).collect();
             return Err(format!(
                 "Highlight profile name too long: \"{preview}...\" (max 255 chars)",
             ));
@@ -691,21 +710,41 @@ fn validate_import_data(data: &ExportData) -> Result<(), String> {
         // Rules must be a rule list, as every stored profile's are. The size
         // and count limits of creating one in the app are not applied: a
         // SecureCRT highlight import stores profiles without them.
-        serde_json::from_str::<Vec<crate::highlight::HighlightRule>>(&profile.rules)
-            .map_err(|e| format!("Highlight profile \"{}\": invalid rules: {e}", profile.name))?;
+        serde_json::from_str::<Vec<crate::highlight::HighlightRule>>(&profile.rules).map_err(
+            |e| {
+                format!(
+                    "Highlight profile \"{}\": invalid rules: {e}",
+                    shown(&profile.name)
+                )
+            },
+        )?;
     }
     for seq in &data.login_sequences {
         if seq.name.len() > 255 {
-            let preview: String = seq.name.chars().take(50).collect();
+            let preview: String = shown(&seq.name).chars().take(50).collect();
             return Err(format!(
                 "Login sequence name too long: \"{preview}...\" (max 255 chars)",
             ));
         }
         super::login_sequence::check_step_limits(&seq.steps)
-            .map_err(|e| format!("Login sequence \"{}\": {e}", seq.name))?;
+            .map_err(|e| format!("Login sequence \"{}\": {e}", shown(&seq.name)))?;
     }
 
     Ok(())
+}
+
+/// A name of the file as an error quotes it: without the characters that
+/// the imports drop from a name, which could make it show as another.
+fn shown(name: &str) -> String {
+    crate::import::strip_imported_text(name)
+}
+
+/// Whether a folder name, session name or host of the file is made only of
+/// characters that the import drops, and so would be imported empty, which
+/// the app's commands do not save. One that is empty in the file is taken
+/// as it is, as before.
+fn made_only_of_dropped_characters(text: &str) -> bool {
+    !text.is_empty() && shown(text).is_empty()
 }
 
 /// Import a JSON export into the live database.
@@ -776,8 +815,13 @@ pub async fn db_import(
             .parent_id
             .and_then(|pid| folder_id_map.get(&pid).copied());
 
+        // Without control and display-spoofing characters, as the other
+        // imports take a name; never empty where the file's was not
+        // (`validate_import_data`).
+        let name = crate::import::strip_imported_text(&folder.name);
+
         // Reuse an existing folder with the same name under the same parent.
-        let key = (folder.name.clone(), remapped_parent);
+        let key = (name.clone(), remapped_parent);
         if let Some(&existing_id) = existing_folder_key.get(&key) {
             folder_id_map.insert(folder.id, existing_id);
             skipped_folders += 1;
@@ -787,11 +831,11 @@ pub async fn db_import(
         let created = state
             .0
             .create_folder(NewFolder {
-                name: folder.name.clone(),
+                name: name.clone(),
                 parent_id: remapped_parent,
             })
             .await
-            .map_err(|e| format!("Failed to import folder '{}': {e}", folder.name))?;
+            .map_err(|e| format!("Failed to import folder '{name}': {e}"))?;
         folder_id_map.insert(folder.id, created.id);
         folder_count += 1;
     }
@@ -814,31 +858,32 @@ pub async fn db_import(
         let Some(remapped_folder) = folder_id_map.get(&session.folder_id).copied() else {
             return Err(format!(
                 "Failed to import session '{}': parent folder was not imported",
-                session.name
+                shown(&session.name)
             ));
         };
 
+        let fields = session_fields_to_import(session);
+
         // Skip sessions that already exist at the same host:port in the same folder.
-        let key = (session.hostname.clone(), session.port, remapped_folder);
+        let key = (fields.hostname.clone(), session.port, remapped_folder);
         if let Some(&existing_id) = existing_session_key.get(&key) {
             session_id_map.insert(session.id, existing_id);
             skipped_sessions += 1;
             continue;
         }
 
-        let username = username_to_import(&session.username);
-        if username.is_none() {
+        if fields.username.is_none() {
             cleared_usernames += 1;
         }
         let created = state
             .0
             .create_session(NewSession {
                 folder_id: remapped_folder,
-                name: session.name.clone(),
-                hostname: session.hostname.clone(),
+                name: fields.name.clone(),
+                hostname: fields.hostname,
                 port: session.port,
                 protocol: session.protocol.clone(),
-                username: username.unwrap_or_default(),
+                username: fields.username.unwrap_or_default(),
                 auth_method: session.auth_method.clone(),
                 jump_host_id: None,
                 tags: session.tags.clone(),
@@ -849,7 +894,7 @@ pub async fn db_import(
                 legacy_algorithms: session.legacy_algorithms,
             })
             .await
-            .map_err(|e| format!("Failed to import session '{}': {e}", session.name))?;
+            .map_err(|e| format!("Failed to import session '{}': {e}", fields.name))?;
         session_id_map.insert(session.id, created.id);
         created_sessions.insert(session.id, created.id);
         session_count += 1;
@@ -890,7 +935,7 @@ pub async fn db_import(
             Err(e) => {
                 return Err(format!(
                     "Failed to set jump host for '{}': {e}",
-                    session.name
+                    shown(&session.name)
                 ))
             }
         }
@@ -933,7 +978,12 @@ pub async fn db_import(
                 rules: profile.rules.clone(),
             })
             .await
-            .map_err(|e| format!("Failed to import highlight profile '{}': {e}", profile.name))?;
+            .map_err(|e| {
+                format!(
+                    "Failed to import highlight profile '{}': {e}",
+                    shown(&profile.name)
+                )
+            })?;
         profile_count += 1;
     }
 
@@ -960,7 +1010,12 @@ pub async fn db_import(
                 steps: seq.steps.clone(),
             })
             .await
-            .map_err(|e| format!("Failed to import login sequence '{}': {e}", seq.name))?;
+            .map_err(|e| {
+                format!(
+                    "Failed to import login sequence '{}': {e}",
+                    shown(&seq.name)
+                )
+            })?;
         login_seq_count += 1;
     }
 
@@ -986,18 +1041,35 @@ pub async fn db_import(
     Ok(summary)
 }
 
-/// The user name a session of the file is created with, or `None` where it
-/// is longer than the app's commands take one ([`super::MAX_USERNAME_LEN`]):
-/// the session is then created without one, and the summary says so. Not
-/// refused, as an over-long name or host is, since the app stored user
-/// names of any length before, and an export of them is to import again;
-/// nor cut, which would make it another user's name.
-fn username_to_import(username: &str) -> Option<String> {
-    (username.len() <= super::MAX_USERNAME_LEN).then(|| username.to_string())
+/// What a session of the file is created with, and looked for among those
+/// there already with.
+struct SessionFields {
+    name: String,
+    hostname: String,
+    /// `None` where it is longer than the app's commands take one.
+    username: Option<String>,
+}
+
+/// A session's name, host and user name as the mRemoteNG and `SecureCRT`
+/// imports take them: without control characters and without those that
+/// let text display as something it is not, so that a host connects where
+/// it shows it does, and a user name without whitespace at either end, as
+/// **My Login** can confirm one. A user name longer than the app's commands
+/// take ([`super::MAX_USERNAME_LEN`]) leaves the session without one, and
+/// the summary says so: not refused, as an over-long name or host is, since
+/// the app stored user names of any length before, and an export of them is
+/// to import again; nor cut, which would make it another user's name.
+fn session_fields_to_import(session: &Session) -> SessionFields {
+    SessionFields {
+        name: crate::import::strip_imported_text(&session.name),
+        hostname: crate::import::strip_imported_text(&session.hostname),
+        username: crate::import::sanitize_imported_username(&session.username),
+    }
 }
 
 /// What the import's summary says about the sessions it created without
-/// their user name; see [`username_to_import`]. Nothing if there are none.
+/// their user name; see [`session_fields_to_import`]. Nothing if there are
+/// none.
 fn cleared_usernames_note(cleared: u32) -> String {
     match cleared {
         0 => String::new(),
@@ -1450,13 +1522,87 @@ mod tests {
     #[test]
     fn a_username_is_imported_up_to_the_commands_limit() {
         let max = super::super::MAX_USERNAME_LEN;
-        assert_eq!(username_to_import("root").as_deref(), Some("root"));
-        assert_eq!(username_to_import(""), Some(String::new()));
+        let user = |u: &str| {
+            let mut s = session("a", "h", 22);
+            s.username = u.to_string();
+            session_fields_to_import(&s).username
+        };
+        assert_eq!(user("root").as_deref(), Some("root"));
+        assert_eq!(user("").as_deref(), Some(""));
         let at = "u".repeat(max);
-        assert_eq!(username_to_import(&at), Some(at));
-        assert_eq!(username_to_import(&"u".repeat(max + 1)), None);
+        assert_eq!(user(&at), Some(at));
+        assert_eq!(user(&"u".repeat(max + 1)), None);
         // In bytes, as the commands count it.
-        assert_eq!(username_to_import(&"é".repeat(max / 2 + 1)), None);
+        assert_eq!(user(&"é".repeat(max / 2 + 1)), None);
+    }
+
+    #[test]
+    fn a_name_or_host_made_only_of_dropped_characters_refuses_the_file() {
+        let invisible = "\u{200B}\u{202E}\u{1b}";
+        let mut f = folder("a");
+        f.name = invisible.to_string();
+        let refused = validate_import_data(&ExportData {
+            folders: vec![f],
+            ..Default::default()
+        });
+        assert!(refused
+            .unwrap_err()
+            .starts_with("A folder name in the file"));
+        let mut s = session("a", "h", 22);
+        s.name = invisible.to_string();
+        assert!(import_of_session(s)
+            .unwrap_err()
+            .starts_with("A session name in the file"));
+        let s = session("ab\u{202E}c", invisible, 22);
+        assert_eq!(
+            import_of_session(s),
+            Err(
+                "Session \"abc\" has a host made only of control and formatting characters"
+                    .to_string()
+            )
+        );
+        // Empty in the file is taken as it is, as before, and so is what
+        // keeps a character.
+        assert_eq!(import_of_session(session("", "", 22)), Ok(()));
+        assert_eq!(
+            import_of_session(session("\u{200B}a", "h\u{200B}", 22)),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn errors_quote_a_name_without_the_dropped_characters() {
+        let s = session("prod\u{202E}\u{1b}[2J", "h", 0);
+        assert_eq!(
+            import_of_session(s),
+            Err("Invalid port 0 in session \"prod[2J\"".to_string())
+        );
+    }
+
+    #[test]
+    fn session_fields_are_imported_as_the_other_imports_take_them() {
+        let mut s = session("prod\u{202E}txt.exe", "exa\u{200B}mple.com", 22);
+        s.username = "\u{3000}ad\u{1b}[31mmin\u{a0}".to_string();
+        let fields = session_fields_to_import(&s);
+        assert_eq!(fields.name, "prodtxt.exe");
+        assert_eq!(fields.hostname, "example.com");
+        assert_eq!(fields.username.as_deref(), Some("ad[31mmin"));
+        // What the session commands save, then.
+        assert_eq!(
+            super::super::validate_session_fields(
+                Some(&fields.name),
+                Some(&fields.hostname),
+                fields.username.as_deref(),
+                None,
+            ),
+            Ok(())
+        );
+        // A space inside a user name stays.
+        s.username = " ad min ".to_string();
+        assert_eq!(
+            session_fields_to_import(&s).username.as_deref(),
+            Some("ad min")
+        );
     }
 
     #[test]

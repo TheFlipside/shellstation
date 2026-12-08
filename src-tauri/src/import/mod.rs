@@ -84,14 +84,22 @@ fn sanitize_imported_name(raw: &str) -> String {
     strip_and_cap(raw, MAX_IMPORTED_NAME_LEN)
 }
 
+/// A folder name, a session name or a host of the data import, with the
+/// characters dropped that [`sanitize_imported_name`] drops. Not cut: the
+/// data import refuses a file with a longer one before it writes anything.
+pub(crate) fn strip_imported_text(raw: &str) -> String {
+    strip_and_cap(raw, usize::MAX)
+}
+
 /// Sanitize an imported user name: as a name, and without whitespace at
 /// either end, as the session dialog saves one and as **My Login** can
 /// confirm one. `None` where it is longer than the app's commands take one
 /// ([`crate::commands::MAX_USERNAME_LEN`]): the session is then created
 /// without one, with a warning, as the data import does, since a user name
 /// cut short would be another's. Not cut to a length before that, so that
-/// whitespace at the end of a long one does not count.
-fn sanitize_imported_username(raw: &str) -> Option<String> {
+/// whitespace at the end of a long one does not count. The data import
+/// takes a user name by this as well.
+pub(crate) fn sanitize_imported_username(raw: &str) -> Option<String> {
     let user = strip_and_cap(raw, usize::MAX);
     let user = user.trim_matches(char::is_whitespace);
     (user.len() <= crate::commands::MAX_USERNAME_LEN).then(|| user.to_string())
