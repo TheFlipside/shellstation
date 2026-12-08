@@ -1919,4 +1919,94 @@ mod tests {
         }
         pool.close().await;
     }
+
+    /// How long a search takes on a database as large as one data import
+    /// can make it, 10,000 folders and 50,000 sessions, with every text as
+    /// long as the app's commands take it and a query that finds nothing,
+    /// so that every row is compared to its end. Each search reads every
+    /// row itself, as the tree's read does that is timed first, so what it
+    /// adds to that read is the comparing. A measurement and not a check:
+    /// run it with `--release --ignored --nocapture` and read the times it
+    /// prints.
+    #[tokio::test]
+    #[ignore = "a measurement; prints its times"]
+    async fn search_at_the_import_limits_is_timed() {
+        use std::time::Instant;
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(SqliteConnectOptions::new().filename(":memory:"))
+            .await
+            .unwrap();
+        sqlx::migrate!().run(&pool).await.unwrap();
+        let db = SqliteProvider::new(pool);
+        // 255 bytes of a name, a host and a user name, with letters beyond
+        // ASCII, whose case is folded the slow way, and 1024 of tags read as
+        // a list of tags.
+        let text = |seed: usize| {
+            let mut t = format!("{seed:08}-");
+            while t.len() + "Ärger".len() <= 255 {
+                t.push_str("Ärger");
+            }
+            t
+        };
+        let tags = {
+            let mut list = Vec::new();
+            while serde_json::to_string(&list).unwrap().len() + 40 <= 1024 {
+                list.push("Straße-Ölbaum-Ünterweg".to_string());
+            }
+            serde_json::to_string(&list).unwrap()
+        };
+        let mut folders = Vec::new();
+        for i in 0..10_000 {
+            let folder = db
+                .create_folder(NewFolder {
+                    name: text(i),
+                    parent_id: folders.last().copied().filter(|_| i % 10 != 0),
+                })
+                .await
+                .unwrap();
+            folders.push(folder.id);
+        }
+        for i in 0..50_000 {
+            db.create_session(NewSession {
+                folder_id: folders[i % folders.len()],
+                name: text(i),
+                hostname: text(i + 1),
+                port: 22,
+                protocol: "ssh".to_string(),
+                username: text(i + 2),
+                auth_method: "password".to_string(),
+                jump_host_id: None,
+                tags: tags.clone(),
+                icon: "desktop".to_string(),
+                highlight_profile_id: None,
+                credential_profile_id: None,
+                legacy_algorithms: false,
+                login_sequence_id: None,
+            })
+            .await
+            .unwrap();
+        }
+        let start = Instant::now();
+        let (f, s) = (
+            db.list_folders().await.unwrap(),
+            db.list_all_sessions().await.unwrap(),
+        );
+        println!(
+            "reading {} folders and {} sessions, as the tree does: {:?}",
+            f.len(),
+            s.len(),
+            start.elapsed()
+        );
+        for query in ["zzz", "ärger-nicht", r"Ölbaum\"] {
+            let start = Instant::now();
+            let (f, s) = db.search(query).await.unwrap();
+            println!(
+                "search {query:?}: {} folders, {} sessions, {:?}",
+                f.len(),
+                s.len(),
+                start.elapsed()
+            );
+        }
+    }
 }

@@ -1060,10 +1060,14 @@ const MAX_NAME_LEN: usize = 255;
 const MAX_HOSTNAME_LEN: usize = 255;
 const MAX_TAGS_LEN: usize = 1024;
 const MAX_ICON_LEN: usize = 128;
+/// A session's user name, in bytes, as **My Login** can confirm it
+/// (`login_pins`). The imports leave a longer one empty.
+pub(crate) const MAX_USERNAME_LEN: usize = 255;
 
 fn validate_session_fields(
     name: Option<&str>,
     hostname: Option<&str>,
+    username: Option<&str>,
     tags: Option<&str>,
 ) -> Result<(), String> {
     if let Some(v) = name {
@@ -1076,6 +1080,11 @@ fn validate_session_fields(
             return Err(format!(
                 "Hostname too long (max {MAX_HOSTNAME_LEN} characters)"
             ));
+        }
+    }
+    if let Some(v) = username {
+        if v.len() > MAX_USERNAME_LEN {
+            return Err(format!("Username too long (max {MAX_USERNAME_LEN} bytes)"));
         }
     }
     if let Some(v) = tags {
@@ -1158,6 +1167,22 @@ mod tests {
             writers.wait_until_done(std::time::Duration::from_secs(30));
             let _ = std::fs::remove_dir_all(&self.dir);
         }
+    }
+
+    #[test]
+    fn validate_session_fields_limits_the_username_in_bytes() {
+        let at = "u".repeat(MAX_USERNAME_LEN);
+        assert_eq!(validate_session_fields(None, None, Some(&at), None), Ok(()));
+        let over = "u".repeat(MAX_USERNAME_LEN + 1);
+        assert!(validate_session_fields(None, None, Some(&over), None)
+            .unwrap_err()
+            .starts_with("Username too long"));
+        // 128 two-byte characters are 256 bytes.
+        let wide = "é".repeat(128);
+        assert!(validate_session_fields(None, None, Some(&wide), None).is_err());
+        // Not given is not changed, and empty is no user name.
+        assert_eq!(validate_session_fields(None, None, None, None), Ok(()));
+        assert_eq!(validate_session_fields(None, None, Some(""), None), Ok(()));
     }
 
     #[test]

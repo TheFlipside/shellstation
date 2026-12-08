@@ -79,9 +79,22 @@ fn strip_and_cap(raw: &str, max_len: usize) -> String {
     }
 }
 
-/// Sanitize an imported folder, session, host, user or jump-host name.
+/// Sanitize an imported folder, session, host or jump-host name.
 fn sanitize_imported_name(raw: &str) -> String {
     strip_and_cap(raw, MAX_IMPORTED_NAME_LEN)
+}
+
+/// Sanitize an imported user name: as a name, and without whitespace at
+/// either end, as the session dialog saves one and as **My Login** can
+/// confirm one. `None` where it is longer than the app's commands take one
+/// ([`crate::commands::MAX_USERNAME_LEN`]): the session is then created
+/// without one, with a warning, as the data import does, since a user name
+/// cut short would be another's. Not cut to a length before that, so that
+/// whitespace at the end of a long one does not count.
+fn sanitize_imported_username(raw: &str) -> Option<String> {
+    let user = strip_and_cap(raw, usize::MAX);
+    let user = user.trim_matches(char::is_whitespace);
+    (user.len() <= crate::commands::MAX_USERNAME_LEN).then(|| user.to_string())
 }
 
 /// Sanitize a jump host reference, or a session name as a reference matches
@@ -634,6 +647,11 @@ async fn persist_import(
 
         let safe_name = sanitize_imported_name(&session.name);
         let safe_hostname = sanitize_imported_name(&session.hostname);
+        // `None` for one that is too long, which leaves the session without.
+        let safe_username = match session.username.as_deref() {
+            Some(raw) => sanitize_imported_username(raw),
+            None => Some(String::new()),
+        };
         let created_id = match validate_port(session.port) {
             None => {
                 warnings.push(format!(
@@ -666,11 +684,7 @@ async fn persist_import(
                     hostname: safe_hostname,
                     port: safe_port,
                     protocol: session.protocol.clone(),
-                    username: session
-                        .username
-                        .as_deref()
-                        .map(sanitize_imported_name)
-                        .unwrap_or_default(),
+                    username: safe_username.clone().unwrap_or_default(),
                     auth_method: "password".to_string(),
                     jump_host_id: None,
                     tags: String::new(),
@@ -683,6 +697,12 @@ async fn persist_import(
                 .await
             {
                 Ok(created) => {
+                    if safe_username.is_none() {
+                        warnings.push(format!(
+                            "Session \"{safe_name}\" was imported without its user name, which is longer than {} bytes: set one for it",
+                            crate::commands::MAX_USERNAME_LEN
+                        ));
+                    }
                     if let Some(ref jump_name) = session.jump_host_name {
                         jump_host_pending.push((
                             created.id,
@@ -789,6 +809,48 @@ mod tests {
         let long = "é".repeat(MAX_IMPORTED_NAME_LEN + 10);
         let capped = sanitize_imported_name(&long);
         assert_eq!(capped.chars().count(), MAX_IMPORTED_NAME_LEN);
+    }
+
+    #[test]
+    fn sanitize_username_is_whole_or_none_past_the_limit_in_bytes() {
+        let max = crate::commands::MAX_USERNAME_LEN;
+        let at = "u".repeat(max);
+        assert_eq!(sanitize_imported_username(&at), Some(at.clone()));
+        assert_eq!(sanitize_imported_username(&"u".repeat(max + 1)), None);
+        // In bytes: 128 two-byte characters are 256 of them.
+        assert_eq!(sanitize_imported_username(&"é".repeat(128)), None);
+        // Not cut to a number of characters first, which would let a part
+        // of one through.
+        assert_eq!(sanitize_imported_username(&"u".repeat(10 * max)), None);
+        // Stripped first, so what is dropped takes no room.
+        assert_eq!(
+            sanitize_imported_username(&format!("{at}\u{202E}")),
+            Some(at.clone())
+        );
+        assert_eq!(sanitize_imported_username("root").as_deref(), Some("root"));
+        assert_eq!(sanitize_imported_username("").as_deref(), Some(""));
+    }
+
+    #[test]
+    fn sanitize_username_takes_whitespace_from_both_ends() {
+        assert_eq!(
+            sanitize_imported_username(" ad min ").as_deref(),
+            Some("ad min")
+        );
+        // Whitespace beyond ASCII, which **My Login** refuses at an end too.
+        assert_eq!(
+            sanitize_imported_username("\u{3000}root\u{00A0}").as_deref(),
+            Some("root")
+        );
+        // Whitespace does not count towards the limit.
+        let max = crate::commands::MAX_USERNAME_LEN;
+        let padded = format!("  {}   ", "u".repeat(max));
+        assert_eq!(sanitize_imported_username(&padded), Some("u".repeat(max)));
+        // Only whitespace is no user name.
+        assert_eq!(
+            sanitize_imported_username(" \u{00A0} ").as_deref(),
+            Some("")
+        );
     }
 
     #[test]

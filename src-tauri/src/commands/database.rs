@@ -809,6 +809,7 @@ pub async fn db_import(
     // here, the only ones the passes below may change.
     let mut session_id_map: HashMap<Uuid, Uuid> = HashMap::new();
     let mut created_sessions: HashMap<Uuid, Uuid> = HashMap::new();
+    let mut cleared_usernames = 0u32;
     for session in &data.sessions {
         let Some(remapped_folder) = folder_id_map.get(&session.folder_id).copied() else {
             return Err(format!(
@@ -825,6 +826,10 @@ pub async fn db_import(
             continue;
         }
 
+        let username = username_to_import(&session.username);
+        if username.is_none() {
+            cleared_usernames += 1;
+        }
         let created = state
             .0
             .create_session(NewSession {
@@ -833,7 +838,7 @@ pub async fn db_import(
                 hostname: session.hostname.clone(),
                 port: session.port,
                 protocol: session.protocol.clone(),
-                username: session.username.clone(),
+                username: username.unwrap_or_default(),
                 auth_method: session.auth_method.clone(),
                 jump_host_id: None,
                 tags: session.tags.clone(),
@@ -976,8 +981,35 @@ pub async fn db_import(
              {skipped_profiles} duplicate highlight profiles, {skipped_sequences} duplicate login sequences)"
         );
     }
+    summary.push_str(&cleared_usernames_note(cleared_usernames));
     summary.push_str(&refused_jump_hosts_note(refused_jump_hosts));
     Ok(summary)
+}
+
+/// The user name a session of the file is created with, or `None` where it
+/// is longer than the app's commands take one ([`super::MAX_USERNAME_LEN`]):
+/// the session is then created without one, and the summary says so. Not
+/// refused, as an over-long name or host is, since the app stored user
+/// names of any length before, and an export of them is to import again;
+/// nor cut, which would make it another user's name.
+fn username_to_import(username: &str) -> Option<String> {
+    (username.len() <= super::MAX_USERNAME_LEN).then(|| username.to_string())
+}
+
+/// What the import's summary says about the sessions it created without
+/// their user name; see [`username_to_import`]. Nothing if there are none.
+fn cleared_usernames_note(cleared: u32) -> String {
+    match cleared {
+        0 => String::new(),
+        1 => format!(
+            ". 1 session was imported without its user name, which is longer than {} bytes: set one for it",
+            super::MAX_USERNAME_LEN
+        ),
+        n => format!(
+            ". {n} sessions were imported without their user name, which is longer than {} bytes: set one for each",
+            super::MAX_USERNAME_LEN
+        ),
+    }
 }
 
 /// What the import's summary says about the sessions it left without the
@@ -1407,11 +1439,37 @@ mod tests {
     }
 
     #[test]
-    fn session_fields_the_app_never_limited_import_as_stored() {
-        // The app stores usernames of any length, and so does an import.
+    fn an_overlong_username_does_not_refuse_the_file() {
+        // The app stored user names of any length before, and their export
+        // is to import again: the session is created without one.
         let mut s = session("a", "h", 22);
         s.username = "u".repeat(1000);
         assert_eq!(import_of_session(s), Ok(()));
+    }
+
+    #[test]
+    fn a_username_is_imported_up_to_the_commands_limit() {
+        let max = super::super::MAX_USERNAME_LEN;
+        assert_eq!(username_to_import("root").as_deref(), Some("root"));
+        assert_eq!(username_to_import(""), Some(String::new()));
+        let at = "u".repeat(max);
+        assert_eq!(username_to_import(&at), Some(at));
+        assert_eq!(username_to_import(&"u".repeat(max + 1)), None);
+        // In bytes, as the commands count it.
+        assert_eq!(username_to_import(&"é".repeat(max / 2 + 1)), None);
+    }
+
+    #[test]
+    fn cleared_usernames_note_counts_them() {
+        assert_eq!(cleared_usernames_note(0), "");
+        assert_eq!(
+            cleared_usernames_note(1),
+            ". 1 session was imported without its user name, which is longer than 255 bytes: set one for it"
+        );
+        assert_eq!(
+            cleared_usernames_note(3),
+            ". 3 sessions were imported without their user name, which is longer than 255 bytes: set one for each"
+        );
     }
 
     #[test]

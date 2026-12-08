@@ -344,7 +344,12 @@ pub async fn session_create(
     legacy_algorithms: Option<bool>,
 ) -> Result<Session, String> {
     validate_port(port)?;
-    validate_session_fields(Some(&name), Some(&hostname), Some(&tags))?;
+    validate_session_fields(
+        Some(&name),
+        Some(&hostname),
+        username.as_deref(),
+        Some(&tags),
+    )?;
     if icon.len() > super::MAX_ICON_LEN {
         return Err(format!(
             "Icon too long (max {} characters)",
@@ -483,7 +488,12 @@ pub async fn session_update(
             return Err(format!("Unsupported protocol: {proto}"));
         }
     }
-    validate_session_fields(name.as_deref(), hostname.as_deref(), tags.as_deref())?;
+    validate_session_fields(
+        name.as_deref(),
+        hostname.as_deref(),
+        username.as_deref(),
+        tags.as_deref(),
+    )?;
     if let Some(ref i) = icon {
         if i.len() > super::MAX_ICON_LEN {
             return Err(format!(

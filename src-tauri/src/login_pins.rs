@@ -184,7 +184,8 @@ pub enum UsedAs {
 }
 
 /// The longest host or user name that can be confirmed, in characters. The
-/// app's own commands let a host be as many bytes, so no more characters.
+/// app's own commands let a host and a user name be as many bytes, so no
+/// more characters.
 const MAX_FIELD_CHARS: usize = 255;
 
 /// Why what `session` names cannot be confirmed at all, or `None`.
