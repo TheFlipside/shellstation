@@ -4,17 +4,23 @@ use uuid::Uuid;
 use crate::db::models::{NewHighlightProfile, UpdateHighlightProfile, UpdateSession};
 use crate::db::session_highlights::{SessionHighlightState, SessionHighlights};
 use crate::db::{DatabaseProvider, DbState, HighlightDbState};
-use crate::highlight::{parse_securecrt_highlight_ini, HighlightRule, MAX_RULES_PER_PROFILE};
+use crate::highlight::{
+    parse_securecrt_highlight_ini, HighlightRule, ParsedHighlightProfile, MAX_RULES_PER_PROFILE,
+};
 
 use super::MAX_NAME_LEN;
 
-/// Maximum size for highlight rules JSON (1 MB).
-const MAX_RULES_LEN: usize = 1_048_576;
+/// Maximum size for highlight rules JSON (1 MiB).
+pub(crate) const MAX_RULES_LEN: usize = 1_048_576;
 
 /// Maximum size for imported `INI` content (10 MB).
 const MAX_IMPORT_SIZE: usize = 10 * 1024 * 1024;
 
-fn validate_rules(rules: &str) -> Result<(), String> {
+/// That `rules` is a rule list within the limits a profile is held to:
+/// 1 MiB of rules and [`MAX_RULES_PER_PROFILE`] of them. The window runs
+/// every rule of a session's profile over everything its terminal shows, so
+/// the imports hold a profile to them as well.
+pub(crate) fn validate_rules(rules: &str) -> Result<(), String> {
     if rules.len() > MAX_RULES_LEN {
         return Err(format!("Rules too large (max {MAX_RULES_LEN} bytes)"));
     }
@@ -181,6 +187,40 @@ pub(crate) async fn set_session_highlight_profile(
     Ok(())
 }
 
+/// The profiles of a `SecureCRT` highlight file with their rules as stored,
+/// each held to the limits of a profile saved in the app
+/// ([`validate_rules`]) before any is created, so that a file is imported
+/// whole or not at all.
+fn profiles_to_import(
+    parsed: Vec<ParsedHighlightProfile>,
+) -> Result<Vec<(ParsedHighlightProfile, String)>, String> {
+    let mut profiles = Vec::with_capacity(parsed.len());
+    for profile in parsed {
+        // A profile with too many rules is refused before its rules are
+        // written out: a file of 10 MB can hold a million of them.
+        let checked = if profile.rules.len() > MAX_RULES_PER_PROFILE {
+            Err(format!(
+                "Too many rules (max {MAX_RULES_PER_PROFILE}, got {})",
+                profile.rules.len()
+            ))
+        } else {
+            serde_json::to_string(&profile.rules)
+                .map_err(|e| format!("Failed to serialize rules: {e}"))
+                .and_then(|json| validate_rules(&json).map(|()| json))
+        };
+        let rules_json = checked.map_err(|e| {
+            // The name is the file's, which may be someone else's.
+            let name: String = crate::import::strip_imported_text(&profile.name)
+                .chars()
+                .take(64)
+                .collect();
+            format!("Highlight profile \"{name}\": {e}")
+        })?;
+        profiles.push((profile, rules_json));
+    }
+    Ok(profiles)
+}
+
 #[derive(serde::Serialize)]
 pub struct ImportHighlightResult {
     pub profiles_created: u32,
@@ -197,13 +237,13 @@ pub async fn import_securecrt_highlights(
     }
     let parsed = parse_securecrt_highlight_ini(&content)?;
 
+    let profiles = profiles_to_import(parsed)?;
+
     let db = &*state.0;
     let mut profiles_created = 0u32;
     let mut total_rules = 0u32;
 
-    for profile in parsed {
-        let rules_json = serde_json::to_string(&profile.rules)
-            .map_err(|e| format!("Failed to serialize rules: {e}"))?;
+    for (profile, rules_json) in profiles {
         total_rules += profile.rules.len() as u32;
         db.create_highlight_profile(NewHighlightProfile {
             name: profile.name,
@@ -217,4 +257,48 @@ pub async fn import_securecrt_highlights(
         profiles_created,
         total_rules,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn profile(name: &str, rules: usize) -> ParsedHighlightProfile {
+        ParsedHighlightProfile {
+            name: name.to_string(),
+            rules: (0..rules)
+                .map(|i| HighlightRule {
+                    pattern: format!("p{i}"),
+                    color: "#ff0000".to_string(),
+                    case_sensitive: false,
+                    bold: false,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn a_securecrt_file_is_held_to_the_limits_of_a_saved_profile() {
+        let fine =
+            profiles_to_import(vec![profile("a", 1), profile("b", MAX_RULES_PER_PROFILE)]).unwrap();
+        assert_eq!(fine.len(), 2);
+        assert_eq!(fine[1].0.rules.len(), MAX_RULES_PER_PROFILE);
+        // One profile over the limit refuses the whole file, naming it
+        // without the characters a name drops.
+        let err = profiles_to_import(vec![
+            profile("a", 1),
+            profile("big\u{202E}", MAX_RULES_PER_PROFILE + 1),
+        ])
+        .err()
+        .expect("refused");
+        assert!(
+            err.starts_with("Highlight profile \"big\": Too many rules"),
+            "{err}"
+        );
+        // So does one with more than 1 MiB of rules.
+        let mut long = profile("long", 1);
+        long.rules[0].pattern = "x".repeat(MAX_RULES_LEN);
+        let err = profiles_to_import(vec![long]).err().expect("refused");
+        assert!(err.contains("Rules too large"), "{err}");
+    }
 }

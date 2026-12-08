@@ -716,9 +716,16 @@ fn validate_import_data(data: &ExportData) -> Result<(), String> {
                     .to_string(),
             );
         }
-        // Rules must be a rule list, as every stored profile's are. The size
-        // and count limits of creating one in the app are not applied: a
-        // SecureCRT highlight import stores profiles without them.
+        // Rules must be a rule list, as every stored profile's are. One over
+        // the limits of a profile saved in the app is skipped by the import,
+        // and counted, since versions before stored such profiles from a
+        // SecureCRT highlight file and an export of them is to import again.
+        // Rules over the size limit are not parsed: the import skips their
+        // profile in any case, and parsing up to the 100 MB of a file would
+        // take several times that in memory.
+        if profile.rules.len() > super::highlight::MAX_RULES_LEN {
+            continue;
+        }
         serde_json::from_str::<Vec<crate::highlight::HighlightRule>>(&profile.rules).map_err(
             |e| {
                 // The parser's message quotes the file, which may be
@@ -989,7 +996,14 @@ pub async fn db_import(
         existing_profiles.iter().map(|p| p.name.clone()).collect();
     let mut profile_count = 0u32;
     let mut skipped_profiles = 0u32;
+    let mut over_limit_profiles = 0u32;
     for profile in &data.highlight_profiles {
+        // The window runs every rule of a session's profile over everything
+        // its terminal shows.
+        if !rules_within_limits(&profile.rules) {
+            over_limit_profiles += 1;
+            continue;
+        }
         // Without the characters a name drops, never empty where the file's
         // was not (`validate_import_data`).
         let name = shown(&profile.name);
@@ -1067,6 +1081,7 @@ pub async fn db_import(
     }
     summary.push_str(&cleared_usernames_note(cleared_usernames));
     summary.push_str(&refused_jump_hosts_note(refused_jump_hosts));
+    summary.push_str(&over_limit_profiles_note(over_limit_profiles));
     Ok(summary)
 }
 
@@ -1130,6 +1145,29 @@ fn refused_jump_hosts_note(refused: u32) -> String {
             ". {n} sessions were imported without their jump host, which is another \
              user's session: pick one of your own for each"
         ),
+    }
+}
+
+/// Whether a highlight profile's rules are within the limits of one saved
+/// in the app (`commands::highlight::validate_rules`), which the import holds
+/// it to.
+fn rules_within_limits(rules: &str) -> bool {
+    super::highlight::validate_rules(rules).is_ok()
+}
+
+/// What the import's summary says about the highlight profiles it skipped
+/// for being over the limits; see [`rules_within_limits`]. Nothing if there
+/// are none.
+fn over_limit_profiles_note(skipped: u32) -> String {
+    let limits = format!(
+        "more than {} rules or more than {} MiB of them",
+        crate::highlight::MAX_RULES_PER_PROFILE,
+        super::highlight::MAX_RULES_LEN / 1_048_576
+    );
+    match skipped {
+        0 => String::new(),
+        1 => format!(". 1 highlight profile was not imported, which has {limits}"),
+        n => format!(". {n} highlight profiles were not imported, which have {limits}"),
     }
 }
 
@@ -1724,6 +1762,44 @@ mod tests {
             session_fields_to_import(&s).username.as_deref(),
             Some("ad min")
         );
+    }
+
+    #[test]
+    fn highlight_rules_are_held_to_the_limits_of_a_saved_profile() {
+        let rule = r##"{"pattern":"x","color":"#ff0000","bold":false,"case_sensitive":false}"##;
+        let list = |n: usize| format!("[{}]", vec![rule; n].join(","));
+        assert!(rules_within_limits("[]"));
+        assert!(rules_within_limits(&list(
+            crate::highlight::MAX_RULES_PER_PROFILE
+        )));
+        assert!(!rules_within_limits(&list(
+            crate::highlight::MAX_RULES_PER_PROFILE + 1
+        )));
+        // One rule, but more than 1 MiB of it.
+        let long = format!(
+            r##"[{{"pattern":"{}","color":"#ff0000","bold":false,"case_sensitive":false}}]"##,
+            "x".repeat(1_048_576)
+        );
+        assert!(!rules_within_limits(&long));
+        // Over the size limit, rules are not parsed when the file is
+        // checked, and refuse nothing: the import skips their profile.
+        let data = ExportData {
+            highlight_profiles: vec![HighlightProfile {
+                id: Uuid::new_v4(),
+                name: "p".to_string(),
+                rules: format!("not a list{}", " ".repeat(1_048_576)),
+                sort_order: 0,
+            }],
+            ..Default::default()
+        };
+        assert_eq!(validate_import_data(&data), Ok(()));
+        assert!(!rules_within_limits(&data.highlight_profiles[0].rules));
+        assert_eq!(over_limit_profiles_note(0), "");
+        assert_eq!(
+            over_limit_profiles_note(1),
+            ". 1 highlight profile was not imported, which has more than 500 rules or more than 1 MiB of them"
+        );
+        assert!(over_limit_profiles_note(3).starts_with(". 3 highlight profiles were not imported"));
     }
 
     #[test]
