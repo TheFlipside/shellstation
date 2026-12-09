@@ -12,12 +12,15 @@ name: Release
 # could read it there. Whether the runner hands the same token to the
 # steps in their environment as well is the runner's doing, not this file's.
 #
-# The cache of downloaded crates is restored for exactly the Cargo.lock
-# of the commit being built, and for no other (no restore-keys): what is
-# restored is built into an app that is then signed, and cargo does not
-# check a crate that is already there against the lock file again.
-# The runners run on their hosts, so ~/.cargo is there from earlier
-# jobs in any case; see Known issues in CHANGELOG.md.
+# Each build job downloads the crates it builds into a new cargo home of
+# its own, and no cache of them is kept: cargo checks a crate against
+# Cargo.lock when it downloads it, and not when it is there already, and
+# what is there is built into an app that is then signed. The runners run
+# on their hosts, so ~/.cargo holds what every earlier job on the machine
+# left. A build is refused where cargo would read a configuration in
+# src-tauri or above it, or its settings from the environment. The toolchain
+# itself (rustup's proxies in ~/.cargo/bin and ~/.rustup) and the tools
+# the Tauri bundler keeps in its own cache are still the host's.
 
 on:
   push:
@@ -88,21 +91,86 @@ jobs:
           rustc --version
           cargo --version
 
-      - name: Cache cargo registry
-        uses: https://github.com/actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-          key: linux-cargo-${{ hashFiles('src-tauri/Cargo.lock') }}
+      - name: Use an empty cargo home
+        id: cargo_home
+        # Every crate this release builds in is downloaded by it, and checked
+        # against Cargo.lock as cargo downloads it; nothing an earlier job on
+        # this machine left in ~/.cargo, nor a cache, is used. A directory of
+        # this job's own, with a name no one can know beforehand and for this
+        # user alone (mktemp -d), so that no other job on the machine, of this
+        # run or another, finds or removes it. And no target directory that
+        # an earlier build left, should the checkout not have cleaned it.
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo_home="$(mktemp -d "${HOME}/.cargo-release.XXXXXXXX")"
+          # A step output, which no later step can change, and not
+          # GITHUB_ENV, which every later step can write to.
+          echo "path=$cargo_home" >> "$GITHUB_OUTPUT"
+          rm -rf src-tauri/target
 
       - name: Install npm dependencies
         run: npm ci
+
+      - name: Check what else cargo reads
+        env:
+          CARGO_HOME: ${{ steps.cargo_home.outputs.path }}
+          MADE_CARGO_HOME: ${{ steps.cargo_home.outputs.path }}
+        # Cargo also reads .cargo/config.toml in every directory above the one
+        # it builds in, which is ~/.cargo/config.toml where the checkout is
+        # under the home directory, rustup a rust-toolchain file there, and
+        # both their settings from the environment: a compiler wrapper, a
+        # linker or a toolchain named there would run, with the key the build
+        # signs with. The release is not built where one is found, nor where
+        # CARGO_HOME is not the empty one this job made. The step runs right
+        # before the build. It goes by a list of cargo's, rustc's and rustup's
+        # own settings, not of all that can change what is compiled (CC,
+        # LD_PRELOAD and the like), and is for what the host keeps. It cannot
+        # hold against npm ci's install scripts, which can put a cargo of
+        # their own on PATH.
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Which cargo and rustc the build will run, for the release's log.
+          command -v cargo rustc || true
+          found=0
+          dir="$(cd src-tauri && pwd -P)"
+          while :; do
+            for f in "$dir/.cargo/config" "$dir/.cargo/config.toml" \
+              "$dir/rust-toolchain" "$dir/rust-toolchain.toml"; do
+              if [ -e "$f" ] || [ -L "$f" ]; then
+                echo "::error::cargo or rustup would read $f"
+                found=1
+              fi
+            done
+            [ "$dir" = / ] && break
+            dir="$(dirname "$dir")"
+          done
+          for name in $(compgen -e); do
+            case "$name" in
+              CARGO_HOME) ;;
+              CARGO_* | RUSTC* | RUSTFLAGS | RUSTDOC | RUSTDOCFLAGS | RUSTFMT | RUSTUP_TOOLCHAIN)
+                echo "::error::$name is set in the environment"
+                found=1
+                ;;
+            esac
+          done
+          # The cargo home the job made, and still empty: nothing runs cargo
+          # before the build, and cargo reads a config.toml there too.
+          if [ -z "${MADE_CARGO_HOME:-}" ] || [ "${CARGO_HOME:-}" != "$MADE_CARGO_HOME" ]; then
+            echo "::error::CARGO_HOME is not the cargo home this job made"
+            found=1
+          elif [ -L "$CARGO_HOME" ] || [ ! -d "$CARGO_HOME" ] || [ -n "$(ls -A "$CARGO_HOME")" ]; then
+            echo "::error::the cargo home this job made is not an empty directory"
+            found=1
+          fi
+          exit "$found"
 
       - name: Build Tauri app
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          CARGO_HOME: ${{ steps.cargo_home.outputs.path }}
         run: npm run tauri build -- --bundles deb,appimage
 
       - name: Collect artifacts
@@ -134,6 +202,23 @@ jobs:
           name: linux-bundles
           path: dist-release/*
 
+      - name: Remove the cargo home
+        # Only the one this job made: another run's is not touched. A job that
+        # is cancelled, or whose runner stops, leaves its own behind. Without
+        # set -e: whatever comes of it, the release goes on.
+        if: always()
+        continue-on-error: true
+        env:
+          CARGO_HOME: ${{ steps.cargo_home.outputs.path }}
+        shell: bash
+        run: |
+          # The name mktemp gave it, and nothing that climbs out of it.
+          suffix="${CARGO_HOME:-}"
+          suffix="${suffix#"${HOME}/.cargo-release."}"
+          if [ "$suffix" != "${CARGO_HOME:-}" ] && [[ "$suffix" =~ ^[A-Za-z0-9]+$ ]]; then
+            rm -rf "$CARGO_HOME"
+          fi
+
   build-windows:
     needs: preflight
     runs-on: windows
@@ -152,21 +237,76 @@ jobs:
           cargo --version
           rustup target add x86_64-pc-windows-msvc
 
-      - name: Cache cargo registry
-        uses: https://github.com/actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-          key: windows-cargo-${{ hashFiles('src-tauri/Cargo.lock') }}
+      - name: Use an empty cargo home
+        id: cargo_home
+        # As in build-linux: a directory of this job's own, with a name no one
+        # can know beforehand, in the user's profile, which is the user's
+        # alone. A short path, as ~/.cargo is: the sources of some crates are
+        # nested deep, and Windows limits a path's length.
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+          $name = ".cargo-release." + [guid]::NewGuid().ToString("N").Substring(0, 12)
+          $cargoHome = Join-Path $env:USERPROFILE $name
+          New-Item -ItemType Directory -Path $cargoHome | Out-Null
+          # A step output, as in build-linux. Without a byte order mark,
+          # which Out-File -Encoding utf8 would write into the middle of
+          # the file.
+          [IO.File]::AppendAllText($env:GITHUB_OUTPUT, "path=$cargoHome`n")
+          if (Test-Path -LiteralPath src-tauri\target) {
+            Remove-Item -Recurse -Force -LiteralPath src-tauri\target
+          }
 
       - name: Install npm dependencies
         run: npm ci
+
+      - name: Check what else cargo reads
+        env:
+          CARGO_HOME: ${{ steps.cargo_home.outputs.path }}
+          MADE_CARGO_HOME: ${{ steps.cargo_home.outputs.path }}
+        # As in build-linux.
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+          # Which cargo and rustc the build will run, for the release's log.
+          Get-Command cargo, rustc -ErrorAction SilentlyContinue | ForEach-Object { $_.Source }
+          $found = $false
+          $dir = (Resolve-Path -LiteralPath src-tauri).ProviderPath
+          while ($dir) {
+            foreach ($file in @(".cargo\config", ".cargo\config.toml", "rust-toolchain", "rust-toolchain.toml")) {
+              $path = Join-Path $dir $file
+              if (Test-Path -LiteralPath $path) {
+                Write-Output "::error::cargo or rustup would read $path"
+                $found = $true
+              }
+            }
+            $dir = Split-Path -Parent $dir
+          }
+          foreach ($var in Get-ChildItem env:) {
+            if ($var.Name -ne "CARGO_HOME" -and $var.Name -match "^(CARGO_|RUSTC|(RUSTFLAGS|RUSTDOC|RUSTDOCFLAGS|RUSTFMT|RUSTUP_TOOLCHAIN)$)") {
+              Write-Output "::error::$($var.Name) is set in the environment"
+              $found = $true
+            }
+          }
+          # As in build-linux.
+          if (-not $env:MADE_CARGO_HOME -or $env:CARGO_HOME -ne $env:MADE_CARGO_HOME) {
+            Write-Output "::error::CARGO_HOME is not the cargo home this job made"
+            $found = $true
+          } else {
+            $item = Get-Item -LiteralPath $env:CARGO_HOME -Force
+            $reparse = $item.Attributes -band [IO.FileAttributes]::ReparsePoint
+            if (-not $item.PSIsContainer -or $reparse -or @(Get-ChildItem -LiteralPath $env:CARGO_HOME -Force).Count -gt 0) {
+              Write-Output "::error::the cargo home this job made is not an empty directory"
+              $found = $true
+            }
+          }
+          if ($found) { exit 1 }
 
       - name: Build Tauri app
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          CARGO_HOME: ${{ steps.cargo_home.outputs.path }}
         run: npm run tauri build -- --bundles msi,nsis
 
       - name: Collect artifacts
@@ -212,6 +352,22 @@ jobs:
           name: windows-bundles
           path: dist-release/*
 
+      - name: Remove the cargo home
+        # As in build-linux.
+        if: always()
+        continue-on-error: true
+        env:
+          CARGO_HOME: ${{ steps.cargo_home.outputs.path }}
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+          # The name the job gave it, and nothing that climbs out of it.
+          $prefix = Join-Path $env:USERPROFILE ".cargo-release."
+          $home_ = "$env:CARGO_HOME"
+          if ($home_.StartsWith($prefix) -and $home_.Substring($prefix.Length) -match "^[0-9a-f]+$") {
+            Remove-Item -Recurse -Force -LiteralPath $home_
+          }
+
   build-macos-x64:
     needs: preflight
     runs-on: macos
@@ -229,21 +385,69 @@ jobs:
           cargo --version
           rustup target add x86_64-apple-darwin
 
-      - name: Cache cargo registry
-        uses: https://github.com/actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-          key: macos-x64-cargo-${{ hashFiles('src-tauri/Cargo.lock') }}
+      - name: Use an empty cargo home
+        id: cargo_home
+        # As in build-linux.
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo_home="$(mktemp -d "${HOME}/.cargo-release.XXXXXXXX")"
+          # A step output, which no later step can change, and not
+          # GITHUB_ENV, which every later step can write to.
+          echo "path=$cargo_home" >> "$GITHUB_OUTPUT"
+          rm -rf src-tauri/target
 
       - name: Install npm dependencies
         run: npm ci
+
+      - name: Check what else cargo reads
+        env:
+          CARGO_HOME: ${{ steps.cargo_home.outputs.path }}
+          MADE_CARGO_HOME: ${{ steps.cargo_home.outputs.path }}
+        # As in build-linux.
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Which cargo and rustc the build will run, for the release's log.
+          command -v cargo rustc || true
+          found=0
+          dir="$(cd src-tauri && pwd -P)"
+          while :; do
+            for f in "$dir/.cargo/config" "$dir/.cargo/config.toml" \
+              "$dir/rust-toolchain" "$dir/rust-toolchain.toml"; do
+              if [ -e "$f" ] || [ -L "$f" ]; then
+                echo "::error::cargo or rustup would read $f"
+                found=1
+              fi
+            done
+            [ "$dir" = / ] && break
+            dir="$(dirname "$dir")"
+          done
+          for name in $(compgen -e); do
+            case "$name" in
+              CARGO_HOME) ;;
+              CARGO_* | RUSTC* | RUSTFLAGS | RUSTDOC | RUSTDOCFLAGS | RUSTFMT | RUSTUP_TOOLCHAIN)
+                echo "::error::$name is set in the environment"
+                found=1
+                ;;
+            esac
+          done
+          # The cargo home the job made, and still empty: nothing runs cargo
+          # before the build, and cargo reads a config.toml there too.
+          if [ -z "${MADE_CARGO_HOME:-}" ] || [ "${CARGO_HOME:-}" != "$MADE_CARGO_HOME" ]; then
+            echo "::error::CARGO_HOME is not the cargo home this job made"
+            found=1
+          elif [ -L "$CARGO_HOME" ] || [ ! -d "$CARGO_HOME" ] || [ -n "$(ls -A "$CARGO_HOME")" ]; then
+            echo "::error::the cargo home this job made is not an empty directory"
+            found=1
+          fi
+          exit "$found"
 
       - name: Build Tauri app (x64)
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          CARGO_HOME: ${{ steps.cargo_home.outputs.path }}
         # `app` bundle is needed so tauri can produce the `.app.tar.gz`
         # updater artifact alongside the .dmg first-install artifact.
         run: npm run tauri build -- --target x86_64-apple-darwin --bundles dmg,app
@@ -273,6 +477,21 @@ jobs:
           name: macos-x64-bundles
           path: dist-release/*
 
+      - name: Remove the cargo home
+        # As in build-linux.
+        if: always()
+        continue-on-error: true
+        env:
+          CARGO_HOME: ${{ steps.cargo_home.outputs.path }}
+        shell: bash
+        run: |
+          # The name mktemp gave it, and nothing that climbs out of it.
+          suffix="${CARGO_HOME:-}"
+          suffix="${suffix#"${HOME}/.cargo-release."}"
+          if [ "$suffix" != "${CARGO_HOME:-}" ] && [[ "$suffix" =~ ^[A-Za-z0-9]+$ ]]; then
+            rm -rf "$CARGO_HOME"
+          fi
+
   build-macos-arm64:
     needs: preflight
     runs-on: macos
@@ -290,21 +509,69 @@ jobs:
           cargo --version
           rustup target add aarch64-apple-darwin
 
-      - name: Cache cargo registry
-        uses: https://github.com/actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-          key: macos-arm64-cargo-${{ hashFiles('src-tauri/Cargo.lock') }}
+      - name: Use an empty cargo home
+        id: cargo_home
+        # As in build-linux.
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo_home="$(mktemp -d "${HOME}/.cargo-release.XXXXXXXX")"
+          # A step output, which no later step can change, and not
+          # GITHUB_ENV, which every later step can write to.
+          echo "path=$cargo_home" >> "$GITHUB_OUTPUT"
+          rm -rf src-tauri/target
 
       - name: Install npm dependencies
         run: npm ci
+
+      - name: Check what else cargo reads
+        env:
+          CARGO_HOME: ${{ steps.cargo_home.outputs.path }}
+          MADE_CARGO_HOME: ${{ steps.cargo_home.outputs.path }}
+        # As in build-linux.
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Which cargo and rustc the build will run, for the release's log.
+          command -v cargo rustc || true
+          found=0
+          dir="$(cd src-tauri && pwd -P)"
+          while :; do
+            for f in "$dir/.cargo/config" "$dir/.cargo/config.toml" \
+              "$dir/rust-toolchain" "$dir/rust-toolchain.toml"; do
+              if [ -e "$f" ] || [ -L "$f" ]; then
+                echo "::error::cargo or rustup would read $f"
+                found=1
+              fi
+            done
+            [ "$dir" = / ] && break
+            dir="$(dirname "$dir")"
+          done
+          for name in $(compgen -e); do
+            case "$name" in
+              CARGO_HOME) ;;
+              CARGO_* | RUSTC* | RUSTFLAGS | RUSTDOC | RUSTDOCFLAGS | RUSTFMT | RUSTUP_TOOLCHAIN)
+                echo "::error::$name is set in the environment"
+                found=1
+                ;;
+            esac
+          done
+          # The cargo home the job made, and still empty: nothing runs cargo
+          # before the build, and cargo reads a config.toml there too.
+          if [ -z "${MADE_CARGO_HOME:-}" ] || [ "${CARGO_HOME:-}" != "$MADE_CARGO_HOME" ]; then
+            echo "::error::CARGO_HOME is not the cargo home this job made"
+            found=1
+          elif [ -L "$CARGO_HOME" ] || [ ! -d "$CARGO_HOME" ] || [ -n "$(ls -A "$CARGO_HOME")" ]; then
+            echo "::error::the cargo home this job made is not an empty directory"
+            found=1
+          fi
+          exit "$found"
 
       - name: Build Tauri app (arm64)
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          CARGO_HOME: ${{ steps.cargo_home.outputs.path }}
         run: npm run tauri build -- --target aarch64-apple-darwin --bundles dmg,app
 
       - name: Collect artifacts
@@ -331,6 +598,21 @@ jobs:
         with:
           name: macos-arm64-bundles
           path: dist-release/*
+
+      - name: Remove the cargo home
+        # As in build-linux.
+        if: always()
+        continue-on-error: true
+        env:
+          CARGO_HOME: ${{ steps.cargo_home.outputs.path }}
+        shell: bash
+        run: |
+          # The name mktemp gave it, and nothing that climbs out of it.
+          suffix="${CARGO_HOME:-}"
+          suffix="${suffix#"${HOME}/.cargo-release."}"
+          if [ "$suffix" != "${CARGO_HOME:-}" ] && [[ "$suffix" =~ ^[A-Za-z0-9]+$ ]]; then
+            rm -rf "$CARGO_HOME"
+          fi
 
   build-extras:
     needs: preflight
