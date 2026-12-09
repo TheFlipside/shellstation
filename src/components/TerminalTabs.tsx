@@ -528,13 +528,16 @@ export function TerminalTabs({ uiScale }: TerminalTabsProps): React.JSX.Element 
     };
   }, []);
 
-  // Open a local terminal on first mount if the setting is enabled.
+  // Open a local terminal on first mount if the setting is enabled. At the
+  // first mount only: with the setting and the tabs as dependencies, turning
+  // the setting on later with no tab open would open a shell there and then.
   const didSpawnRef = useRef(false);
   useEffect(() => {
     if (!didSpawnRef.current && openLocalOnStartup && tabs.length === 0) {
       didSpawnRef.current = true;
       createLocalTab().catch(noop);
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- the first mount only, as above
   }, []);
 
   return (

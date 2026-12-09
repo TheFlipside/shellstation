@@ -440,6 +440,7 @@ export function Terminal({
     // values that the next effect applies to the live terminal, and the other
     // props this effect reads are read through refs. Do not "fix" this with
     // exhaustive-deps.
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- see the comment above
   }, [sessionId, sessionType, writeCmd, resizeCmd]);
 
   // Apply font family, font size, and theme changes to a live terminal.

@@ -189,8 +189,9 @@ export function CustomSelect({
 
   // Clear any pending typeahead timer on unmount.
   useEffect(() => {
+    // The ref holds one object for the component's life, not a node.
+    const state = typeaheadRef.current;
     return () => {
-      const state = typeaheadRef.current;
       if (state.timer !== null) {
         window.clearTimeout(state.timer);
       }

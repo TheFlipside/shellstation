@@ -4,6 +4,7 @@ import tseslint from "typescript-eslint";
 import prettierConfig from "eslint-config-prettier";
 import prettierPlugin from "eslint-plugin-prettier";
 import securityPlugin from "eslint-plugin-security";
+import reactHooks from "eslint-plugin-react-hooks";
 
 export default defineConfig(
   // 1. Base JS and Security Defaults
@@ -35,6 +36,7 @@ export default defineConfig(
     },
     plugins: {
       prettier: prettierPlugin,
+      "react-hooks": reactHooks,
     },
     rules: {
       // --- Pristine Logic ---
@@ -54,6 +56,13 @@ export default defineConfig(
             "Open a session through invokeConnect (src/page.ts), which announces the page and adds its token.",
         },
       ],
+
+      // --- React hooks ---
+      // Errors, not warnings: `eslint src/` passes with warnings, and a hook
+      // that misses a dependency runs with values of an earlier render. An
+      // effect that leaves one out on purpose says why where it does.
+      "react-hooks/rules-of-hooks": "error",
+      "react-hooks/exhaustive-deps": "error",
 
       // --- Tauri Security ---
       "security/detect-non-literal-fs-filename": "warn", // Critical if using tauri-plugin-fs
