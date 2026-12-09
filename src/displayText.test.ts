@@ -201,6 +201,91 @@ describe("pathNameAsWritten", () => {
     expect(pathNameAsWritten(`${ellipsis}${ellipsis}x`, 2)).toBe("\\u{2026}\\u{2026}…");
   });
 
+  it("writes out a character that shows as nothing or as a gap, and leaves a space", () => {
+    const written = (code: number): string =>
+      `\\u{${code.toString(16).toUpperCase().padStart(4, "0")}}`;
+    for (const code of [
+      0xa0, 0x2002, 0x202f, 0x3000, 0x115f, 0x1160, 0x2800, 0x034f, 0x17b4, 0x180e, 0x206a, 0x1bca0,
+      0x1d173, 0xe0020, 0xe007f,
+    ]) {
+      expect(pathNameAsWritten(`a${String.fromCodePoint(code)}b`, 64), code.toString(16)).toBe(
+        `a${written(code)}b`,
+      );
+    }
+    // A part of a path made of them does not look empty.
+    const blank = String.fromCodePoint(0x2800, 0x3164, 0xe0041);
+    expect(pathNameAsWritten(blank, 64)).toMatch(/^[ -~]+$/);
+    // The space of ASCII, and what a name may keep, stay as they are.
+    expect(pathNameAsWritten("Web Servers", 64)).toBe("Web Servers");
+    const joined = String.fromCodePoint(0x1f468, 0x200d, 0x1f4bb, 0x200e);
+    expect(pathNameAsWritten(joined, 64)).toBe(joined);
+    // Nothing but a path shows them so.
+    expect(shownAsWritten(String.fromCodePoint(0x2800), 64)).toBe(String.fromCodePoint(0x2800));
+  });
+
+  it("writes out a name with nothing in it that shows, its spaces included", () => {
+    const w = (...codes: number[]): string =>
+      codes.map((c) => `\\u{${c.toString(16).toUpperCase().padStart(4, "0")}}`).join("");
+    // Variation selectors, a joiner, directional marks and a combining mark,
+    // which a name may keep, show as nothing by themselves.
+    for (const codes of [
+      [0xfe0f],
+      [0x200d, 0x200e],
+      [0x0301, 0x0301],
+      [0x20, 0x20],
+      [0x20, 0xfe0f],
+    ]) {
+      expect(pathNameAsWritten(String.fromCodePoint(...codes), 64), codes.join()).toBe(w(...codes));
+    }
+    // One that shows something keeps its marks and spaces as they are.
+    const flag = String.fromCodePoint(0x2764, 0xfe0f);
+    expect(pathNameAsWritten(`Lab ${flag}`, 64)).toBe(`Lab ${flag}`);
+    // An empty name stays empty.
+    expect(pathNameAsWritten("", 64)).toBe("");
+  });
+
+  it("writes out a combining mark with nothing under it, and keeps one on a letter or symbol", () => {
+    const acute = String.fromCodePoint(0x0301);
+    const selector = String.fromCodePoint(0xfe0f);
+    const ideographicSpace = String.fromCodePoint(0x3000);
+    // At the start, where it would sit on the separator before the name.
+    expect(pathNameAsWritten(`${acute}Lab`, 64)).toBe(`\\u{0301}Lab`);
+    // After a character written out, where it would sit on its closing brace,
+    // and after a doubled backslash; a second mark goes the same way.
+    expect(pathNameAsWritten(`Lab${ideographicSpace}${acute}${acute}`, 64)).toBe(
+      `Lab\\u{3000}\\u{0301}\\u{0301}`,
+    );
+    expect(pathNameAsWritten(`Lab\\${acute}`, 64)).toBe(`Lab\\\\\\u{0301}`);
+    // On a letter, a digit or a symbol it stays, stacked or not.
+    expect(pathNameAsWritten(`Cafe${acute}${acute}`, 64)).toBe(`Cafe${acute}${acute}`);
+    // A joiner or a directional mark between a letter and its mark keeps it
+    // on the letter, but adds no letter where there is none.
+    const beh = String.fromCodePoint(0x628);
+    const fatha = String.fromCodePoint(0x64e);
+    const nonJoiner = String.fromCodePoint(0x200c);
+    expect(pathNameAsWritten(`${beh}${nonJoiner}${fatha}`, 64)).toBe(`${beh}${nonJoiner}${fatha}`);
+    expect(pathNameAsWritten(`Lab${ideographicSpace}${nonJoiner}${acute}`, 64)).toBe(
+      `Lab\\u{3000}${nonJoiner}\\u{0301}`,
+    );
+    expect(pathNameAsWritten(`Lab ${String.fromCodePoint(0x2764)}${selector}`, 64)).toBe(
+      `Lab ${String.fromCodePoint(0x2764)}${selector}`,
+    );
+  });
+
+  it("writes out a skin tone with nothing under it, and a number sign at the end", () => {
+    const tone = String.fromCodePoint(0x1f3fd);
+    const thumb = String.fromCodePoint(0x1f44d);
+    const nbsp = String.fromCodePoint(0xa0);
+    expect(pathNameAsWritten(`${tone}Lab`, 64)).toBe("\\u{1F3FD}Lab");
+    expect(pathNameAsWritten(`Lab${nbsp}${tone}`, 64)).toBe("Lab\\u{00A0}\\u{1F3FD}");
+    expect(pathNameAsWritten(`Lab ${thumb}${tone}`, 64)).toBe(`Lab ${thumb}${tone}`);
+    // An Arabic number sign stands before the number it goes with; at the
+    // end of the name it would be drawn over the separator.
+    const sign = String.fromCodePoint(0x0600);
+    expect(pathNameAsWritten(`Lab ${sign}12`, 64)).toBe(`Lab ${sign}12`);
+    expect(pathNameAsWritten(`Lab ${sign}`, 64)).toBe("Lab \\u{0600}");
+  });
+
   it("goes through the start of a name only, however long the name is", () => {
     // Megabytes, as a row written past the app's own checks can have.
     const long = "n".repeat(8 * 1024 * 1024);

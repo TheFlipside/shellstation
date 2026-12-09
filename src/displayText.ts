@@ -70,21 +70,159 @@ export const PATH_SEPARATOR_CHAR = "\u203a";
 const PATH_OWN_RE = /[\\\u203a\u2026]/g;
 
 /**
+ * Whether the character `code` is invisible and seldom needed in a name,
+ * beyond the characters of `DISPLAY_CONTROL_RE`: the combining
+ * grapheme joiner (U+034F), the Hangul choseong and jungseong fillers
+ * (U+115F, U+1160), the Khmer inherent vowels (U+17B4, U+17B5), the
+ * Mongolian vowel separator (U+180E), the unassigned U+2065 and the
+ * deprecated format characters (U+206A to U+206F) beside the isolates, the
+ * shorthand format controls (U+1BCA0 to U+1BCA3), the musical format
+ * characters (U+1D173 to U+1D17A), and the tag characters (U+E0000 to
+ * U+E007F), which the import keeps.
+ *
+ * Seldom is not never: the grapheme joiner has a use in Hebrew and some
+ * other scripts, the fillers in archaic Hangul, and the Khmer vowels turn up
+ * in text from old input methods. Directional marks, joiners and variation
+ * selectors are invisible too, and not among them: scripts and emoji need
+ * them all the time.
+ */
+export function isInvisibleSeldomNeeded(code: number): boolean {
+  return (
+    code === 0x034f ||
+    code === 0x115f ||
+    code === 0x1160 ||
+    code === 0x17b4 ||
+    code === 0x17b5 ||
+    code === 0x180e ||
+    code === 0x2065 ||
+    (code >= 0x206a && code <= 0x206f) ||
+    (code >= 0x1bca0 && code <= 0x1bca3) ||
+    (code >= 0x1d173 && code <= 0x1d17a) ||
+    (code >= 0xe0000 && code <= 0xe007f)
+  );
+}
+
+/** One space of the category Zs, the space of ASCII among them. */
+const SPACE_SEPARATOR_RE = /^\p{Zs}$/u;
+
+/**
+ * Whether `ch`, one character beyond ASCII, shows as nothing or as a gap in
+ * a path, beyond the characters of `DISPLAY_CONTROL_RE`: those of
+ * [`isInvisibleSeldomNeeded`], every space but the one of ASCII (a no-break
+ * space, the ideographic space and the other separators of the category
+ * Zs), and the blank Braille pattern (U+2800). A name made of them is a part
+ * of a path that looks empty, and one with them inside looks like two words
+ * where it may be one.
+ */
+function isBlankInPath(ch: string): boolean {
+  const code = ch.codePointAt(0) ?? 0;
+  return isInvisibleSeldomNeeded(code) || code === 0x2800 || SPACE_SEPARATOR_RE.test(ch);
+}
+
+/**
+ * Something that shows: a letter, a digit, a punctuation mark or a symbol.
+ * A name with none of them, of marks, joiners, variation selectors and the
+ * space of ASCII alone, looks empty.
+ */
+const SHOWS_RE = /[\p{L}\p{N}\p{P}\p{S}]/u;
+
+/**
+ * What sits on the character before it: a combining mark, such as an accent
+ * or a variation selector, or the skin tone of an emoji, which is no mark
+ * but is drawn with what comes before it all the same.
+ */
+const MARK_RE = /^[\p{M}\p{Emoji_Modifier}]$/u;
+
+/** What a combining mark of a name belongs on: a letter, a digit or a symbol. */
+const MARK_BASE_RE = /^[\p{L}\p{N}\p{S}]$/u;
+
+/**
+ * A format character, such as a joiner or a directional mark, which can
+ * stand between a letter and its mark in a name: Persian puts a zero-width
+ * non-joiner there. It neither is a base nor takes one away.
+ */
+const FORMAT_RE = /^\p{Cf}$/u;
+
+/**
+ * Whether `code` is one of the signs that stand before a number and are
+ * drawn over what follows them: the Arabic number signs (U+0600 to U+0605,
+ * U+0890, U+0891), the end of ayah (U+06DD), the Syriac abbreviation mark
+ * (U+070F), the Arabic pound mark above (U+08E2) and the Kaithi number signs
+ * (U+110BD, U+110CD).
+ */
+function isPrependedSign(code: number): boolean {
+  return (
+    (code >= 0x0600 && code <= 0x0605) ||
+    code === 0x06dd ||
+    code === 0x070f ||
+    code === 0x0890 ||
+    code === 0x0891 ||
+    code === 0x08e2 ||
+    code === 0x110bd ||
+    code === 0x110cd
+  );
+}
+
+/**
+ * `text` with what would be drawn on the path around it written out: each
+ * combining mark or skin tone that has no letter, digit or symbol under it,
+ * with nothing or only other marks and format characters between, and a sign that stands before a
+ * number ([`isPrependedSign`]) at the end of the name, with nothing of the
+ * name for it to stand before. A mark without a base would sit on the
+ * separator or isolate before the name, or after a character written out on
+ * the `}` that ends it; the sign at the end would be drawn over the isolate
+ * or separator after the name.
+ */
+function marksWithoutBaseWritten(text: string): string {
+  const chars = Array.from(text);
+  let out = "";
+  let onBase = false;
+  chars.forEach((ch, index) => {
+    if (MARK_RE.test(ch)) {
+      out += onBase ? ch : codePointWritten(ch);
+      return;
+    }
+    if (!FORMAT_RE.test(ch)) onBase = MARK_BASE_RE.test(ch);
+    const last = index === chars.length - 1;
+    out += last && isPrependedSign(ch.codePointAt(0) ?? 0) ? codePointWritten(ch) : ch;
+  });
+  return out;
+}
+
+/** Everything but the printable characters of ASCII other than the space. */
+const NOT_VISIBLE_ASCII_RE = /[^!-~]/gu;
+
+/**
  * A folder's name as one part of a path, as another user wrote it: shown as
- * [`shownAsWritten`] shows a name, and with three more characters that a
- * path gives a meaning of its own. The separator and the ellipsis, which
- * stands for the folders a path leaves out, are written out as their code
- * points, so that one folder cannot read as two, one in the other, or as
- * more folders than are shown. And a backslash is doubled, as
- * [`typedAsWritten`] does it, so that a name with the text `\u{203A}` in it
- * does not read as one with the separator written out.
+ * [`shownAsWritten`] shows a name, and with more written out than there.
+ *
+ * - The separator and the ellipsis, which stands for the folders a path
+ *   leaves out, are written out as their code points, so that one folder
+ *   cannot read as two, one in the other, or as more folders than are shown.
+ *   A backslash is doubled, as [`typedAsWritten`] does it, so that a name
+ *   with the text `\u{203A}` in it does not read as one with the separator
+ *   written out.
+ * - The characters that show as nothing or as a gap ([`isBlankInPath`]) are
+ *   written out, so that no part of a path looks empty or like two words.
+ * - A name with nothing in it that shows is written out whole, its spaces
+ *   included, and a combining mark without a letter, digit or symbol under
+ *   it is written out ([`marksWithoutBaseWritten`]), since it would sit on
+ *   the separator before the name or on a character written out.
+ *
+ * An empty name stays empty.
  */
 export function pathNameAsWritten(text: string, maxChars: number): string {
   const [shown, more] = cut(text, maxChars);
   // The path's own characters first: writing one out puts a backslash
   // there, which is not to be doubled in its turn.
   const own = shown.replace(PATH_OWN_RE, (ch) => (ch === "\\" ? "\\\\" : codePointWritten(ch)));
-  return own.replace(DISPLAY_CONTROL_RE, codePointWritten) + (more ? "…" : "");
+  let written = own
+    .replace(DISPLAY_CONTROL_RE, codePointWritten)
+    .replace(NOT_PLAIN_ASCII_RE, (ch) => (isBlankInPath(ch) ? codePointWritten(ch) : ch));
+  written = SHOWS_RE.test(written)
+    ? marksWithoutBaseWritten(written)
+    : written.replace(NOT_VISIBLE_ASCII_RE, codePointWritten);
+  return written + (more ? "…" : "");
 }
 
 /** The longest host the app's own commands take, in characters at the most. */
