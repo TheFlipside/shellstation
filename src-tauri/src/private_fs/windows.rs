@@ -361,9 +361,6 @@ pub(super) fn open_own_for_append(path: &Path) -> io::Result<File> {
     const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
     const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-    /// The administrators, `BUILTIN\Administrators`.
-    const ADMINISTRATORS: &str = "S-1-5-32-544";
-
     // A link at the name is opened itself and not followed, as is any other
     // reparse point, and then refused below. Appending carries the right to
     // write at the end only, as in `open_new`, and to read the owner.
@@ -385,15 +382,105 @@ pub(super) fn open_own_for_append(path: &Path) -> io::Result<File> {
     if information.links != 1 {
         return Err(super::not_own("it has another name as well (a hard link)"));
     }
-    // A server names the owner as it likes, as with the access list: see
-    // `on_share`.
-    if !on_share(path) {
-        let owner = owner_sid(&file)?;
-        if owner != ADMINISTRATORS && owner != current_user_sid()? {
-            return Err(super::not_own("it belongs to another user"));
-        }
+    // A server names the owner as it likes, as with the access list (see
+    // `on_share`): the user's own files there are known by the owner that a
+    // file the user creates there now gets.
+    if on_share(path) {
+        judge_share_owner(owner_sid(&file), owner_of_new_file_beside(path))?;
+    } else {
+        judge_owner(&owner_sid(&file)?, &current_user_sid()?)?;
     }
     Ok(file)
+}
+
+/// The administrators, `BUILTIN\Administrators`.
+const ADMINISTRATORS: &str = "S-1-5-32-544";
+
+/// Whether a file whose owner is `owner` is the user's own, the user's files
+/// being owned by `user`. The administrators own what an elevated process
+/// creates, and can read any file anyway.
+fn judge_owner(owner: &str, user: &str) -> io::Result<()> {
+    if owner != ADMINISTRATORS && owner != user {
+        return Err(super::not_own("it belongs to another user"));
+    }
+    Ok(())
+}
+
+/// Whether a file on a share whose owner is `owner` is the user's own, a
+/// file the user creates beside it now being owned by `user`. Where nothing
+/// tells the user's files from others', it is none the user is known to
+/// own, and is refused: where no file can be created there, or no owner
+/// read, and where a new file belongs to the administrators, as on a
+/// server that gives them every file. A file of the administrators is
+/// otherwise not taken for the user's, as it is elsewhere: a server may
+/// give them files of others.
+fn judge_share_owner(owner: io::Result<String>, user: io::Result<String>) -> io::Result<()> {
+    // With the system's reason, which the application log's warning shows.
+    let refused = |why: &str, e: io::Error| {
+        io::Error::new(io::ErrorKind::PermissionDenied, format!("{why}: {e}"))
+    };
+    let user = user.map_err(|e| {
+        refused(
+            "it is on a share where the owner of a new file cannot be found out",
+            e,
+        )
+    })?;
+    if user == ADMINISTRATORS {
+        return Err(super::not_own(
+            "it is on a share that gives new files to the administrators, by which nothing tells whose a file is",
+        ));
+    }
+    let owner =
+        owner.map_err(|e| refused("its owner cannot be read, although a new file's can", e))?;
+    if owner != user {
+        return Err(super::not_own("it belongs to another user"));
+    }
+    Ok(())
+}
+
+/// The owner that a file the user creates beside `path` gets now, as the
+/// file system names it: for a share, whose server names owners as it
+/// likes, so that a file of the user's there can be told from one of
+/// someone else's. Read from a file created for it under a name of its own,
+/// which nobody can have taken beforehand, and that is removed as its
+/// handle is closed, which the system does as well when the process ends.
+/// A server may keep it where the connection is lost before the close.
+///
+/// An error where no file can be created there, or the server names no
+/// owner that can be read.
+fn owner_of_new_file_beside(path: &Path) -> io::Result<String> {
+    const DELETE: u32 = 0x0001_0000;
+    const READ_CONTROL: u32 = 0x0002_0000;
+    const CREATE_NEW: u32 = 1;
+    const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
+    const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
+    let probe = path.with_file_name(format!(
+        ".shellstation-owner-{}.tmp",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let name = wide(&probe)?;
+    // SAFETY: `name` is a NUL-terminated UTF-16 string that outlives the
+    // call. No security attributes, so the file gets what the directory
+    // gives, as every file created on a share; no template file.
+    let handle = unsafe {
+        CreateFileW(
+            name.as_ptr(),
+            DELETE | READ_CONTROL,
+            0,
+            std::ptr::null(),
+            CREATE_NEW,
+            FILE_ATTRIBUTE_HIDDEN | FILE_FLAG_DELETE_ON_CLOSE,
+            null_mut(),
+        )
+    };
+    // `INVALID_HANDLE_VALUE`.
+    if handle == std::ptr::without_provenance_mut(usize::MAX) {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `handle` is an open file handle that nothing else owns. Closed
+    // as `file` is dropped, which removes the file.
+    let file = unsafe { File::from_raw_handle(handle) };
+    owner_sid(&file)
 }
 
 /// The SID of the owner of the open file `file`, whose handle must carry
@@ -607,6 +694,86 @@ mod tests {
         let again = open_new(&file, true).unwrap_err();
         assert_eq!(again.kind(), io::ErrorKind::AlreadyExists);
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_file_is_the_users_own_by_its_owner() {
+        let user = "S-1-5-21-1-2-3-1001";
+        assert!(judge_owner(user, user).is_ok());
+        assert!(judge_owner("S-1-5-32-544", user).is_ok());
+        // Someone else's, as one that another user put at the day's name on
+        // a share, where the user is known by a new file's owner.
+        let other = judge_owner("S-1-5-21-1-2-3-1002", user).unwrap_err();
+        assert!(other.to_string().contains("another user"), "{other}");
+    }
+
+    #[test]
+    fn a_file_on_a_share_is_the_users_own_only_where_that_can_be_told() {
+        let user = || Ok("S-1-5-21-1-2-3-1001".to_string());
+        let owned_by = |sid: &str| Ok(sid.to_string());
+        let refused = |owner, user| judge_share_owner(owner, user).unwrap_err().to_string();
+        assert!(judge_share_owner(owned_by("S-1-5-21-1-2-3-1001"), user()).is_ok());
+        // Another user's, as one put at the day's name.
+        assert!(refused(owned_by("S-1-5-21-1-2-3-1002"), user()).contains("another user"));
+        // The administrators' is not the user's, as it is elsewhere.
+        assert!(refused(owned_by(ADMINISTRATORS), user()).contains("another user"));
+        let unread = refused(Err(io::Error::other("denied")), user());
+        assert!(unread.contains("cannot be read"), "{unread}");
+        // Where nothing tells whose a file is, none is the user's.
+        let no_probe = refused(
+            owned_by("S-1-5-21-1-2-3-1001"),
+            Err(io::Error::other("denied")),
+        );
+        assert!(no_probe.contains("cannot be found out"), "{no_probe}");
+        let stamped = refused(owned_by(ADMINISTRATORS), owned_by(ADMINISTRATORS));
+        assert!(stamped.contains("administrators"), "{stamped}");
+    }
+
+    #[test]
+    fn a_new_file_is_the_users_own_and_is_gone_afterwards() {
+        let dir = scratch();
+        std::fs::create_dir_all(&dir).unwrap();
+        let owner = owner_of_new_file_beside(&dir.join("shellstation.log")).unwrap();
+        // An elevated process creates files for the administrators.
+        assert!(
+            owner == current_user_sid().unwrap() || owner == "S-1-5-32-544",
+            "{owner}"
+        );
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "left behind");
+        std::fs::remove_dir(&dir).unwrap();
+    }
+
+    /// Through the administrative share of the drive the temporary directory
+    /// is on, as `\\localhost\C$\…`: a share to `on_share`, which only a
+    /// user who may use that share can reach.
+    #[test]
+    #[ignore = "needs the administrative share of the temporary directory's drive"]
+    fn a_file_of_the_users_own_on_a_share_is_appended_to() {
+        let dir = scratch();
+        std::fs::create_dir_all(&dir).unwrap();
+        let local = dir.to_str().unwrap();
+        let (drive, rest) = local.split_once(':').unwrap();
+        let shared = std::path::PathBuf::from(format!(r"\\localhost\{drive}${rest}"));
+        let log = shared.join("shellstation.2026-01-01.log");
+        assert!(on_share(&log), "{}", log.display());
+        std::fs::write(&log, b"before\n").unwrap();
+
+        assert_eq!(
+            owner_of_new_file_beside(&log).unwrap(),
+            owner_sid(&File::open(&log).unwrap()).unwrap()
+        );
+        use std::io::Write;
+        open_own_for_append(&log)
+            .unwrap()
+            .write_all(b"after\n")
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "before\nafter\n");
+        let names: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names.len(), 1, "left behind: {names:?}");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

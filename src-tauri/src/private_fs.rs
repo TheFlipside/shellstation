@@ -168,8 +168,11 @@ pub(crate) fn create_private_append_file(path: &Path) -> io::Result<std::fs::Fil
 ///   refused once it is open.
 /// - A file that belongs to another user, who could read what is appended.
 ///   On Windows the owner may also be the administrators, who own what an
-///   elevated process creates and can read any file anyway; on a network
-///   share the owner is not looked at, since a server names it as it likes.
+///   elevated process creates and can read any file anyway. On a network
+///   share, whose server names owners as it likes, the owner must be that of
+///   a file created beside it for the purpose, which is removed as it is
+///   closed; where none can be created or its owner read, or it belongs to
+///   the administrators, nothing tells whose a file is, and it is refused.
 /// - A file with more than one name. Someone else may be able to link a
 ///   file of the user's to this name, and it would pass for the user's own
 ///   here.
