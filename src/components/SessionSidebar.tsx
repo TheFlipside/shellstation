@@ -25,6 +25,7 @@ import {
   indexTree,
   parseDndId,
   flattenVisibleItems,
+  scrollRowIntoView,
   type TreeDrag,
 } from "./SessionTree";
 import {
@@ -44,7 +45,7 @@ import { cancelPointerDrag, usePointerHold, type PointerAt } from "../pointerHol
 import { FolderDialog } from "./FolderDialog";
 import { MoveDialog } from "./MoveDialog";
 import { SearchField } from "./SearchField";
-import { SearchResults } from "./SearchResults";
+import { SearchResults, parentRowIn, resultRows, type ResultRow } from "./SearchResults";
 import { FolderCredentialDialog } from "./FolderCredentialDialog";
 import { BulkEditDialog } from "./BulkEditDialog";
 import { SessionDialog, type SessionFormData } from "./SessionDialog";
@@ -89,6 +90,8 @@ interface ContextState {
   y: number;
   id: string;
   type: "folder" | "session";
+  /** Where in the search results the row is that the menu is for (`selectedIn`). */
+  of: string | null;
 }
 
 interface MoveTarget {
@@ -133,6 +136,7 @@ export function SessionSidebar(): React.JSX.Element {
     connectSession,
     selectedItemId,
     selectedItemType,
+    selectedIn,
     selectItem,
     expandedFolderIds,
     expandFolder,
@@ -203,7 +207,13 @@ export function SessionSidebar(): React.JSX.Element {
   // store has flushed and the new tree is committed, so scrollIntoView
   // resolves correctly. Replaces a less reliable `requestAnimationFrame`
   // pattern that could fire before React's render finished.
-  const [pendingScrollId, setPendingScrollId] = useState<string | null>(null);
+  // A row: in the search results an item can be listed twice (`selectedIn`).
+  const [pendingScroll, setPendingScroll] = useState<{ id: string; of: string | null } | null>(
+    null,
+  );
+  const setPendingScrollId = useCallback((id: string, of: string | null = null): void => {
+    setPendingScroll({ id, of });
+  }, []);
   // Initial capture is intentional. Refs survive StrictMode's mount/remount,
   // so the double-effect run is idempotent: the second run sees the same
   // `searchResults` and short-circuits the `wasFiltered && !isFiltered`
@@ -222,10 +232,14 @@ export function SessionSidebar(): React.JSX.Element {
       return next;
     });
   }, []);
-  // The next search starts with every folder it finds open again.
+  // The next search starts with every folder it finds open again, and with
+  // the selection at the item's row of its own, as the tree has it.
   useEffect(() => {
     if (searchResults === null) {
       setClosedResultFolders((closed) => (closed.size === 0 ? closed : new Set<string>()));
+      if (useSessionStore.getState().selectedIn !== null) {
+        useSessionStore.setState({ selectedIn: null });
+      }
     }
   }, [searchResults]);
 
@@ -307,26 +321,6 @@ export function SessionSidebar(): React.JSX.Element {
     [sessions, isPgMode, pgUser],
   );
 
-  // Ctrl+D clones the currently selected session.
-  useEffect(() => {
-    const handleKeyDown = (e: KeyboardEvent): void => {
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "d") {
-        // Typed into a dialog, it is not for the tree behind it.
-        if (dialogOpen()) return;
-        if (selectedItemType !== "session" || !selectedItemId) return;
-        const session = sessions.find((s) => s.id === selectedItemId);
-        if (!session) return;
-        if (isPgMode && session.owner !== pgUser) return;
-        e.preventDefault();
-        cloneSession(session);
-      }
-    };
-    document.addEventListener("keydown", handleKeyDown);
-    return () => {
-      document.removeEventListener("keydown", handleKeyDown);
-    };
-  }, [selectedItemId, selectedItemType, sessions, cloneSession, isPgMode, pgUser]);
-
   const handleSessionDoubleClick = useCallback(
     (id: string) => {
       connectSession(id).catch((err: unknown) => {
@@ -336,12 +330,6 @@ export function SessionSidebar(): React.JSX.Element {
     },
     [connectSession, t],
   );
-
-  /** Scroll the newly-selected tree item into view. */
-  const scrollItemIntoView = useCallback((id: string): void => {
-    const el = document.querySelector<HTMLElement>(`[data-item-id="${CSS.escape(id)}"]`);
-    el?.scrollIntoView({ block: "nearest" });
-  }, []);
 
   // Consume a pending scroll request after the tree has rendered. Used by
   // delete/create handlers and the search-clear restore: when those flows
@@ -353,10 +341,10 @@ export function SessionSidebar(): React.JSX.Element {
   // the time this effect runs. Adding those deps would cause spurious
   // re-fires (cheap no-ops, but noise).
   useEffect(() => {
-    if (!pendingScrollId) return;
-    scrollItemIntoView(pendingScrollId);
-    setPendingScrollId(null);
-  }, [pendingScrollId, scrollItemIntoView]);
+    if (!pendingScroll) return;
+    scrollRowIntoView(pendingScroll.id, pendingScroll.of);
+    setPendingScroll(null);
+  }, [pendingScroll]);
 
   // When the search input is cleared, the tree (which had been replaced by
   // the flat search-results list) remounts at scroll-top zero. Restore the
@@ -369,7 +357,7 @@ export function SessionSidebar(): React.JSX.Element {
     if (wasFiltered && !isFiltered && selectedItemId) {
       setPendingScrollId(selectedItemId);
     }
-  }, [searchResults, selectedItemId]);
+  }, [searchResults, selectedItemId, setPendingScrollId]);
 
   // Everything by the folder it is in, for the tree and for what a folder
   // lists that a search found.
@@ -412,7 +400,83 @@ export function SessionSidebar(): React.JSX.Element {
           setPlacing(false);
         });
     },
-    [expandFolder, selectItem, t],
+    [expandFolder, selectItem, setPendingScrollId, t],
+  );
+
+  // Compute which folders are reachable from root (parent chain resolves to null).
+  // Folders whose parent is missing from the visible set are orphaned and should not
+  // appear in folder pickers or contain searchable sessions.
+  const folderIds = useMemo(() => new Set(folders.map((f) => f.id)), [folders]);
+  const reachableFolderIds = useMemo(() => {
+    const folderMap = new Map(folders.map((f) => [f.id, f]));
+    const reachable = new Set<string>();
+    const memo = new Map<string, boolean>();
+    const isReachable = (id: string): boolean => {
+      const cached = memo.get(id);
+      if (cached !== undefined) return cached;
+      const folder = folderMap.get(id);
+      if (!folder) {
+        memo.set(id, false);
+        return false;
+      }
+      if (folder.parent_id === null) {
+        memo.set(id, true);
+        return true;
+      }
+      if (!folderMap.has(folder.parent_id)) {
+        memo.set(id, false);
+        return false;
+      }
+      // Guard against circular references
+      memo.set(id, false);
+      const result = isReachable(folder.parent_id);
+      memo.set(id, result);
+      return result;
+    };
+    for (const f of folders) {
+      if (isReachable(f.id)) reachable.add(f.id);
+    }
+    return reachable;
+  }, [folders]);
+
+  // Filter search results to exclude sessions in unreachable folders (orphaned
+  // due to broken parent chains after DB manipulation or multi-user RLS).
+  const displaySessions = useMemo(() => {
+    if (!searchResults) return sessions;
+    return searchResults.sessions.filter((s) => reachableFolderIds.has(s.folder_id));
+  }, [searchResults, sessions, reachableFolderIds]);
+
+  // The folders a search found, held to the same rule: one that the tree
+  // does not show is not listed.
+  const foundFolders = useMemo(
+    () => (searchResults ? searchResults.folders.filter((f) => reachableFolderIds.has(f.id)) : []),
+    [searchResults, reachableFolderIds],
+  );
+
+  const foundFolderIds = useMemo(() => new Set(foundFolders.map((f) => f.id)), [foundFolders]);
+
+  // Selects an item at one of its rows and brings that row into view.
+  const showRow = useCallback(
+    (row: ResultRow): void => {
+      selectItem(row.id, row.type, row.of);
+      scrollRowIntoView(row.id, row.of);
+    },
+    [selectItem],
+  );
+
+  // After an item is deleted: the folder it was in, at the row of that
+  // folder nearest to where the item was listed (`of`), or nothing.
+  const selectParentRow = useCallback(
+    (parentId: string | null, of: string | null): void => {
+      if (parentId === null) {
+        clearSelection();
+        return;
+      }
+      const at = parentRowIn(of, parentId);
+      selectItem(parentId, "folder", at);
+      setPendingScrollId(parentId, at);
+    },
+    [clearSelection, selectItem, setPendingScrollId],
   );
 
   // One place up or down among its siblings, the way without a pointer.
@@ -422,6 +486,71 @@ export function SessionSidebar(): React.JSX.Element {
     (item: DragItem, step: "up" | "down"): Drop | null =>
       searching || placing || activeItem !== null ? null : stepDrop(item, step, dropData),
     [searching, placing, activeItem, dropData],
+  );
+
+  // In the search results the keys go by the rows listed there, and act on
+  // the selected item only at the row it was selected at. The order of the
+  // tree, and what is selected but not listed, are not what the user sees.
+  const listedRows = useCallback(
+    (): ResultRow[] =>
+      resultRows(foundFolders, displaySessions, treeIndex, closedResultFolders, expandedFolderIds),
+    [foundFolders, displaySessions, treeIndex, closedResultFolders, expandedFolderIds],
+  );
+
+  // The arrow keys in the search results. Up and Down go to the row before
+  // or after; Right and Left open and close a folder where the results show
+  // it so, a folder that was found by the results' own state, and Left goes
+  // from an item in a folder's content to that folder's row.
+  const arrowInResults = useCallback(
+    (key: string, rows: readonly ResultRow[], at: number): void => {
+      if (rows.length === 0) return;
+      if (key === "ArrowDown") {
+        showRow(rows[at < rows.length - 1 ? at + 1 : 0]);
+        return;
+      }
+      if (key === "ArrowUp") {
+        showRow(rows[at > 0 ? at - 1 : rows.length - 1]);
+        return;
+      }
+      if (at < 0) return;
+      const row = rows[at];
+      // A folder that is listed by its name in another one's content, and
+      // that lists nothing there.
+      const apart = row.type === "folder" && row.of !== null && foundFolderIds.has(row.id);
+      if (row.type === "folder" && !apart) {
+        const open =
+          row.of === null ? !closedResultFolders.has(row.id) : expandedFolderIds.has(row.id);
+        if (key === "ArrowRight" && !open) {
+          if (row.of === null) toggleResultFolder(row.id);
+          else expandFolder(row.id);
+          return;
+        }
+        if (key === "ArrowLeft" && open) {
+          if (row.of === null) toggleResultFolder(row.id);
+          else collapseFolder(row.id);
+          return;
+        }
+      }
+      // A row of its own has no folder's row above it in the results.
+      if (key !== "ArrowLeft" || row.of === null) return;
+      const parentId =
+        row.type === "folder"
+          ? folders.find((f) => f.id === row.id)?.parent_id
+          : sessions.find((s) => s.id === row.id)?.folder_id;
+      if (parentId === undefined || parentId === null) return;
+      showRow({ id: parentId, type: "folder", of: parentRowIn(row.of, parentId) });
+    },
+    [
+      folders,
+      sessions,
+      foundFolderIds,
+      closedResultFolders,
+      expandedFolderIds,
+      toggleResultFolder,
+      expandFolder,
+      collapseFolder,
+      showRow,
+    ],
   );
 
   // Arrow-key and Enter navigation within the session tree.
@@ -441,18 +570,37 @@ export function SessionSidebar(): React.JSX.Element {
         return;
 
       const key = e.key;
+      const arrow = ["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"].includes(key);
+      if (key !== "Enter" && key !== "F2" && key !== "Delete" && !arrow) return;
+
+      // What the search results list, and where the selection is among it.
+      // By its type as well: a folder and a session are rows of two tables,
+      // and in PostgreSQL mode another user can give a folder the ID of one
+      // of the user's sessions.
+      const rows = searching ? listedRows() : null;
+      const at =
+        rows === null
+          ? -1
+          : rows.findIndex(
+              (r) => r.id === selectedItemId && r.type === selectedItemType && r.of === selectedIn,
+            );
+      // Whether the selected item is shown selected, which in the results it
+      // is only where it is listed.
+      const shown = selectedItemId !== null && (rows === null || at >= 0);
 
       // Enter: toggle folder or connect session. A folder that a search
-      // found is opened and closed in the results, not in the tree.
+      // found is opened and closed in the results, not in the tree, and one
+      // listed by its name in another's content goes to its row of its own.
       if (key === "Enter") {
-        if (selectedItemType === "folder" && selectedItemId) {
-          if (searchResults?.folders.some((f) => f.id === selectedItemId)) {
-            toggleResultFolder(selectedItemId);
-          } else {
-            toggleFolder(selectedItemId);
-          }
-        } else if (selectedItemType === "session" && selectedItemId) {
+        if (!shown || !selectedItemId) return;
+        if (selectedItemType === "session") {
           handleSessionDoubleClick(selectedItemId);
+        } else if (selectedItemType === "folder") {
+          if (rows === null) toggleFolder(selectedItemId);
+          else if (selectedIn === null) toggleResultFolder(selectedItemId);
+          else if (foundFolderIds.has(selectedItemId)) {
+            showRow({ id: selectedItemId, type: "folder", of: null });
+          } else toggleFolder(selectedItemId);
         }
         return;
       }
@@ -461,6 +609,7 @@ export function SessionSidebar(): React.JSX.Element {
       // For another user's shared session it opens the user's own login.
       if (key === "F2" && selectedItemId) {
         e.preventDefault();
+        if (!shown) return;
         if (selectedItemType === "folder") {
           const folder = folders.find((f) => f.id === selectedItemId);
           if (isPgMode && folder?.owner !== pgUser) return;
@@ -506,6 +655,9 @@ export function SessionSidebar(): React.JSX.Element {
       // Delete: trigger delete confirmation for selected item (owned items only in PG mode)
       if (key === "Delete" && selectedItemId) {
         e.preventDefault();
+        if (!shown) return;
+        // Where the item is listed, for the row of its folder afterwards.
+        const listedIn = rows === null ? null : selectedIn;
         if (selectedItemType === "folder") {
           const folderId = selectedItemId;
           const targetFolder = folders.find((f) => f.id === folderId);
@@ -521,12 +673,7 @@ export function SessionSidebar(): React.JSX.Element {
             onConfirm: () => {
               deleteFolder(folderId)
                 .then(() => {
-                  if (parentId) {
-                    selectItem(parentId, "folder");
-                    setPendingScrollId(parentId);
-                  } else {
-                    clearSelection();
-                  }
+                  selectParentRow(parentId, listedIn);
                   setConfirmDialog(null);
                 })
                 .catch(noop);
@@ -538,15 +685,10 @@ export function SessionSidebar(): React.JSX.Element {
           setConfirmDialog({
             message: t("session.deleteConfirm", { name: session?.name ?? "" }),
             onConfirm: () => {
-              const parentFolderId = session?.folder_id;
+              const parentFolderId = session?.folder_id ?? null;
               deleteSession(selectedItemId)
                 .then(() => {
-                  if (parentFolderId) {
-                    selectItem(parentFolderId, "folder");
-                    setPendingScrollId(parentFolderId);
-                  } else {
-                    clearSelection();
-                  }
+                  selectParentRow(parentFolderId, listedIn);
                   setConfirmDialog(null);
                 })
                 .catch(noop);
@@ -556,7 +698,7 @@ export function SessionSidebar(): React.JSX.Element {
         return;
       }
 
-      if (!["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"].includes(key)) return;
+      if (!arrow) return;
       e.preventDefault();
 
       // Alt+Up and Alt+Down put the selected item one place up or down.
@@ -571,6 +713,11 @@ export function SessionSidebar(): React.JSX.Element {
         return;
       }
 
+      if (rows !== null) {
+        arrowInResults(key, rows, at);
+        return;
+      }
+
       const visible = flattenVisibleItems(folders, sessions, expandedFolderIds);
       if (visible.length === 0) return;
 
@@ -580,12 +727,10 @@ export function SessionSidebar(): React.JSX.Element {
 
       if (key === "ArrowDown") {
         const next = currentIdx < visible.length - 1 ? currentIdx + 1 : 0;
-        selectItem(visible[next].id, visible[next].type);
-        scrollItemIntoView(visible[next].id);
+        showRow({ ...visible[next], of: null });
       } else if (key === "ArrowUp") {
         const next = currentIdx > 0 ? currentIdx - 1 : visible.length - 1;
-        selectItem(visible[next].id, visible[next].type);
-        scrollItemIntoView(visible[next].id);
+        showRow({ ...visible[next], of: null });
       } else if (key === "ArrowRight") {
         if (selectedItemType === "folder" && selectedItemId) {
           expandFolder(selectedItemId);
@@ -598,16 +743,14 @@ export function SessionSidebar(): React.JSX.Element {
             // Navigate to parent folder
             const folder = folders.find((f) => f.id === selectedItemId);
             if (folder?.parent_id) {
-              selectItem(folder.parent_id, "folder");
-              scrollItemIntoView(folder.parent_id);
+              showRow({ id: folder.parent_id, type: "folder", of: null });
             }
           }
         } else if (selectedItemType === "session" && selectedItemId) {
           // Navigate to the session's parent folder
           const session = sessions.find((s) => s.id === selectedItemId);
           if (session) {
-            selectItem(session.folder_id, "folder");
-            scrollItemIntoView(session.folder_id);
+            showRow({ id: session.folder_id, type: "folder", of: null });
           }
         }
       }
@@ -618,13 +761,16 @@ export function SessionSidebar(): React.JSX.Element {
       expandedFolderIds,
       selectedItemId,
       selectedItemType,
-      selectItem,
+      selectedIn,
       expandFolder,
       collapseFolder,
       toggleFolder,
-      searchResults,
+      searching,
+      listedRows,
+      arrowInResults,
+      foundFolderIds,
+      showRow,
       toggleResultFolder,
-      scrollItemIntoView,
       handleSessionDoubleClick,
       confirmDialog,
       folderDialog,
@@ -633,7 +779,7 @@ export function SessionSidebar(): React.JSX.Element {
       highlightSession,
       deleteFolder,
       deleteSession,
-      clearSelection,
+      selectParentRow,
       isPgMode,
       pgUser,
       stepItem,
@@ -642,9 +788,50 @@ export function SessionSidebar(): React.JSX.Element {
     ],
   );
 
+  // Ctrl+D clones the currently selected session.
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent): void => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "d") {
+        // Typed into a dialog, it is not for the tree behind it.
+        if (dialogOpen()) return;
+        if (selectedItemType !== "session" || !selectedItemId) return;
+        // In the search results, only a session listed where it is selected.
+        if (
+          searching &&
+          !listedRows().some(
+            (r) => r.id === selectedItemId && r.type === "session" && r.of === selectedIn,
+          )
+        ) {
+          return;
+        }
+        const session = sessions.find((s) => s.id === selectedItemId);
+        if (!session) return;
+        if (isPgMode && session.owner !== pgUser) return;
+        e.preventDefault();
+        cloneSession(session);
+      }
+    };
+    document.addEventListener("keydown", handleKeyDown);
+    return () => {
+      document.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [
+    selectedItemId,
+    selectedItemType,
+    selectedIn,
+    searching,
+    listedRows,
+    sessions,
+    cloneSession,
+    isPgMode,
+    pgUser,
+  ]);
+
   const handleContextMenu = useCallback(
     (e: React.MouseEvent, id: string, type: "folder" | "session") => {
-      setCtx({ x: e.clientX, y: e.clientY, id, type });
+      // Each row selects itself at its place before it asks for its menu.
+      const { selectedItemId: at, selectedIn: of } = useSessionStore.getState();
+      setCtx({ x: e.clientX, y: e.clientY, id, type, of: at === id ? of : null });
     },
     [],
   );
@@ -788,6 +975,7 @@ export function SessionSidebar(): React.JSX.Element {
                 onClick: () => {
                   const folderId = ctx.id;
                   const parentId = folder?.parent_id ?? null;
+                  const listedIn = ctx.of;
                   const childCount = sessions.filter((s) => s.folder_id === folderId).length;
                   const msg =
                     childCount > 0
@@ -798,12 +986,7 @@ export function SessionSidebar(): React.JSX.Element {
                     onConfirm: () => {
                       deleteFolder(folderId)
                         .then(() => {
-                          if (parentId) {
-                            selectItem(parentId, "folder");
-                            setPendingScrollId(parentId);
-                          } else {
-                            clearSelection();
-                          }
+                          selectParentRow(parentId, listedIn);
                           setConfirmDialog(null);
                         })
                         .catch(noop);
@@ -926,18 +1109,14 @@ export function SessionSidebar(): React.JSX.Element {
               danger: true,
               onClick: () => {
                 const sessionId = ctx.id;
-                const parentFolderId = session?.folder_id;
+                const parentFolderId = session?.folder_id ?? null;
+                const listedIn = ctx.of;
                 setConfirmDialog({
                   message: t("session.deleteConfirm", { name: session?.name ?? "" }),
                   onConfirm: () => {
                     deleteSession(sessionId)
                       .then(() => {
-                        if (parentFolderId) {
-                          selectItem(parentFolderId, "folder");
-                          setPendingScrollId(parentFolderId);
-                        } else {
-                          clearSelection();
-                        }
+                        selectParentRow(parentFolderId, listedIn);
                         setConfirmDialog(null);
                       })
                       .catch(noop);
@@ -959,8 +1138,7 @@ export function SessionSidebar(): React.JSX.Element {
     loadAll,
     cloneSession,
     handleSessionDoubleClick,
-    selectItem,
-    clearSelection,
+    selectParentRow,
     deleteFolder,
     deleteSession,
     stepItems,
@@ -1061,49 +1239,6 @@ export function SessionSidebar(): React.JSX.Element {
     }
     setMoveTarget(null);
   };
-
-  // Compute which folders are reachable from root (parent chain resolves to null).
-  // Folders whose parent is missing from the visible set are orphaned and should not
-  // appear in folder pickers or contain searchable sessions.
-  const folderIds = useMemo(() => new Set(folders.map((f) => f.id)), [folders]);
-  const reachableFolderIds = useMemo(() => {
-    const folderMap = new Map(folders.map((f) => [f.id, f]));
-    const reachable = new Set<string>();
-    const memo = new Map<string, boolean>();
-    const isReachable = (id: string): boolean => {
-      const cached = memo.get(id);
-      if (cached !== undefined) return cached;
-      const folder = folderMap.get(id);
-      if (!folder) {
-        memo.set(id, false);
-        return false;
-      }
-      if (folder.parent_id === null) {
-        memo.set(id, true);
-        return true;
-      }
-      if (!folderMap.has(folder.parent_id)) {
-        memo.set(id, false);
-        return false;
-      }
-      // Guard against circular references
-      memo.set(id, false);
-      const result = isReachable(folder.parent_id);
-      memo.set(id, result);
-      return result;
-    };
-    for (const f of folders) {
-      if (isReachable(f.id)) reachable.add(f.id);
-    }
-    return reachable;
-  }, [folders]);
-
-  // Filter search results to exclude sessions in unreachable folders (orphaned
-  // due to broken parent chains after DB manipulation or multi-user RLS).
-  const displaySessions = useMemo(() => {
-    if (!searchResults) return sessions;
-    return searchResults.sessions.filter((s) => reachableFolderIds.has(s.folder_id));
-  }, [searchResults, sessions, reachableFolderIds]);
 
   // ── Drag and drop ──────────────────────────────────────────────────
 
@@ -1215,13 +1350,6 @@ export function SessionSidebar(): React.JSX.Element {
   // The dragged item, for its preview. One that is gone from the tree while
   // it is held, as after a refresh, has none.
   const dragged = getActiveItemData();
-
-  // The folders a search found, held to the same rule: one that the tree
-  // does not show is not listed.
-  const foundFolders = useMemo(
-    () => (searchResults ? searchResults.folders.filter((f) => reachableFolderIds.has(f.id)) : []),
-    [searchResults, reachableFolderIds],
-  );
 
   // Folders eligible for session/move dialogs: owned by current user and tree-reachable.
   const ownedReachableFolders = useMemo(

@@ -119,6 +119,7 @@ beforeEach(() => {
     expandedFolderIds: new Set(["A", "B", "C"]),
     selectedItemId: null,
     selectedItemType: null,
+    selectedIn: null,
   });
   ({ rerender } = render(<Tree drag={drag} label="first" />));
   // All 34 rows, once.

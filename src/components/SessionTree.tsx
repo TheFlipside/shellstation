@@ -115,6 +115,45 @@ export function parseDndId(dndId: string): { type: "folder" | "session"; id: str
 }
 
 /**
+ * The selector of an item's row: in the search results, the one in the
+ * content of the folder `of` that was found, or the item's row of its own
+ * where `of` is `null`. In the tree, where no row is in such content, every
+ * row of the item is the second kind.
+ */
+export function rowSelector(id: string, of: string | null): string {
+  const item = `[data-item-id="${CSS.escape(id)}"]`;
+  return of === null
+    ? `${item}:not([data-result-of])`
+    : `${item}[data-result-of="${CSS.escape(of)}"]`;
+}
+
+/** Scrolls an item's row into view, the one `rowSelector` says. */
+export function scrollRowIntoView(id: string, of: string | null): void {
+  document.querySelector<HTMLElement>(rowSelector(id, of))?.scrollIntoView({ block: "nearest" });
+}
+
+/**
+ * Whether a row is the selected one. In the search results an item can be
+ * listed twice, and only the row the selection was made at is selected.
+ */
+function isSelectedRow(
+  state: {
+    selectedItemId: string | null;
+    selectedItemType: "folder" | "session" | null;
+    selectedIn: string | null;
+  },
+  type: "folder" | "session",
+  id: string,
+  result: TreeResult | undefined,
+): boolean {
+  return (
+    state.selectedItemId === id &&
+    state.selectedItemType === type &&
+    (result === undefined || state.selectedIn === result.of)
+  );
+}
+
+/**
  * The drag-and-drop ID of an item in the content of a folder a search found
  * (`resultOf`, that folder's ID), or the item's own in the tree. `parseDndId` reads only the
  * second kind: an item of the first is not dragged.
@@ -212,12 +251,14 @@ const DraggableFolder = memo(function DraggableFolder({
   // Each row reads what concerns it alone, so that a change of the
   // selection or of another folder renders only the rows it changes.
   const open = useSessionStore((s) => s.expandedFolderIds.has(folder.id));
-  const isSelected = useSessionStore((s) => s.selectedItemId === folder.id);
+  const isSelected = useSessionStore((s) => isSelectedRow(s, "folder", folder.id, result));
   const toggleFolder = useSessionStore((s) => s.toggleFolder);
   const selectItem = useSessionStore((s) => s.selectItem);
   // A folder that was found itself has its content as a result of its own.
   const listedApart = result?.found.has(folder.id) === true;
   const isExpanded = !listedApart && open;
+  // Where in the search results this row is, for its selection.
+  const resultOf = result?.of ?? null;
 
   const { draggable, marked, isDragging } = useRowDrag("folder", folder.id, result);
   // The row is what is picked up; what the folder lists goes with it, dimmed.
@@ -239,18 +280,25 @@ const DraggableFolder = memo(function DraggableFolder({
         style={{ "--tree-depth": depth } as React.CSSProperties}
         data-item-id={folder.id}
         data-item-type="folder"
+        data-result-of={result?.of}
         onClick={() => {
-          selectItem(folder.id, "folder");
+          selectItem(folder.id, "folder", resultOf);
         }}
         onMouseDown={(e) => {
           if (e.detail > 1) e.preventDefault();
         }}
         onDoubleClick={() => {
-          if (!listedApart) toggleFolder(folder.id);
+          if (!listedApart) {
+            toggleFolder(folder.id);
+            return;
+          }
+          // Its content is under its row of its own, which this goes to.
+          selectItem(folder.id, "folder", null);
+          scrollRowIntoView(folder.id, null);
         }}
         onContextMenu={(e) => {
           e.preventDefault();
-          selectItem(folder.id, "folder");
+          selectItem(folder.id, "folder", resultOf);
           onContextMenu(e, folder.id, "folder");
         }}
         role="treeitem"
@@ -312,8 +360,9 @@ const DraggableSession = memo(function DraggableSession({
   onSessionDoubleClick: SessionTreeProps["onSessionDoubleClick"];
   result: SessionTreeProps["result"];
 }): React.JSX.Element {
-  const isSelected = useSessionStore((s) => s.selectedItemId === session.id);
+  const isSelected = useSessionStore((s) => isSelectedRow(s, "session", session.id, result));
   const selectItem = useSessionStore((s) => s.selectItem);
+  const resultOf = result?.of ?? null;
 
   const { draggable, marked, isDragging } = useRowDrag("session", session.id, result);
   const { listeners, setNodeRef } = useDraggable({
@@ -332,8 +381,9 @@ const DraggableSession = memo(function DraggableSession({
       className={`tree-item tree-session${isSelected ? " tree-item-selected" : ""}${marked}`}
       data-item-id={session.id}
       data-item-type="session"
+      data-result-of={result?.of}
       onClick={() => {
-        selectItem(session.id, "session");
+        selectItem(session.id, "session", resultOf);
       }}
       onMouseDown={(e) => {
         if (e.detail > 1) e.preventDefault();
@@ -343,7 +393,7 @@ const DraggableSession = memo(function DraggableSession({
       }}
       onContextMenu={(e) => {
         e.preventDefault();
-        selectItem(session.id, "session");
+        selectItem(session.id, "session", resultOf);
         onContextMenu(e, session.id, "session");
       }}
       role="treeitem"

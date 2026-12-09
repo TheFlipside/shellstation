@@ -9,12 +9,14 @@
  * not in the tree, keeps it closed while the search is on, and starts the
  * next search after the field was cleared with every folder open again. The
  * field's changes that follow each other are one search, and a search asks
- * the backend for nothing; the pause and the calling off are pinned in
+ * the backend for nothing. In the results the keys go by the rows listed
+ * there, and act on the selected item only at the row it is selected at.
+ * The pause and the calling off are pinned in
  * `src/stores/sessionStore.search.test.ts`, what is found in
  * `src/search.test.ts`.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { invoke } from "@tauri-apps/api/core";
 import { useSessionStore, type Folder, type Session } from "../stores/sessionStore";
 import { searchTree } from "../search";
@@ -118,13 +120,34 @@ async function search(query: string): Promise<void> {
 async function renderSidebar(): Promise<void> {
   render(<SessionSidebar />);
   await waitFor(() => {
-    expect(useSessionStore.getState().folders).toHaveLength(folders.length);
+    expect(useSessionStore.getState().folders).toHaveLength(stored.folders.length);
   });
 }
 
 function pressInTree(key: string): void {
   fireEvent.keyDown(screen.getByRole("tree"), { key });
 }
+
+/** The rows shown selected, as `rows` has them. */
+function selectedRows(): string[] {
+  return Array.from(document.querySelectorAll<HTMLElement>(".tree-item-selected")).map((row) => {
+    const depth = row.style.getPropertyValue("--tree-depth") || "0";
+    return `${depth}:${row.querySelector(".tree-label")?.textContent ?? ""}`;
+  });
+}
+
+/** The rows of an item, in the order they are shown. */
+function copies(id: string): HTMLElement[] {
+  return Array.from(document.querySelectorAll<HTMLElement>(`[data-item-id="${id}"]`));
+}
+
+/** What a connect is asked for, in place of the store's own. */
+const connectSession = vi.fn(() => Promise.resolve());
+const realConnectSession = useSessionStore.getState().connectSession;
+
+/** A folder in Production, found by "prod" as well, with a session in it. */
+const eu = folder("f-eu", "EU prod", production.id);
+const euGw = session("s-eu-gw", "eu-gw", eu.id);
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -136,8 +159,10 @@ beforeEach(() => {
     expandedFolderIds: new Set<string>(),
     selectedItemId: null,
     selectedItemType: null,
+    selectedIn: null,
     searchQuery: "",
     searchResults: null,
+    connectSession: realConnectSession,
   });
   vi.mocked(invoke).mockImplementation((command: string) => {
     switch (command) {
@@ -264,5 +289,231 @@ describe("the sidebar's search", () => {
       });
     });
     expect(rows()).toEqual(["0:Laboratory", "1:lab-prod", "1:lab-two", "0:lab-prod", "0:lab-two"]);
+  });
+});
+
+describe("the keys in the search results", () => {
+  beforeEach(() => {
+    useSessionStore.setState({ connectSession });
+  });
+
+  afterEach(() => {
+    useSessionStore.setState({ connectSession: realConnectSession });
+  });
+
+  /** No dialog is open. */
+  function noDialog(): void {
+    expect(document.querySelector(".dialog-overlay")).toBeNull();
+  }
+
+  /** Enter, F2, Delete and Ctrl+D leave the selected item alone, each. */
+  function expectInert(): void {
+    pressInTree("Enter");
+    expect(connectSession).not.toHaveBeenCalled();
+    pressInTree("F2");
+    noDialog();
+    pressInTree("Delete");
+    noDialog();
+    fireEvent.keyDown(document, { key: "d", ctrlKey: true });
+    noDialog();
+  }
+
+  /** Each of them acts on it, a dialog closed before the next. */
+  function expectActive(): void {
+    pressInTree("Enter");
+    expect(connectSession).toHaveBeenCalledOnce();
+    for (const press of [
+      () => {
+        pressInTree("F2");
+      },
+      () => {
+        pressInTree("Delete");
+      },
+      () => {
+        fireEvent.keyDown(document, { key: "d", ctrlKey: true });
+      },
+    ]) {
+      press();
+      expect(document.querySelector(".dialog-overlay")).not.toBeNull();
+      fireEvent.click(screen.getByText("dialog.cancel"));
+      noDialog();
+    }
+  }
+
+  it("go up and down by the rows listed, an item listed twice at each of its rows", async () => {
+    await renderSidebar();
+    await search("lab");
+    expect(rows()).toEqual(["0:Lab", "1:lab-prod", "0:lab-prod"]);
+
+    pressInTree("ArrowDown");
+    expect(selectedRows()).toEqual(["0:Lab"]);
+    pressInTree("ArrowDown");
+    expect(selectedRows()).toEqual(["1:lab-prod"]);
+    pressInTree("ArrowDown");
+    expect(selectedRows()).toEqual(["0:lab-prod"]);
+    expect(useSessionStore.getState().selectedIn).toBeNull();
+    // Around to the first row, and back.
+    pressInTree("ArrowDown");
+    expect(selectedRows()).toEqual(["0:Lab"]);
+    pressInTree("ArrowUp");
+    expect(selectedRows()).toEqual(["0:lab-prod"]);
+    pressInTree("ArrowUp");
+    expect(selectedRows()).toEqual(["1:lab-prod"]);
+    expect(useSessionStore.getState().selectedIn).toBe(lab.id);
+    // The tree's own folders are as they were: Lab is closed there.
+    expect(useSessionStore.getState().expandedFolderIds.size).toBe(0);
+  });
+
+  it("open and close a folder as the results show it, and go to the folder's row", async () => {
+    await renderSidebar();
+    await search("prod");
+    expect(rows()).toEqual(["0:Production", "1:web", "0:lab-prod"]);
+
+    pressInTree("ArrowDown");
+    expect(selectedRows()).toEqual(["0:Production"]);
+    pressInTree("ArrowLeft");
+    expect(rows()).toEqual(["0:Production", "0:lab-prod"]);
+    pressInTree("ArrowLeft");
+    expect(rows()).toEqual(["0:Production", "0:lab-prod"]);
+    pressInTree("ArrowRight");
+    expect(rows()).toEqual(["0:Production", "1:web", "0:lab-prod"]);
+    expect(useSessionStore.getState().expandedFolderIds.size).toBe(0);
+
+    pressInTree("ArrowDown");
+    expect(selectedRows()).toEqual(["1:web"]);
+    pressInTree("ArrowLeft");
+    expect(selectedRows()).toEqual(["0:Production"]);
+    expect(useSessionStore.getState().selectedIn).toBeNull();
+
+    // A session at its row of its own has no folder's row above it.
+    pressInTree("ArrowUp");
+    expect(selectedRows()).toEqual(["0:lab-prod"]);
+    pressInTree("ArrowLeft");
+    expect(selectedRows()).toEqual(["0:lab-prod"]);
+  });
+
+  it("open a folder in a folder's content in the tree, as a click there does", async () => {
+    stored = { folders: [...folders, eu], sessions: [...sessions, euGw] };
+    await renderSidebar();
+    await search("customers");
+    expect(rows()).toEqual(["0:Customers", "1:Production"]);
+
+    pressInTree("ArrowDown");
+    pressInTree("ArrowDown");
+    expect(selectedRows()).toEqual(["1:Production"]);
+    pressInTree("ArrowRight");
+    expect(useSessionStore.getState().expandedFolderIds.has(production.id)).toBe(true);
+    expect(rows()).toEqual(["0:Customers", "1:Production", "2:EU prod", "2:web"]);
+    pressInTree("ArrowDown");
+    pressInTree("ArrowDown");
+    expect(selectedRows()).toEqual(["2:web"]);
+    // Left goes to the folder's row in the same content.
+    pressInTree("ArrowLeft");
+    expect(selectedRows()).toEqual(["1:Production"]);
+    expect(useSessionStore.getState().selectedIn).toBe(customers.id);
+    pressInTree("ArrowLeft");
+    expect(useSessionStore.getState().expandedFolderIds.has(production.id)).toBe(false);
+    expect(rows()).toEqual(["0:Customers", "1:Production"]);
+  });
+
+  it("go from a folder listed by its name to its row of its own on Enter", async () => {
+    stored = { folders: [...folders, eu], sessions: [...sessions, euGw] };
+    await renderSidebar();
+    await search("prod");
+    expect(rows()).toEqual([
+      "0:Production",
+      "1:EU prod",
+      "1:web",
+      "0:EU prod",
+      "1:eu-gw",
+      "0:lab-prod",
+    ]);
+
+    fireEvent.click(copies(eu.id)[0]);
+    expect(selectedRows()).toEqual(["1:EU prod"]);
+    // Neither opened nor closed where it lists nothing.
+    pressInTree("ArrowRight");
+    expect(rows()).toHaveLength(6);
+    expect(selectedRows()).toEqual(["1:EU prod"]);
+    pressInTree("ArrowLeft");
+    expect(selectedRows()).toEqual(["0:Production"]);
+    fireEvent.click(copies(eu.id)[0]);
+    expect(useSessionStore.getState().expandedFolderIds.size).toBe(0);
+
+    pressInTree("Enter");
+    expect(selectedRows()).toEqual(["0:EU prod"]);
+    expect(useSessionStore.getState().selectedIn).toBeNull();
+    expect(rows()).toHaveLength(6);
+  });
+
+  it("do nothing to a selected item that is not listed", async () => {
+    await renderSidebar();
+    await search("lab");
+    fireEvent.click(copies(labProd.id)[1]);
+    expect(selectedRows()).toEqual(["0:lab-prod"]);
+
+    // Another query, which does not list it.
+    await search("web");
+    expect(rows()).toEqual(["0:web"]);
+    expect(selectedRows()).toEqual([]);
+    expect(useSessionStore.getState().selectedItemId).toBe(labProd.id);
+
+    expectInert();
+
+    // The keys go on from the rows listed, and act there.
+    pressInTree("ArrowDown");
+    expect(selectedRows()).toEqual(["0:web"]);
+    expectActive();
+    expect(connectSession).toHaveBeenCalledExactlyOnceWith(web.id);
+  });
+
+  it("do nothing to an item at another of its rows than the one selected", async () => {
+    await renderSidebar();
+    await search("lab");
+    // Selected under Lab; Lab is then closed here, which hides that row.
+    fireEvent.click(copies(labProd.id)[0]);
+    fireEvent.click(within(copies(lab.id)[0]).getByRole("button", { name: "Collapse" }));
+    expect(rows()).toEqual(["0:Lab", "0:lab-prod"]);
+    expect(selectedRows()).toEqual([]);
+
+    expectInert();
+  });
+
+  it("do nothing to a session whose ID a listed folder has", async () => {
+    // In PostgreSQL mode another user can give a folder of theirs the ID of
+    // a session of the user's: two tables, two rows.
+    const twin = folder(labProd.id, "Twin lab");
+    stored = { folders: [...folders, twin], sessions };
+    await renderSidebar();
+    await search("prod");
+    const [sessionRow] = copies(labProd.id).filter((r) => r.classList.contains("tree-session"));
+    fireEvent.click(sessionRow);
+    expect(selectedRows()).toEqual(["0:lab-prod"]);
+
+    // A query that lists the folder of that ID and not the session.
+    await search("twin");
+    expect(rows()).toEqual(["0:Twin lab"]);
+    expect(selectedRows()).toEqual([]);
+    expectInert();
+  });
+
+  it("select the folder's row in the same content after a delete", async () => {
+    await renderSidebar();
+    useSessionStore.setState({ expandedFolderIds: new Set([production.id]) });
+    await search("customers");
+    expect(rows()).toEqual(["0:Customers", "1:Production", "2:web"]);
+    fireEvent.click(screen.getByText("web"));
+
+    pressInTree("Delete");
+    stored = { folders, sessions: sessions.filter((s) => s.id !== web.id) };
+    fireEvent.click(screen.getByText("contextMenu.delete"));
+    await waitFor(() => {
+      expect(rows()).toEqual(["0:Customers", "1:Production"]);
+    });
+    expect(vi.mocked(invoke)).toHaveBeenCalledWith("session_delete", { id: web.id });
+    await waitFor(() => {
+      expect(selectedRows()).toEqual(["1:Production"]);
+    });
+    expect(useSessionStore.getState().selectedIn).toBe(customers.id);
   });
 });

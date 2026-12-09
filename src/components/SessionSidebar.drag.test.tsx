@@ -281,6 +281,7 @@ beforeEach(() => {
     expandedFolderIds: new Set<string>(),
     selectedItemId: null,
     selectedItemType: null,
+    selectedIn: null,
     searchQuery: "",
     searchResults: null,
   });

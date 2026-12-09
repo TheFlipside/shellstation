@@ -101,6 +101,78 @@ export function pathBeside(path: FolderPath): string {
   return written(path.names.slice(-PATH_FOLDERS_BESIDE), more, MAX_PATH_NAME_CHARS_BESIDE);
 }
 
+/**
+ * A row of the search results, as the keys go through them: an item, and
+ * where it is listed (`of`, as `selectedIn` in the store has it). The ID of
+ * the folder that was found whose content lists it, or `null` for an item
+ * that was found, at its row of its own.
+ */
+export interface ResultRow {
+  id: string;
+  type: "folder" | "session";
+  of: string | null;
+}
+
+/**
+ * The rows of the search results, in the order they are shown: each folder
+ * that was found with what it lists, and then the sessions that were found.
+ * It is what `SearchResults` renders, row for row, for the arrow keys, which
+ * go by what is listed and not by the tree.
+ *
+ * What a folder lists is gone through without a function that calls itself,
+ * since folders can be nested to any depth.
+ */
+export function resultRows(
+  foundFolders: readonly Folder[],
+  foundSessions: readonly Session[],
+  index: TreeIndex,
+  closedFolderIds: ReadonlySet<string>,
+  expandedFolderIds: ReadonlySet<string>,
+): ResultRow[] {
+  const found = new Set(foundFolders.map((f) => f.id));
+  const rows: ResultRow[] = [];
+  for (const folder of foundFolders) {
+    rows.push({ id: folder.id, type: "folder", of: null });
+    if (closedFolderIds.has(folder.id)) continue;
+    // The rows still to come, the next one last.
+    const pending: ResultRow[] = [];
+    pushContent(pending, folder.id, folder.id, index);
+    for (let next = pending.pop(); next !== undefined; next = pending.pop()) {
+      rows.push(next);
+      // A folder that was found is listed by its name here, and is not
+      // opened: its content is under its row of its own.
+      if (next.type === "folder" && !found.has(next.id) && expandedFolderIds.has(next.id)) {
+        pushContent(pending, next.id, folder.id, index);
+      }
+    }
+  }
+  for (const session of foundSessions) rows.push({ id: session.id, type: "session", of: null });
+  return rows;
+}
+
+/** Puts what `parentId` lists onto `pending`, its first row last: folders, then sessions. */
+function pushContent(pending: ResultRow[], parentId: string, of: string, index: TreeIndex): void {
+  const sessions = index.sessions.get(parentId) ?? [];
+  for (let i = sessions.length - 1; i >= 0; i--) {
+    pending.push({ id: sessions[i].id, type: "session", of });
+  }
+  const folders = index.folders.get(parentId) ?? [];
+  for (let i = folders.length - 1; i >= 0; i--) {
+    pending.push({ id: folders[i].id, type: "folder", of });
+  }
+}
+
+/**
+ * Where the row of the folder an item is in (`parentId`) is, from the item's
+ * row (`of`): in the same folder's content, or, where that is the folder
+ * that was found, its row of its own. For an item at a row of its own, and
+ * in the tree, it is the folder's row of its own, which in the results is
+ * there only if that folder was found as well.
+ */
+export function parentRowIn(of: string | null, parentId: string): string | null {
+  return of === null || of === parentId ? null : of;
+}
+
 interface SearchResultsProps {
   /** The folders the search found, as far as the tree has them. */
   foundFolders: Folder[];
@@ -138,7 +210,11 @@ export function SearchResults({
   onContextMenu,
   onSessionDoubleClick,
 }: SearchResultsProps): React.JSX.Element {
-  const { selectedItemId, selectItem } = useSessionStore();
+  const { selectedItemId, selectedItemType, selectedIn, selectItem } = useSessionStore();
+  // An item at its row of its own; the same item can be listed in a folder's
+  // content as well, where its row is selected apart from this one. These
+  // rows have no `data-result-of`, by which `rowSelector` tells them apart.
+  const selected = selectedIn === null ? selectedItemId : null;
   const byId = useMemo(() => new Map(folders.map((f) => [f.id, f])), [folders]);
   const foundIds = useMemo(() => new Set(foundFolders.map((f) => f.id)), [foundFolders]);
   // What the tree of each found folder is told, the same object from one
@@ -156,7 +232,9 @@ export function SearchResults({
         return (
           <div key={folder.id}>
             <div
-              className={`tree-item tree-folder${selectedItemId === folder.id ? " tree-item-selected" : ""}`}
+              className={`tree-item tree-folder${
+                selected === folder.id && selectedItemType === "folder" ? " tree-item-selected" : ""
+              }`}
               style={{ "--tree-depth": 0 } as React.CSSProperties}
               data-item-id={folder.id}
               onClick={() => {
@@ -222,7 +300,9 @@ export function SearchResults({
         <div
           key={s.id}
           data-item-id={s.id}
-          className={`tree-item tree-session${selectedItemId === s.id ? " tree-item-selected" : ""}`}
+          className={`tree-item tree-session${
+            selected === s.id && selectedItemType === "session" ? " tree-item-selected" : ""
+          }`}
           onClick={() => {
             selectItem(s.id, "session");
           }}
@@ -235,15 +315,7 @@ export function SearchResults({
             onContextMenu(e, s.id, "session");
           }}
           role="treeitem"
-          tabIndex={0}
-          onKeyDown={(e) => {
-            if (e.key !== "Enter") return;
-            // Not on to the tree as well, which connects to the selected
-            // session on Enter: that is this one after a click on it, and
-            // the Enter would open two connections.
-            e.stopPropagation();
-            onSessionDoubleClick(s.id);
-          }}
+          tabIndex={-1}
         >
           <span className="tree-icon">
             <SessionIconComponent iconKey={s.icon} />

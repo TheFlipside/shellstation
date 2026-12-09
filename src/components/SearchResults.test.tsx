@@ -23,8 +23,10 @@ import {
   MAX_PATH_FOLDERS,
   SearchResults,
   folderPath,
+  parentRowIn,
   pathBeside,
   pathWritten,
+  resultRows,
 } from "./SearchResults";
 import {
   SessionTree,
@@ -177,6 +179,7 @@ beforeEach(() => {
     expandedFolderIds: new Set<string>(),
     selectedItemId: null,
     selectedItemType: null,
+    selectedIn: null,
   });
 });
 
@@ -320,6 +323,61 @@ describe("indexTree", () => {
       "2:prod-db",
       "0:Lab",
     ]);
+  });
+});
+
+describe("resultRows", () => {
+  /** The rows on the page, as `resultRows` has them. */
+  function rendered(): { id: string; type: string; of: string | null }[] {
+    return screen.getAllByRole("treeitem").map((r) => ({
+      id: r.getAttribute("data-item-id") ?? "",
+      type: r.classList.contains("tree-folder") ? "folder" : "session",
+      of: r.getAttribute("data-result-of"),
+    }));
+  }
+
+  it("has the rows of the results in the order they are shown", () => {
+    // Open in the tree: Customers, and EU prod, which is found as well.
+    const expanded = new Set([customers.id, eu.id]);
+    useSessionStore.setState({ expandedFolderIds: expanded });
+    renderResults([customers, eu, lab], [prodDb, labProd], [lab.id]);
+
+    const rows = resultRows(
+      [customers, eu, lab],
+      [prodDb, labProd],
+      indexTree(folders, sessions),
+      new Set([lab.id]),
+      expanded,
+    );
+    expect(rows).toEqual(rendered());
+    // Production, closed in the tree, lists nothing under Customers; EU
+    // prod, found itself, is listed there by its name and apart with its
+    // content; Lab, closed here, lists nothing.
+    expect(rows.map((r) => `${r.of ?? "-"}:${r.id}`)).toEqual([
+      `-:${customers.id}`,
+      `${customers.id}:${production.id}`,
+      `-:${eu.id}`,
+      `${eu.id}:${euGw.id}`,
+      `-:${lab.id}`,
+      `-:${prodDb.id}`,
+      `-:${labProd.id}`,
+    ]);
+  });
+
+  it("goes through a chain of folders of any depth", () => {
+    const links = chain(20000, "a");
+    const expanded = new Set(links.map((f) => f.id));
+    const rows = resultRows([links[0]], [], indexTree(links, []), new Set(), expanded);
+    expect(rows).toHaveLength(20000);
+    expect(rows[19999]).toEqual({ id: links[19999].id, type: "folder", of: links[0].id });
+  });
+});
+
+describe("parentRowIn", () => {
+  it("is the folder's row in the same content, or its own for the folder that was found", () => {
+    expect(parentRowIn(production.id, eu.id)).toBe(production.id);
+    expect(parentRowIn(production.id, production.id)).toBeNull();
+    expect(parentRowIn(null, production.id)).toBeNull();
   });
 });
 
@@ -496,19 +554,47 @@ describe("SearchResults", () => {
     expect(onSessionDoubleClick).toHaveBeenCalledTimes(2);
   });
 
-  it("connects once on Enter at a session that was found", () => {
+  it("leaves Enter at a session that was found to the tree", () => {
     renderResults([], [labProd]);
 
-    // The tree connects to the selected session on Enter as well, which is
-    // this one after a click on it.
+    // The tree connects to the selected session on Enter, which is this one
+    // after a click on it. The row has no Enter of its own, which connected
+    // it also after the keys had selected another.
     fireEvent.click(row(labProd.id));
     fireEvent.keyDown(row(labProd.id), { key: "Enter" });
-    expect(onSessionDoubleClick).toHaveBeenCalledExactlyOnceWith(labProd.id);
-    expect(onTreeKeyDown).not.toHaveBeenCalled();
-    // Any other key is the tree's.
-    fireEvent.keyDown(row(labProd.id), { key: "Delete" });
     expect(onTreeKeyDown).toHaveBeenCalledOnce();
-    expect(onSessionDoubleClick).toHaveBeenCalledOnce();
+    expect(onSessionDoubleClick).not.toHaveBeenCalled();
+    // Any other key is the tree's as well.
+    fireEvent.keyDown(row(labProd.id), { key: "Delete" });
+    expect(onTreeKeyDown).toHaveBeenCalledTimes(2);
+    // Like every other row, it is not reached with Tab apart from the tree.
+    expect(row(labProd.id).getAttribute("tabindex")).toBe("-1");
+  });
+
+  it("selects an item that is listed twice at the row it was selected at", () => {
+    renderResults([production], [prodDb]);
+    const [inFolder, ofItsOwn] = copies(prodDb.id);
+
+    fireEvent.click(inFolder);
+    expect(useSessionStore.getState().selectedIn).toBe(production.id);
+    expect(inFolder.className).toContain("tree-item-selected");
+    expect(ofItsOwn.className).not.toContain("tree-item-selected");
+
+    fireEvent.click(ofItsOwn);
+    expect(useSessionStore.getState().selectedIn).toBeNull();
+    expect(inFolder.className).not.toContain("tree-item-selected");
+    expect(ofItsOwn.className).toContain("tree-item-selected");
+  });
+
+  it("goes from a folder listed by its name to its row of its own on a double click", () => {
+    renderResults([production, eu], []);
+    const [inside, apart] = copies(eu.id);
+
+    fireEvent.doubleClick(inside);
+    expect(useSessionStore.getState().selectedItemId).toBe(eu.id);
+    expect(useSessionStore.getState().selectedIn).toBeNull();
+    expect(apart.className).toContain("tree-item-selected");
+    expect(inside.className).not.toContain("tree-item-selected");
   });
 
   it("starts a drag at a folder of the tree", () => {

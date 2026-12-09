@@ -169,6 +169,14 @@ interface SessionState {
   expandedFolderIds: Set<string>;
   selectedItemId: string | null;
   selectedItemType: "folder" | "session" | null;
+  /**
+   * Which of the selected item's rows in the search results is selected: the
+   * ID of the folder that was found in whose content it is listed, or `null`
+   * for its row of its own, as a folder or session that was found. An item
+   * can be listed twice there. The tree has one row for each item and shows
+   * it selected whatever this is.
+   */
+  selectedIn: string | null;
   searchQuery: string;
   /**
    * What the search for the field's text found, or `null` while the tree is
@@ -228,7 +236,8 @@ interface SessionState {
   toggleFolder: (id: string) => void;
   expandFolder: (id: string) => void;
   collapseFolder: (id: string) => void;
-  selectItem: (id: string, type: "folder" | "session") => void;
+  /** Selects an item, in the search results the row of it that `inResult` says (`selectedIn`). */
+  selectItem: (id: string, type: "folder" | "session", inResult?: string | null) => void;
   clearSelection: () => void;
 
   // Connect
@@ -357,6 +366,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
   ),
   selectedItemId: null,
   selectedItemType: null,
+  selectedIn: null,
   searchQuery: "",
   searchResults: null,
   lastFingerprint: "",
@@ -645,12 +655,12 @@ export const useSessionStore = create<SessionState>((set, get) => ({
     });
   },
 
-  selectItem: (id, type_) => {
-    set({ selectedItemId: id, selectedItemType: type_ });
+  selectItem: (id, type_, inResult = null) => {
+    set({ selectedItemId: id, selectedItemType: type_, selectedIn: inResult });
   },
 
   clearSelection: () => {
-    set({ selectedItemId: null, selectedItemType: null });
+    set({ selectedItemId: null, selectedItemType: null, selectedIn: null });
   },
 
   // ── Connect ────────────────────────────────────────────────────────
