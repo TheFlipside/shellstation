@@ -130,6 +130,8 @@ export function resultRows(
   expandedFolderIds: ReadonlySet<string>,
 ): ResultRow[] {
   const found = new Set(foundFolders.map((f) => f.id));
+  // The folders whose content is listed already, as in `flattenVisibleItems`.
+  const opened = new Set<string>();
   const rows: ResultRow[] = [];
   for (const folder of foundFolders) {
     rows.push({ id: folder.id, type: "folder", of: null });
@@ -141,7 +143,13 @@ export function resultRows(
       rows.push(next);
       // A folder that was found is listed by its name here, and is not
       // opened: its content is under its row of its own.
-      if (next.type === "folder" && !found.has(next.id) && expandedFolderIds.has(next.id)) {
+      if (
+        next.type === "folder" &&
+        !found.has(next.id) &&
+        expandedFolderIds.has(next.id) &&
+        !opened.has(next.id)
+      ) {
+        opened.add(next.id);
         pushContent(pending, next.id, folder.id, index);
       }
     }

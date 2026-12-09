@@ -248,6 +248,25 @@ describe("the sidebar's search", () => {
     expect(rows()).toEqual(["0:Customers", "0:Lab", "1:lab-prod"]);
   });
 
+  it("shows a chain of folders of any depth, the deepest listed first", async () => {
+    // Tens of thousands of folders one in the other, as another user can
+    // share in PostgreSQL mode, in an order the backend's sort by name allows.
+    const links: Folder[] = [];
+    for (let n = 0; n < 30_000; n++) {
+      links.push(
+        folder(`f-link-${String(n)}`, `link ${String(n)}`, n === 0 ? null : links[n - 1].id),
+      );
+    }
+    stored = { folders: [...links].reverse(), sessions: [] };
+    await renderSidebar();
+    expect(rows()).toEqual(["0:link 0"]);
+
+    // And a search finds the deepest one, with the folders above it.
+    await search("link 29999");
+    expect(rows()).toEqual(["0:link 29999"]);
+    expect(document.querySelector(".tree-path")?.textContent).toContain("link 29998");
+  });
+
   it("searches once for changes that follow each other, for the last text", async () => {
     await renderSidebar();
     // Each change comes before the pause of the one before is over.

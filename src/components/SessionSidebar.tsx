@@ -25,6 +25,7 @@ import {
   indexTree,
   parseDndId,
   flattenVisibleItems,
+  reachableFolderIds as reachableFolders,
   scrollRowIntoView,
   type TreeDrag,
 } from "./SessionTree";
@@ -407,37 +408,7 @@ export function SessionSidebar(): React.JSX.Element {
   // Folders whose parent is missing from the visible set are orphaned and should not
   // appear in folder pickers or contain searchable sessions.
   const folderIds = useMemo(() => new Set(folders.map((f) => f.id)), [folders]);
-  const reachableFolderIds = useMemo(() => {
-    const folderMap = new Map(folders.map((f) => [f.id, f]));
-    const reachable = new Set<string>();
-    const memo = new Map<string, boolean>();
-    const isReachable = (id: string): boolean => {
-      const cached = memo.get(id);
-      if (cached !== undefined) return cached;
-      const folder = folderMap.get(id);
-      if (!folder) {
-        memo.set(id, false);
-        return false;
-      }
-      if (folder.parent_id === null) {
-        memo.set(id, true);
-        return true;
-      }
-      if (!folderMap.has(folder.parent_id)) {
-        memo.set(id, false);
-        return false;
-      }
-      // Guard against circular references
-      memo.set(id, false);
-      const result = isReachable(folder.parent_id);
-      memo.set(id, result);
-      return result;
-    };
-    for (const f of folders) {
-      if (isReachable(f.id)) reachable.add(f.id);
-    }
-    return reachable;
-  }, [folders]);
+  const reachableFolderIds = useMemo(() => reachableFolders(folders), [folders]);
 
   // Filter search results to exclude sessions in unreachable folders (orphaned
   // due to broken parent chains after DB manipulation or multi-user RLS).
@@ -718,7 +689,7 @@ export function SessionSidebar(): React.JSX.Element {
         return;
       }
 
-      const visible = flattenVisibleItems(folders, sessions, expandedFolderIds);
+      const visible = flattenVisibleItems(treeIndex, expandedFolderIds);
       if (visible.length === 0) return;
 
       const currentIdx = selectedItemId
@@ -758,6 +729,7 @@ export function SessionSidebar(): React.JSX.Element {
     [
       folders,
       sessions,
+      treeIndex,
       expandedFolderIds,
       selectedItemId,
       selectedItemType,
@@ -1163,7 +1135,7 @@ export function SessionSidebar(): React.JSX.Element {
       setFolderDialog(null);
       treeRef.current?.focus();
     },
-    [folderDialog, createFolder, renameFolder, selectItem],
+    [folderDialog, createFolder, renameFolder, selectItem, setPendingScrollId],
   );
 
   const handleSessionSubmit = useCallback(
@@ -1226,7 +1198,7 @@ export function SessionSidebar(): React.JSX.Element {
       setSessionDialog(null);
       treeRef.current?.focus();
     },
-    [sessionDialog, createSession, updateSession, moveSession, selectItem],
+    [sessionDialog, createSession, updateSession, moveSession, selectItem, setPendingScrollId],
   );
 
   const handleMoveSubmit = (targetFolderId: string): void => {

@@ -75,30 +75,91 @@ export interface FlatTreeItem {
 }
 
 /**
- * Walk the tree in render order and return visible items as a flat list.
- * Only recurses into expanded folders. Used by the sidebar keyboard
- * navigation handler to map arrow-key presses to the correct next item.
+ * The rows of the tree in the order they are shown, for the arrow keys:
+ * each folder at the top, followed by what it lists where it is open.
+ *
+ * Gone through without a function that calls itself, since folders can be
+ * nested to any depth, and in PostgreSQL mode another user can share a
+ * chain of their own as deep as they like.
  */
 export function flattenVisibleItems(
-  folders: Folder[],
-  sessions: Session[],
-  expandedFolderIds: Set<string>,
-  parentId: string | null = null,
+  index: TreeIndex,
+  expandedFolderIds: ReadonlySet<string>,
 ): FlatTreeItem[] {
   const result: FlatTreeItem[] = [];
-  const childFolders = folders.filter((f) => f.parent_id === parentId);
-  const childSessions = sessions.filter((s) => s.folder_id === parentId);
-
-  for (const folder of childFolders) {
-    result.push({ id: folder.id, type: "folder" });
-    if (expandedFolderIds.has(folder.id)) {
-      result.push(...flattenVisibleItems(folders, sessions, expandedFolderIds, folder.id));
+  // The rows still to come, the next one last.
+  const pending: FlatTreeItem[] = [];
+  const pushContent = (parentId: string | null): void => {
+    const sessions =
+      parentId === null ? NO_SESSIONS : (index.sessions.get(parentId) ?? NO_SESSIONS);
+    for (let i = sessions.length - 1; i >= 0; i--) {
+      pending.push({ id: sessions[i].id, type: "session" });
+    }
+    const folders = index.folders.get(parentId) ?? NO_FOLDERS;
+    for (let i = folders.length - 1; i >= 0; i--) {
+      pending.push({ id: folders[i].id, type: "folder" });
+    }
+  };
+  pushContent(null);
+  // The folders whose content is listed already. Each ID is one row of the
+  // database's, so none comes twice; were it to, its content would come
+  // again below itself without end.
+  const opened = new Set<string>();
+  for (let next = pending.pop(); next !== undefined; next = pending.pop()) {
+    result.push(next);
+    if (next.type === "folder" && expandedFolderIds.has(next.id) && !opened.has(next.id)) {
+      opened.add(next.id);
+      pushContent(next.id);
     }
   }
-  for (const session of childSessions) {
-    result.push({ id: session.id, type: "session" });
-  }
   return result;
+}
+
+/**
+ * The folders the tree shows: those whose folders above lead up to the top.
+ * A folder whose parent is not among `folders`, as one in another user's
+ * personal folder in PostgreSQL mode, is not shown, and so neither is
+ * anything below it; nor is a loop of folders, which can be there from
+ * before the database refused one.
+ *
+ * Each folder is looked at once, by a walk up that stops at a folder whose
+ * answer is known and then gives the same answer to every folder on the
+ * way, and not by a function that calls itself for each folder above: a
+ * script engine gives up on one that calls itself too often, and a chain of
+ * folders can be as deep as another user makes it.
+ */
+export function reachableFolderIds(folders: readonly Folder[]): Set<string> {
+  const byId = new Map(folders.map((f) => [f.id, f]));
+  const known = new Map<string, boolean>();
+  const path: string[] = [];
+  const onPath = new Set<string>();
+  for (const start of folders) {
+    let id: string | null = start.id;
+    let answer = false;
+    for (;;) {
+      if (id === null) {
+        answer = true;
+        break;
+      }
+      const knownAnswer = known.get(id);
+      if (knownAnswer !== undefined) {
+        answer = knownAnswer;
+        break;
+      }
+      const folder = byId.get(id);
+      // A folder that is not there, or one this walk has been through.
+      if (folder === undefined || onPath.has(id)) break;
+      path.push(id);
+      onPath.add(id);
+      id = folder.parent_id;
+    }
+    for (const passed of path) known.set(passed, answer);
+    path.length = 0;
+    onPath.clear();
+  }
+  const reachable = new Set<string>();
+  for (const [id, shown] of known) if (shown) reachable.add(id);
+  return reachable;
 }
 
 /** Prefix helpers to create globally-unique DnD IDs. */
