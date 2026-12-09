@@ -4,6 +4,9 @@ import { useAppStore } from "./appStore";
 import { useTerminalStore, type TabMeta } from "./terminalStore";
 import { invokeConnect } from "../page";
 import type { Drop } from "../treeDrop";
+import { searchTree, type SearchResults } from "../search";
+
+export type { SearchResults } from "../search";
 
 export interface Folder {
   id: string;
@@ -160,15 +163,6 @@ export function jumpHostChain(session: Session, sessions: Session[]): JumpHostCh
   return { hops, complete: true };
 }
 
-/**
- * What a search found: the folders whose name has the query in it, and the
- * sessions that have it in their name, host, user name or tags.
- */
-export interface SearchResults {
-  folders: Folder[];
-  sessions: Session[];
-}
-
 interface SessionState {
   folders: Folder[];
   sessions: Session[];
@@ -176,13 +170,12 @@ interface SessionState {
   selectedItemId: string | null;
   selectedItemType: "folder" | "session" | null;
   searchQuery: string;
-  searchResults: SearchResults | null;
   /**
-   * Whether the last search for the field's text failed. `searchResults` is
-   * then empty, with no folder and no session, and the sidebar says so in
-   * place of the results.
+   * What the search for the field's text found, or `null` while the tree is
+   * shown: with an empty field, and until the first search for a text has
+   * its answer.
    */
-  searchFailed: boolean;
+  searchResults: SearchResults | null;
   lastFingerprint: string;
 
   loadAll: () => Promise<void>;
@@ -297,92 +290,50 @@ export interface UpdateSessionParams {
 
 /**
  * How long the search field's text has to stand before it is searched for,
- * in milliseconds. A search reads every folder and every session the user
- * can see, in PostgreSQL mode from the shared database, so text that is
- * being typed is searched for once, when the typing pauses, and not at each
- * character.
+ * in milliseconds. The list follows the text once the typing pauses, and
+ * not at each character, which for a large tree would have the window go
+ * through every folder and session it holds at each one.
  */
 export const SEARCH_PAUSE_MS = 250;
 
-// The pace of the search. The window sends one search at a time: while one
-// is under way the next waits for its answer, and takes the text the field
-// has then. The backend holds every caller to one search at a time as well
-// (`SearchGate` in `commands/session.rs`), and would answer a search that a
-// later one overtook there with an error, which is a failure like any other
-// here; sent one at a time, none is. It also answers every search within a
-// time limit of its own, so a search that is under way here has an end.
+// The search is made in the window, over the folders and sessions the store
+// holds (`src/search.ts`), and asks the backend for nothing. A search that
+// a later one replaces is called off at its next pause, so one runs at a
+// time, for the latest text.
 
 /** Runs out when the field's text has stood for `SEARCH_PAUSE_MS`. */
 let searchPause: ReturnType<typeof setTimeout> | undefined;
-/** Whether a search is under way. */
-let searching = false;
-/** Whether a search was asked for while one is under way. */
-let searchWanted = false;
-/**
- * Whether the next search is one after a refresh, whose failure takes the
- * results away also where the field has another text by then: what was found
- * before may no longer be there.
- */
-let searchFailureClears = false;
+/** The number of the latest search; one with another number is called off. */
+let latestSearch = 0;
 
 function endSearchPause(): void {
   clearTimeout(searchPause);
   searchPause = undefined;
 }
 
-/** One search, for the text the field has when it is sent. Never rejects. */
-async function searchOnce(): Promise<void> {
-  // What is sent now is for the text as it is: nothing is left to wait for.
-  endSearchPause();
-  const failureClears = searchFailureClears;
-  searchFailureClears = false;
-  const query = useSessionStore.getState().searchQuery;
-  if (!query.trim()) return;
-  try {
-    const results = await invoke<SearchResults>("session_search", { query });
-    // An answer is for the text it was asked with. The field has another by
-    // now where the user went on typing or cleared it; the search for that
-    // text is still to come, or there is none to show.
-    if (useSessionStore.getState().searchQuery === query) {
-      useSessionStore.setState({ searchResults: results, searchFailed: false });
-    }
-  } catch {
-    // The backend's message is the database's, in English and with whatever
-    // the server put in it, and is in the application log. The sidebar says
-    // in words of its own that the search failed, in place of what an
-    // earlier text found, which would otherwise stand under this one.
-    if (useSessionStore.getState().searchQuery === query) {
-      useSessionStore.setState({
-        searchResults: { folders: [], sessions: [] },
-        searchFailed: true,
-      });
-    } else if (failureClears) {
-      // For a text the field no longer has: its own search follows, and
-      // until then the tree, since what was found may be gone.
-      useSessionStore.setState({ searchResults: null, searchFailed: false });
-    }
-  }
+/** Calls off the search under way, if there is one. */
+function callOffSearch(): void {
+  latestSearch += 1;
 }
 
 /**
- * Searches for the field's text: now, or with a search under way, once that
- * one has its answer. However many ask while one is under way, one search
- * follows it. Nothing waits for a search: what it finds is put into the
- * store when it comes.
+ * Searches for the field's text in what the store holds now, in place of a
+ * search that is under way, which is called off. What it finds is put into
+ * the store if the field still has the text it was made for. Never rejects.
  */
 function runSearch(): void {
-  if (searching) {
-    searchWanted = true;
-    return;
-  }
-  searching = true;
-  void searchOnce().finally(() => {
-    searching = false;
-    if (searchWanted) {
-      searchWanted = false;
-      // Sent in the same step, so that nothing can ask in between and find
-      // no search under way.
-      runSearch();
+  endSearchPause();
+  callOffSearch();
+  const number = latestSearch;
+  const { searchQuery: query, folders, sessions } = useSessionStore.getState();
+  if (!query.trim()) return;
+  void searchTree(query, folders, sessions, () => latestSearch === number).then((results) => {
+    if (
+      results !== null &&
+      latestSearch === number &&
+      useSessionStore.getState().searchQuery === query
+    ) {
+      useSessionStore.setState({ searchResults: results });
     }
   });
 }
@@ -408,7 +359,6 @@ export const useSessionStore = create<SessionState>((set, get) => ({
   selectedItemType: null,
   searchQuery: "",
   searchResults: null,
-  searchFailed: false,
   lastFingerprint: "",
 
   loadAll: async () => {
@@ -432,11 +382,10 @@ export const useSessionStore = create<SessionState>((set, get) => ({
     }
     set({ folders, sessions, expandedFolderIds: pruned ? next : expanded });
     // What a search found is from before the change: search once more, for
-    // the text the field has, in the search's own turn. The refresh does not
-    // wait for it: the folders and sessions are in place, and an edit is
-    // not held up by how long a search takes.
+    // the text the field has, at once and in place of a search that a pause
+    // was running for or that is under way. The refresh does not wait for
+    // it: the folders and sessions are in place.
     if (get().searchQuery.trim()) {
-      searchFailureClears = true;
       runSearch();
     }
   },
@@ -540,8 +489,11 @@ export const useSessionStore = create<SessionState>((set, get) => ({
 
   searchSessions: (query) => {
     endSearchPause();
+    // What a search under way would find is for a text the field no longer
+    // has.
+    callOffSearch();
     if (!query.trim()) {
-      set({ searchQuery: query, searchResults: null, searchFailed: false });
+      set({ searchQuery: query, searchResults: null });
       return;
     }
     set({ searchQuery: query });
@@ -553,7 +505,8 @@ export const useSessionStore = create<SessionState>((set, get) => ({
 
   clearSearch: () => {
     endSearchPause();
-    set({ searchQuery: "", searchResults: null, searchFailed: false });
+    callOffSearch();
+    set({ searchQuery: "", searchResults: null });
   },
 
   // ── Bulk operations ─────────────────────────────────────────────────

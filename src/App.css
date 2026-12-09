@@ -1101,10 +1101,6 @@ body,
   text-align: center;
 }
 
-.sidebar-search-failed {
-  color: var(--color-red);
-}
-
 .sidebar-footer {
   display: flex;
   align-items: center;

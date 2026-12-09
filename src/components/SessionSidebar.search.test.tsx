@@ -1,22 +1,31 @@
 /**
  * The sidebar's search, from the field to the list.
  *
- * `session_search` returns the folders it found with the sessions. The
- * contract pinned here: the sidebar lists a folder that was found with what
+ * The search is made in the window, over what the store holds
+ * (`src/search.ts`), and finds folders and sessions. The contract pinned
+ * here: the sidebar lists a folder that was found with what
  * is in it and then the sessions, leaves out a folder that the tree does not
  * show, opens and closes a folder that was found on Enter in the results and
  * not in the tree, keeps it closed while the search is on, and starts the
  * next search after the field was cleared with every folder open again. The
- * field's changes that follow each other are one search; the pause and the
- * rest of the pace are pinned in `src/stores/sessionStore.search.test.ts`.
+ * field's changes that follow each other are one search, and a search asks
+ * the backend for nothing; the pause and the calling off are pinned in
+ * `src/stores/sessionStore.search.test.ts`, what is found in
+ * `src/search.test.ts`.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { invoke } from "@tauri-apps/api/core";
 import { useSessionStore, type Folder, type Session } from "../stores/sessionStore";
+import { searchTree } from "../search";
 import { SessionSidebar } from "./SessionSidebar";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
+// The window's own search, watched for the queries it is made for.
+vi.mock("../search", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../search")>();
+  return { ...actual, searchTree: vi.fn(actual.searchTree) };
+});
 vi.mock("@tauri-apps/plugin-clipboard-manager", () => ({
   readText: vi.fn(() => Promise.resolve("")),
   writeText: vi.fn(() => Promise.resolve()),
@@ -72,18 +81,10 @@ const sessions = [web, labProd, spare];
 /** What the backend has just now; a test can put something else there. */
 let stored: { folders: Folder[]; sessions: Session[] } = { folders, sessions };
 
-/** What the backend finds: by the name, whatever the case. */
-function searched(query: string): { folders: Folder[]; sessions: Session[] } {
-  const q = query.toLowerCase();
-  return {
-    folders: stored.folders.filter((f) => f.name.toLowerCase().includes(q)),
-    sessions: stored.sessions.filter((s) => s.name.toLowerCase().includes(q)),
-  };
+/** The queries the window has searched for, in order. */
+function searches(): string[] {
+  return vi.mocked(searchTree).mock.calls.map(([query]) => query);
 }
-
-const searches: string[] = [];
-/** The queries whose search the backend fails, as the database can. */
-const failing = new Set<string>();
 
 function rows(): string[] {
   return screen.getAllByRole("treeitem").map((row) => {
@@ -98,19 +99,19 @@ function field(): HTMLInputElement {
 }
 
 async function search(query: string): Promise<void> {
-  const before = searches.length;
+  const before = searches().length;
   fireEvent.change(field(), { target: { value: query } });
-  // The search is sent once the text has stood for the store's pause. The
+  // The search is made once the text has stood for the store's pause. The
   // clock is the real one, so a machine that is held up gets more time.
   await waitFor(
     () => {
-      expect(searches.length).toBeGreaterThan(before);
+      expect(searches().length).toBeGreaterThan(before);
     },
     { timeout: 3000 },
   );
-  // The answer, and the list made from it.
-  await act(async () => {
-    await Promise.resolve();
+  // What it found, and the list made from it.
+  await waitFor(() => {
+    expect(useSessionStore.getState().searchResults).not.toBeNull();
   });
 }
 
@@ -128,8 +129,6 @@ function pressInTree(key: string): void {
 beforeEach(() => {
   vi.clearAllMocks();
   localStorage.clear();
-  searches.length = 0;
-  failing.clear();
   stored = { folders, sessions };
   useSessionStore.setState({
     folders: [],
@@ -139,22 +138,13 @@ beforeEach(() => {
     selectedItemType: null,
     searchQuery: "",
     searchResults: null,
-    searchFailed: false,
   });
-  vi.mocked(invoke).mockImplementation((command: string, args?: unknown) => {
+  vi.mocked(invoke).mockImplementation((command: string) => {
     switch (command) {
       case "folder_list":
         return Promise.resolve(stored.folders);
       case "session_list_all":
         return Promise.resolve(stored.sessions);
-      case "session_search": {
-        const { query } = args as { query: string };
-        searches.push(query);
-        if (failing.has(query)) {
-          return Promise.reject(new Error("Failed to search sessions: canceling statement"));
-        }
-        return Promise.resolve(searched(query));
-      }
       default:
         // The lists of profiles and sequences, and whatever else is asked.
         return Promise.resolve([]);
@@ -175,7 +165,11 @@ describe("the sidebar's search", () => {
     expect(rows()).toEqual(["0:Customers", "0:Lab"]);
 
     await search("prod");
-    expect(searches).toEqual(["prod"]);
+    expect(searches()).toEqual(["prod"]);
+    // Of the backend nothing but the tree was asked.
+    expect(new Set(vi.mocked(invoke).mock.calls.map(([command]) => command))).not.toContain(
+      "session_search",
+    );
     // The folder that was found, open though it is closed in the tree, and
     // the session that was found by its own name. Neither the folder the
     // tree does not show nor the session in it.
@@ -239,9 +233,9 @@ describe("the sidebar's search", () => {
     // which none is sent yet.
     expect(field().value).toBe("pro");
     expect(rows()).toEqual(["0:Customers", "0:Lab"]);
-    expect(searches).toEqual([]);
+    expect(searches()).toEqual([]);
     await search("prod");
-    expect(searches).toEqual(["prod"]);
+    expect(searches()).toEqual(["prod"]);
     expect(rows()).toEqual(["0:Production", "1:web", "0:lab-prod"]);
   });
 
@@ -261,8 +255,8 @@ describe("the sidebar's search", () => {
     await act(async () => {
       await useSessionStore.getState().loadAll();
     });
-    // The search is sent with the refresh, which does not wait for it.
-    expect(searches).toEqual(["lab", "lab"]);
+    // The search is made again with the refresh, in what it read.
+    expect(searches()).toEqual(["lab", "lab"]);
     await waitFor(() => {
       expect(useSessionStore.getState().searchResults).toEqual({
         folders: [renamed],
@@ -270,42 +264,5 @@ describe("the sidebar's search", () => {
       });
     });
     expect(rows()).toEqual(["0:Laboratory", "1:lab-prod", "1:lab-two", "0:lab-prod", "0:lab-two"]);
-  });
-
-  it("says that a search failed in place of what an earlier text found", async () => {
-    await renderSidebar();
-    await search("lab");
-    expect(rows()).toEqual(["0:Lab", "1:lab-prod", "0:lab-prod"]);
-    expect(screen.queryByRole("alert")).toBeNull();
-
-    failing.add("labs");
-    await search("labs");
-    // Nothing of what "lab" found, and the app's words, not the database's.
-    expect(screen.queryAllByRole("treeitem")).toEqual([]);
-    expect(screen.getByRole("alert").textContent).toBe("sidebar.searchFailed");
-    // Beside the tree, which holds tree items alone.
-    expect(screen.getByRole("tree").contains(screen.getByRole("alert"))).toBe(false);
-    expect(field().value).toBe("labs");
-
-    // Refresh searches for the same text again.
-    failing.clear();
-    await act(async () => {
-      await useSessionStore.getState().loadAll();
-    });
-    await waitFor(() => {
-      expect(screen.queryByRole("alert")).toBeNull();
-    });
-    expect(searches).toEqual(["lab", "labs", "labs"]);
-  });
-
-  it("takes the message away with the text", async () => {
-    await renderSidebar();
-    failing.add("lab");
-    await search("lab");
-    expect(screen.getByRole("alert")).toBeTruthy();
-
-    fireEvent.click(screen.getByTitle("sidebar.clearSearch"));
-    expect(screen.queryByRole("alert")).toBeNull();
-    expect(rows()).toEqual(["0:Customers", "0:Lab"]);
   });
 });

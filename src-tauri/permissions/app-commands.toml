@@ -50,7 +50,6 @@ commands.allow = [
   "session_update",
   "session_move",
   "session_delete",
-  "session_search",
   "session_data_fingerprint",
   "session_connect",
   # Reordering

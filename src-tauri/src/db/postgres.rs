@@ -1,5 +1,4 @@
 use async_trait::async_trait;
-use futures_util::TryStreamExt;
 use sqlx::postgres::PgRow;
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
@@ -16,8 +15,7 @@ use super::models::{
 };
 use super::update_builder::{BindVal, Dialect, SessionColumn, UpdateBuilder};
 use super::{
-    cmp_hostname, first_of_each, BulkSessionEdit, DatabaseProvider, DbResult, SearchNeedle,
-    SearchTurn, INTO_ITSELF,
+    cmp_hostname, first_of_each, BulkSessionEdit, DatabaseProvider, DbResult, INTO_ITSELF,
 };
 
 /// The limits every connection of the app sets for itself, as `name` and
@@ -97,20 +95,17 @@ pub fn pool_options() -> sqlx::postgres::PgPoolOptions {
 /// the encoding `SQL_ASCII`, which the app does not use.
 pub(crate) const SQL_ASCII_REFUSED: &str = "The database has the encoding SQL_ASCII, which \
      ShellStation does not use: it keeps text as bytes without checking them, so that one user \
-     could keep every other from loading the session tree or searching. Create the database with \
-     ENCODING 'UTF8' and move the data into it (ADMIN_GUIDE.md §1 and §6).";
+     could keep every other from loading the session tree. Create the database with ENCODING \
+     'UTF8' and move the data into it (ADMIN_GUIDE.md §1 and §6).";
 
 /// Refuse a database of the encoding `SQL_ASCII` ([`SQL_ASCII_REFUSED`]).
 ///
 /// Every other encoding of `PostgreSQL` checks the text it takes, and the
 /// server converts it to the UTF-8 the app asks for. `SQL_ASCII` does
-/// neither: it takes any bytes and hands them on as they are, and it has
-/// no characters, so what the app's statements count in characters, such
-/// as the beginnings of the texts a search looks at, it counts in bytes. A
-/// role could then write a text that is no UTF-8, or one that a search
-/// cuts inside a character, and the app can read neither: every user who
-/// can see that row would have no tree and no search. `server_encoding`
-/// is the database's encoding, which no session can set.
+/// neither: it takes any bytes and hands them on as they are. A role could
+/// then write a text that is no UTF-8, which the app cannot read: every
+/// user who can see that row would have no tree. `server_encoding` is the
+/// database's encoding, which no session can set.
 pub(crate) async fn refuse_sql_ascii<'e, E>(executor: E) -> Result<(), String>
 where
     E: sqlx::PgExecutor<'e>,
@@ -136,18 +131,6 @@ impl PostgresProvider {
         Self { pool }
     }
 }
-
-/// The longest a statement of a search may take, in milliseconds.
-///
-/// A search has the server go through every folder and every session the
-/// role can see, since no index serves what it looks for, and the app
-/// compares what the server sends of them ([`SearchNeedle`]). The search
-/// for the next text waits for it (`SearchGate` in `commands/session.rs`).
-/// What it finds is for a list in the sidebar: an answer that takes longer
-/// than this is of no use, and a statement that goes on for the minute the
-/// app's other statements have ([`SESSION_TIMEOUTS`]) loads the shared
-/// server for that long and keeps the next search waiting.
-const SEARCH_STATEMENT_TIMEOUT_MS: i64 = 10_000;
 
 /// Let no statement of the transaction on `conn` take longer than `limit_ms`
 /// milliseconds, which is more than none. A shorter limit that is in
@@ -355,8 +338,8 @@ fn row_to_credential(row: &PgRow) -> DbResult<Credential> {
 /// summed as `bigint`, so that no row's overflows an `integer`, and the
 /// window's sum, which `sum` gives as a `numeric`, is cast to a `bigint`
 /// again, so that every comparison is of two `integer`s or two `bigint`s,
-/// for which `pg_catalog` has an operator of exactly those types, as for
-/// the search's (§4.5.1, on operators in `public`).
+/// for which `pg_catalog` has an operator of exactly those types (§4.5.1,
+/// on operators in `public`).
 pub(crate) const FOLDER_TEXT_BUDGET: i64 = 16 * 1024 * 1024;
 
 /// See [`FOLDER_TEXT_BUDGET`].
@@ -677,198 +660,6 @@ async fn seen_rows(pool: &PgPool, rows: &[PgRow], count: &'static str) -> DbResu
             .await
             .map_err(|e| format!("Failed to count rows: {e}")),
     }
-}
-
-/// What a search looks at of the folders: the ID and the beginning of the
-/// name of each folder whose name has `$1` in it, which is the query's
-/// [`SearchNeedle::database_part`], once the letters of ASCII in the name
-/// are made lower case. RLS limits this to the folders the role can see,
-/// its own and the shared ones.
-///
-/// The statement does not say what is found. The app does, so that a search
-/// finds the same on this backend as on the other ([`SearchNeedle`]); this
-/// only keeps the server from sending rows that cannot be found, which on a
-/// shared database would be every row for every search. It leaves out no
-/// row that would be found (see [`SearchNeedle::database_part`]), and with
-/// an empty `$1` it leaves out none at all.
-///
-/// Nor does it send a row as it is. Another role can write rows of any
-/// length, and can have them sent for any query, or for every query (see
-/// [`SESSIONS_FOR_SEARCH`]). So what is sent of a row is what the app looks
-/// at, as far as it looks, [`TEXT_LOOKED_AT`](super::TEXT_LOOKED_AT)
-/// characters of a name; the rows that are found are read whole afterwards,
-/// by their IDs ([`FOLDERS_FOUND`]). An ID is cut as well, to 64
-/// characters, so that a row of the role's own is not long by its ID;
-/// another role's row is read only with IDs shaped as the app's
-/// ([`folder_fits!`]). One of the app's has 36, and a row of the role's
-/// own with another is no row the app can list: found with an ID that was
-/// cut, it is not read by the second statement, and found with a shorter
-/// one that is none, it fails the search when it is read, as it fails a
-/// read of the tree.
-///
-/// `left` and `length` count characters, in the encoding of the database.
-/// `SQL_ASCII`, which has none and would have them count bytes, is an
-/// encoding the app refuses ([`refuse_sql_ascii`]).
-///
-/// The collation `"C"` makes `lower` change the letters of ASCII and no
-/// others, whatever the locale of the database, and `strpos` takes its
-/// second argument as text, with no character that stands for another.
-/// The functions and the collation are named with `pg_catalog`, and the
-/// one comparison is of two `integer`s, for which `pg_catalog` has an
-/// operator of exactly those types (docs/DESIGN.md §4.5.1, on operators in
-/// `public`).
-pub(crate) const FOLDERS_FOR_SEARCH: &str = concat!(
-    readable_folders!(),
-    "SELECT pg_catalog.left(id, 64) AS id, \
-        pg_catalog.left(name, 4096) AS name \
-     FROM readable \
-     WHERE ",
-    within_folder_budget!(),
-    " AND pg_catalog.strpos(pg_catalog.lower(name COLLATE pg_catalog.\"C\"), $1) > 0"
-);
-
-/// What a search looks at of the sessions, as [`FOLDERS_FOR_SEARCH`] has it
-/// of the folders: the ID and the beginnings of the name, host, user name
-/// and tags of each session with `$1` in one of them. Of the tags that is
-/// one character more than the app reads as a list
-/// ([`TAGS_LOOKED_AT`](super::TAGS_LOOKED_AT)), so that tags that were cut
-/// are not taken for a list.
-///
-/// The tags are compared as the JSON text they are stored as, in which a
-/// tag stands as it reads unless the text has a backslash, so a row whose
-/// tags have one (`chr(92)`) is looked at whatever `$1` is. That is for
-/// tags the app reads as a list, which are those of no more bytes than
-/// [`TAGS_READ_AS_A_LIST`](super::TAGS_READ_AS_A_LIST), and so of no more
-/// characters, which is what `length` counts: a longer text is compared as
-/// it is, and its row is sent for `$1` alone. Another role can thus have a
-/// row sent for every search, by a backslash in its tags, and every row is
-/// sent for a query with an empty `$1`; what is sent of a row has the
-/// lengths above, whatever the row holds.
-pub(crate) const SESSIONS_FOR_SEARCH: &str = concat!(
-    readable_sessions!(),
-    "SELECT pg_catalog.left(id, 64) AS id, \
-        pg_catalog.left(name, 4096) AS name, \
-        pg_catalog.left(hostname, 4096) AS hostname, \
-        pg_catalog.left(username, 4096) AS username, \
-        pg_catalog.left(tags, 65537) AS tags \
-     FROM readable \
-     WHERE ",
-    within_session_budget!(),
-    " AND (pg_catalog.strpos(pg_catalog.lower(name COLLATE pg_catalog.\"C\"), $1) > 0 \
-        OR pg_catalog.strpos(pg_catalog.lower(hostname COLLATE pg_catalog.\"C\"), $1) > 0 \
-        OR pg_catalog.strpos(pg_catalog.lower(username COLLATE pg_catalog.\"C\"), $1) > 0 \
-        OR pg_catalog.strpos(pg_catalog.lower(tags COLLATE pg_catalog.\"C\"), $1) > 0 \
-        OR (pg_catalog.length(tags) <= 65536 \
-            AND pg_catalog.strpos(tags COLLATE pg_catalog.\"C\", pg_catalog.chr(92)) > 0))"
-);
-
-/// The folders a search found, whole and in the order the tree lists them:
-/// those with one of the IDs in `$1`. The comparison is of two `text`s, as
-/// the app's other statements compare an ID.
-const FOLDERS_FOUND: &str = concat!(
-    readable_folders!(),
-    "SELECT id, name, parent_id, sort_order, owner, visibility \
-     FROM readable WHERE ",
-    within_folder_budget!(),
-    " AND id = ANY($1) \
-     ORDER BY sort_order ASC, name ASC"
-);
-
-/// The sessions a search found, as [`FOLDERS_FOUND`] has the folders.
-const SESSIONS_FOUND: &str = concat!(
-    readable_sessions!(),
-    "SELECT id, folder_id, name, hostname, port, protocol, username, auth_method, \
-         jump_host_id, tags, icon, sort_order, highlight_profile_id, credential_profile_id, \
-         legacy_algorithms, owner, visibility, login_sequence_id \
-     FROM readable WHERE ",
-    within_session_budget!(),
-    " AND id = ANY($1) \
-     ORDER BY sort_order ASC, name ASC"
-);
-
-/// The statements of a search, in the transaction on `conn` and with the
-/// time limit of a search's statements: the rows of the folders and of the
-/// sessions that `needle` finds.
-///
-/// For the folders and then for the sessions, one statement sends what the
-/// app looks at of the rows that can be found, and a second one reads the
-/// rows that were found, where any were. What the first sends is compared
-/// as it arrives, and only the ID of a row that is found is kept. Another
-/// role decides how many rows there are to look at, so a search holds one
-/// of them at a time, cut to what is looked at, beside the IDs it found.
-/// The rows it found it holds whole, as it always did: how long those are
-/// is for their owners to decide, as it is where the tree is read. Between
-/// rows the runtime's other work has its turn ([`SearchTurn`]).
-///
-/// A row that is found by the first statement and changed before the
-/// second is listed as it is then, and one that is deleted is not listed:
-/// the statements are reads of their own, as the two of a search were.
-///
-/// A statement's limit is the server's, for going through the rows and,
-/// while they are read here, for sending them. It covers the comparing
-/// only as far as the server waits for the rows to be read: rows that are
-/// in the connection's buffers when the statement ends are compared after
-/// it.
-async fn read_for_search(
-    conn: &mut sqlx::PgConnection,
-    needle: &SearchNeedle,
-) -> DbResult<(Vec<PgRow>, Vec<PgRow>)> {
-    limit_statement_time(&mut *conn, SEARCH_STATEMENT_TIMEOUT_MS).await?;
-    let mut turn = SearchTurn::default();
-
-    let failed = |e: sqlx::Error| format!("Failed to search folders: {e}");
-    let mut found: Vec<String> = Vec::new();
-    {
-        let mut rows = sqlx::query(FOLDERS_FOR_SEARCH)
-            .bind(needle.database_part())
-            .fetch(&mut *conn);
-        while let Some(row) = rows.try_next().await.map_err(failed)? {
-            let name: &str = row.try_get("name").map_err(failed)?;
-            let compared = name.len();
-            if needle.finds_folder_named(name) {
-                found.push(row.try_get("id").map_err(failed)?);
-            }
-            turn.took(compared).await;
-        }
-    }
-    let folders = if found.is_empty() {
-        Vec::new()
-    } else {
-        sqlx::query(FOLDERS_FOUND)
-            .bind(&found)
-            .fetch_all(&mut *conn)
-            .await
-            .map_err(failed)?
-    };
-
-    let failed = |e: sqlx::Error| format!("Failed to search sessions: {e}");
-    let mut found: Vec<String> = Vec::new();
-    {
-        let mut rows = sqlx::query(SESSIONS_FOR_SEARCH)
-            .bind(needle.database_part())
-            .fetch(&mut *conn);
-        while let Some(row) = rows.try_next().await.map_err(failed)? {
-            let name: &str = row.try_get("name").map_err(failed)?;
-            let hostname: &str = row.try_get("hostname").map_err(failed)?;
-            let username: &str = row.try_get("username").map_err(failed)?;
-            let tags: &str = row.try_get("tags").map_err(failed)?;
-            let compared = name.len() + hostname.len() + username.len() + tags.len();
-            if needle.finds_session_with(name, hostname, username, tags) {
-                found.push(row.try_get("id").map_err(failed)?);
-            }
-            turn.took(compared).await;
-        }
-    }
-    let sessions = if found.is_empty() {
-        Vec::new()
-    } else {
-        sqlx::query(SESSIONS_FOUND)
-            .bind(&found)
-            .fetch_all(&mut *conn)
-            .await
-            .map_err(failed)?
-    };
-    Ok((folders, sessions))
 }
 
 /// `ids`, the ones that read as IDs.
@@ -1259,64 +1050,6 @@ impl DatabaseProvider for PostgresProvider {
         rows.iter()
             .map(|row| Ok((parse_uuid(row.get("id"))?, row.get("owner"))))
             .collect()
-    }
-
-    /// One transaction for the statements of a search, of which there are
-    /// up to four ([`read_for_search`]), for the time limit a search's
-    /// statements have ([`SEARCH_STATEMENT_TIMEOUT_MS`]), which ends with
-    /// it. They are still reads of their own, each of the database as it is
-    /// when it runs, and they hold one of the pool's connections between
-    /// them. The transaction also keeps the lock that the read of `folders`
-    /// takes until its end, so through the reads of `sessions`, where each
-    /// statement by itself lets its lock go when it is done.
-    ///
-    /// A statement that waits for a lock another session holds gives up
-    /// before the limit as a rule, at the session's `lock_timeout`, which is
-    /// shorter unless the server sets a longer one ([`SESSION_TIMEOUTS`]).
-    /// The transaction's begin and end and the two statements that read and
-    /// set the limit have the limit the app's other statements have.
-    ///
-    /// The rows that were found are made into folders and sessions once
-    /// the transaction is over and the connection back in the pool; one of
-    /// them that cannot be, as with an ID that is none, fails the search,
-    /// as it did when the server compared.
-    async fn search(&self, query: &str) -> DbResult<(Vec<Folder>, Vec<Session>)> {
-        let Some(needle) = SearchNeedle::new(query) else {
-            return Ok((Vec::new(), Vec::new()));
-        };
-        let mut tx = self
-            .pool
-            .begin()
-            .await
-            .map_err(|e| format!("Failed to begin the search: {e}"))?;
-        let read = read_for_search(&mut tx, &needle).await;
-        // Ended now, and not when the connection is next used: a statement
-        // that ran into its limit leaves the transaction open on the
-        // server. The transaction wrote nothing, so an end that fails takes
-        // nothing from a search that read: what it read is whole. sqlx
-        // then rolls the transaction back as the connection goes back to
-        // the pool, which drops a connection that is gone.
-        let ended = if read.is_ok() {
-            tx.commit().await
-        } else {
-            tx.rollback().await
-        };
-        if let Err(e) = ended {
-            // Escaped: the server words it, and a line break in it must not
-            // start a log line.
-            tracing::warn!(
-                "The search's transaction was not ended: {:?}",
-                e.to_string()
-            );
-        }
-        let (folders, sessions) = read?;
-        Ok((
-            folders.iter().map(row_to_folder).collect::<DbResult<_>>()?,
-            sessions
-                .iter()
-                .map(row_to_session)
-                .collect::<DbResult<_>>()?,
-        ))
     }
 
     async fn rename_folder(&self, id: Uuid, name: &str) -> DbResult<()> {
@@ -2479,8 +2212,6 @@ mod tests {
             LIST_FOLDERS,
             FOLDER_OWNERS_IN,
             FOLDER_IDS_BY_NAME,
-            FOLDERS_FOR_SEARCH,
-            FOLDERS_FOUND,
             FINGERPRINT_FOLDERS,
         ] {
             assert!(statement.contains(&folders), "{statement}");
@@ -2491,8 +2222,6 @@ mod tests {
             SESSION_OWNERS_IN,
             SESSION_IDS_BY_NAME,
             SESSION_HOSTS_BY_NAME,
-            SESSIONS_FOR_SEARCH,
-            SESSIONS_FOUND,
             FINGERPRINT_SESSIONS,
         ] {
             assert!(statement.contains(&sessions), "{statement}");

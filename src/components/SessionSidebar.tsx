@@ -118,7 +118,6 @@ export function SessionSidebar(): React.JSX.Element {
     sessions,
     searchQuery,
     searchResults,
-    searchFailed,
     loadAll,
     checkForUpdates,
     createFolder,
@@ -1335,15 +1334,6 @@ export function SessionSidebar(): React.JSX.Element {
           </button>
         )}
       </div>
-      {searchFailed && (
-        // In place of the results, which are empty: what an earlier text
-        // found would otherwise stand under this one. Worded by the app,
-        // since the backend's message is the database's own. Outside the
-        // tree, which holds tree items alone.
-        <div className="sidebar-empty sidebar-search-failed" role="alert">
-          {t("sidebar.searchFailed")}
-        </div>
-      )}
       <DndContext
         sensors={sensors}
         onDragStart={handleDragStart}

@@ -74,9 +74,6 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tracing-appender = "0.2"
 async-trait = "0.1"
-# For reading a sqlx query's rows as they arrive (`TryStreamExt`). sqlx
-# brings the crate in already; nothing is added to the lock file's packages.
-futures-util = { version = "0.3", default-features = false }
 dirs = "7"
 sha2 = "0.11.3"
 # Hashed `known_hosts` names (`|1|salt|hash`) are HMAC-SHA1. The versions

@@ -12,10 +12,8 @@ const noop = (): void => {};
 
 /**
  * The longest query the field takes, in UTF-16 units. A clipboard can hold
- * megabytes, and the backend searches by the first 200 bytes of a query
- * (`MAX_SEARCH_QUERY_LEN` in `commands/session.rs`). For a query in ASCII the
- * two limits are the same; one with other characters in it is still cut
- * short by the backend, as it was before the field had a limit.
+ * megabytes, and the query is searched for in every folder and session the
+ * window holds, as it is.
  */
 export const MAX_QUERY_LENGTH = 200;
 
