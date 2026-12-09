@@ -433,49 +433,73 @@ impl Default for PostgresConfig {
     }
 }
 
-/// The environment variable in which sqlx, as libpq does, takes an address
-/// to connect to in place of the host's.
-const PG_HOSTADDR_ENV: &str = "PGHOSTADDR";
-
-/// What [`take_pg_hostaddr_env`] took out of the environment, for
-/// [`pg_hostaddr_env`].
-static PG_HOSTADDR: std::sync::OnceLock<std::ffi::OsString> = std::sync::OnceLock::new();
-
-/// Take `PGHOSTADDR` out of the process environment, and say whether it was
-/// set. `run` calls this before anything else, and nothing else may call it:
-/// changing the environment is not safe beside a thread that reads it, and
-/// at that point the process has one thread. (`remove_var` is a safe
-/// function in this crate's edition, so the compiler does not ask for that.)
+/// The environment variables that sqlx, as libpq does, reads into the
+/// options of the app's database connection, and that the app takes out of
+/// its own environment at startup (see [`take_pg_env`]).
 ///
-/// What was set is kept for [`pg_hostaddr_env`], so that a local shell still
-/// gets it: the variable is the user's, for `psql` and the like, and only
-/// the app's own database connection must not go by it.
+/// - `PGHOSTADDR`: an address to connect to in place of the host's. Up to
+///   sqlx 0.9.0 it was one more source of the host, which
+///   [`PostgresConfig::connect_options`] sets over it. From 0.9.1 it is an
+///   address of its own, which the connection goes to whatever the host
+///   is, and the options have no call that takes it back. With it set, the
+///   app would connect to that address and log in there, and the host from
+///   Settings would only be the TLS server name, which no SSL mode the app
+///   offers checks a certificate against.
+/// - `PGOPTIONS`: the startup options of each session, which set run-time
+///   parameters for it: a search path, or a lock or statement timeout,
+///   which the app keeps as one the server set, in place of its own (see
+///   `db::postgres`). The options have no call that takes it back either.
 ///
-/// sqlx fills new `PgConnectOptions` from the `PG*` variables, and
-/// [`PostgresConfig::connect_options`] then sets what the app configures
-/// over them: host, port, database, user, password and SSL mode. Up to sqlx
-/// 0.9.0 that covered `PGHOSTADDR`, which was one more source of the host.
-/// From 0.9.1 it is an address of its own, which the connection goes to
-/// whatever the host is, and the options have no call that takes it back.
-/// With it set, the app would connect to that address and log in there. The
-/// host from Settings would only be the TLS server name, which no SSL mode
-/// the app offers checks a certificate against.
-pub(crate) fn take_pg_hostaddr_env() -> bool {
-    let Some(value) = std::env::var_os(PG_HOSTADDR_ENV) else {
-        return false;
-    };
-    std::env::remove_var(PG_HOSTADDR_ENV);
-    // Set once: the second of two calls finds no variable and returns above.
-    let _ = PG_HOSTADDR.set(value);
-    true
+/// What else sqlx reads from the environment stays: `PGAPPNAME`, and the
+/// certificate files, which are the one way to give the app a client
+/// certificate.
+const PG_ENV_TAKEN: [&str; 2] = ["PGHOSTADDR", "PGOPTIONS"];
+
+/// What [`take_pg_env`] took out of the environment, for [`pg_env_taken`].
+static PG_ENV: std::sync::OnceLock<Vec<(&'static str, std::ffi::OsString)>> =
+    std::sync::OnceLock::new();
+
+/// Take the variables of [`PG_ENV_TAKEN`] out of the process environment,
+/// and return the names of those that were set. `run` calls this before
+/// anything else, and nothing else may call it: changing the environment is
+/// not safe beside a thread that reads it, and at that point the process
+/// has one thread. (`remove_var` is a safe function in this crate's
+/// edition, so the compiler does not ask for that.)
+///
+/// What was set is kept for [`pg_env_taken`], so that a local shell still
+/// gets it: the variables are the user's, for `psql` and the like, and only
+/// the app's own database connection must not go by them.
+pub(crate) fn take_pg_env() -> Vec<&'static str> {
+    // Only `run` calls this, once. A later call that found a variable set
+    // again would take it out and not keep it for the shells.
+    debug_assert!(
+        PG_ENV.get().is_none()
+            || PG_ENV_TAKEN
+                .iter()
+                .all(|name| std::env::var_os(name).is_none()),
+        "take_pg_env is for `run` alone"
+    );
+    let mut taken = Vec::new();
+    for name in PG_ENV_TAKEN {
+        if let Some(value) = std::env::var_os(name) {
+            std::env::remove_var(name);
+            taken.push((name, value));
+        }
+    }
+    let names = taken.iter().map(|(name, _)| *name).collect();
+    // Set by the first call. A second finds no variable, as the test shows.
+    let _ = PG_ENV.set(taken);
+    names
 }
 
-/// `PGHOSTADDR` as the app was started with it, for the environment of a
-/// process the user runs in a local shell tab. `None` if it was not set.
-pub(crate) fn pg_hostaddr_env() -> Option<(&'static str, &'static std::ffi::OsStr)> {
-    PG_HOSTADDR
+/// The variables [`take_pg_env`] took, as the app was started with them,
+/// for the environment of a process the user runs in a local shell tab.
+pub(crate) fn pg_env_taken() -> impl Iterator<Item = (&'static str, &'static std::ffi::OsStr)> {
+    PG_ENV
         .get()
-        .map(|value| (PG_HOSTADDR_ENV, value.as_os_str()))
+        .into_iter()
+        .flatten()
+        .map(|(name, value)| (*name, value.as_os_str()))
 }
 
 impl PostgresConfig {
@@ -1186,25 +1210,28 @@ mod tests {
         }
     }
 
-    /// Set in the process that
-    /// `pghostaddr_in_the_environment_is_not_connected_to` starts.
-    const HOSTADDR_CHILD_ENV: &str = "SHELLSTATION_TEST_PGHOSTADDR_CHILD";
+    /// Set in the process that `pg_env_is_taken_from_the_connection` starts.
+    const PG_ENV_CHILD_ENV: &str = "SHELLSTATION_TEST_PG_ENV_CHILD";
 
     /// The environment belongs to the whole process and the tests share
     /// one, so the test runs itself once more, alone, in a process that has
-    /// the variable, and changes the environment only there.
+    /// the variables, and changes the environment only there.
     #[test]
-    fn pghostaddr_in_the_environment_is_not_connected_to() {
+    fn pg_env_is_taken_from_the_connection() {
         use sqlx::ConnectOptions;
 
-        const NAME: &str = "config::tests::pghostaddr_in_the_environment_is_not_connected_to";
+        const NAME: &str = "config::tests::pg_env_is_taken_from_the_connection";
         const ADDRESS: &str = "203.0.113.7";
+        const OPTIONS: &str = "-c lock_timeout=0 -c search_path=elsewhere";
+        const APP_NAME: &str = "kept";
 
-        if std::env::var_os(HOSTADDR_CHILD_ENV).is_none() {
+        if std::env::var_os(PG_ENV_CHILD_ENV).is_none() {
             let output = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", NAME, "--test-threads=1", "--nocapture"])
-                .env(HOSTADDR_CHILD_ENV, "1")
-                .env(PG_HOSTADDR_ENV, ADDRESS)
+                .env(PG_ENV_CHILD_ENV, "1")
+                .env("PGHOSTADDR", ADDRESS)
+                .env("PGOPTIONS", OPTIONS)
+                .env("PGAPPNAME", APP_NAME)
                 .output()
                 .unwrap();
             let stdout = String::from_utf8_lossy(&output.stdout);
@@ -1215,8 +1242,7 @@ mod tests {
             return;
         }
 
-        // sqlx writes the address it would connect to into the URL.
-        let hostaddr = || {
+        let options = || {
             PostgresConfig {
                 host: "db.example.com".to_string(),
                 database: "shellstation".to_string(),
@@ -1224,24 +1250,37 @@ mod tests {
                 ..PostgresConfig::default()
             }
             .connect_options()
-            .to_url_lossy()
-            .query_pairs()
-            .find(|(key, _)| key == "hostaddr")
-            .map(|(_, value)| value.into_owned())
         };
-        // Should this fail, sqlx no longer takes the variable for the
-        // address, and `take_pg_hostaddr_env` may no longer be needed.
+        // sqlx writes the address it would connect to into the URL.
+        let hostaddr = || {
+            options()
+                .to_url_lossy()
+                .query_pairs()
+                .find(|(key, _)| key == "hostaddr")
+                .map(|(_, value)| value.into_owned())
+        };
+        // Should one of these fail, sqlx no longer takes the variable, and
+        // it may no longer need to be taken.
         assert_eq!(hostaddr().as_deref(), Some(ADDRESS));
-        assert_eq!(pg_hostaddr_env(), None);
-        assert!(take_pg_hostaddr_env());
+        assert_eq!(options().get_options(), Some(OPTIONS));
+        assert_eq!(options().get_application_name(), Some(APP_NAME));
+        assert_eq!(pg_env_taken().count(), 0);
+
+        assert_eq!(take_pg_env(), ["PGHOSTADDR", "PGOPTIONS"]);
         assert_eq!(hostaddr(), None);
+        assert_eq!(options().get_options(), None);
+        // What the app does not take stays.
+        assert_eq!(options().get_application_name(), Some(APP_NAME));
         // A local shell is still given what the app was started with.
         assert_eq!(
-            pg_hostaddr_env(),
-            Some((PG_HOSTADDR_ENV, std::ffi::OsStr::new(ADDRESS)))
+            pg_env_taken().collect::<Vec<_>>(),
+            [
+                ("PGHOSTADDR", std::ffi::OsStr::new(ADDRESS)),
+                ("PGOPTIONS", std::ffi::OsStr::new(OPTIONS)),
+            ]
         );
-        assert!(!take_pg_hostaddr_env());
-        assert!(pg_hostaddr_env().is_some());
+        assert!(take_pg_env().is_empty());
+        assert_eq!(pg_env_taken().count(), 2);
     }
 
     #[test]

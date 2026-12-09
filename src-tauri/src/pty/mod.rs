@@ -92,10 +92,10 @@ impl PtyManager {
         let shell = default_shell();
         let mut cmd = CommandBuilder::new(&shell);
         cmd.env("TERM", "xterm-256color");
-        // The app takes this variable out of its own environment at startup,
-        // for its database connection. The shell is the user's, and gets the
-        // environment the app was started with.
-        if let Some((name, value)) = crate::config::pg_hostaddr_env() {
+        // The app takes these variables out of its own environment at
+        // startup, for its database connection. The shell is the user's, and
+        // gets the environment the app was started with.
+        for (name, value) in crate::config::pg_env_taken() {
             cmd.env(name, value);
         }
 
