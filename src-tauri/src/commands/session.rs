@@ -15,7 +15,7 @@ use crate::db::tree_order::{Kind, TreeOrder, TreeOrderState};
 use crate::db::{
     CredentialDbState, DatabaseProvider, DbResult, DbState, HighlightDbState, PgUserState,
 };
-use crate::login_pins::{needs_confirmation, LoginPinState, UsedAs};
+use crate::login_pins::{needs_confirmation, Assigned, LoginPinState, UsedAs};
 use crate::session_logger::SessionLogState;
 use crate::ssh::{establish_ssh_connection, SshConnectParams, SshState};
 use crate::telnet::{establish_telnet_connection, TelnetConnectParams, TelnetState};
@@ -1064,8 +1064,9 @@ pub async fn session_connect(
         debug!(session = %id, "Not this user's session — the profile and sequence its row names are left out");
     }
 
-    // Resolve login sequence (applies to both SSH and Telnet).
-    let user_ident_for_ls = pg.0.as_ref().and_then(|_| {
+    // What the user assigned to the session, in PG mode: a login sequence
+    // (for both SSH and Telnet) and, for SSH, a credential profile.
+    let user_ident = pg.0.as_ref().and_then(|_| {
         config
             .config
             .lock()
@@ -1073,7 +1074,14 @@ pub async fn session_connect(
             .and_then(|c| c.user_ident.clone())
             .filter(|s| !s.is_empty())
     });
-    let mapped_ls_id = if let (Some(pool), Some(ref ident)) = (&pg.0, &user_ident_for_ls) {
+    let mappings = match (&pg.0, &user_ident) {
+        (Some(pool), Some(ident)) => CredentialMappings::Postgres {
+            pool,
+            user_ident: ident,
+        },
+        _ => CredentialMappings::None,
+    };
+    let mapped_ls_id = if let (Some(pool), Some(ref ident)) = (&pg.0, &user_ident) {
         super::session_login_sequences::query_user_login_sequence(
             pool,
             &session_id.to_string(),
@@ -1083,13 +1091,27 @@ pub async fn session_connect(
     } else {
         None
     };
-    // A login sequence the user assigned to a session that is not theirs is
-    // run only for what they confirmed the session names; see
-    // `login_pins.rs`. This comes before the sequence is read and before
-    // anything is connected to, for Telnet as for SSH: `session` is the row
-    // as read above, and it is what the rest of this function goes by.
-    if needs_confirmation(pg.0.is_some(), row_defaults, mapped_ls_id.is_some()) {
-        pins.check(&session, UsedAs::Target, pg_user.0.is_some())?;
+    let mapped_credential_id = if session.protocol == "telnet" {
+        None
+    } else {
+        mappings.of(session_id).await?
+    };
+    let assigned = Assigned {
+        credential_profile_id: mapped_credential_id,
+        login_sequence_id: mapped_ls_id,
+    };
+    // What the user assigned to a session that is not theirs is used only
+    // for what they confirmed the session names, and only where it is what
+    // they confirmed with it; see `login_pins.rs`. This comes before the
+    // sequence or the profile is read and before anything is connected to,
+    // for Telnet as for SSH: `session` is the row as read above, and it is
+    // what the rest of this function goes by.
+    if needs_confirmation(
+        pg.0.is_some(),
+        row_defaults,
+        mapped_ls_id.is_some() || mapped_credential_id.is_some(),
+    ) {
+        pins.check(&session, UsedAs::Target, assigned, pg_user.0.is_some())?;
     }
     let effective_ls_id = mapped_ls_id.or(row_login_sequence);
 
@@ -1153,29 +1175,9 @@ pub async fn session_connect(
         return Ok(conn_id);
     }
 
-    // SSH path (default). In PG mode, resolve per-user credential mapping first;
-    // fall back to session's own credential_profile_id, then keyboard-interactive.
-    let user_ident = pg.0.as_ref().and_then(|_| {
-        config
-            .config
-            .lock()
-            .ok()
-            .and_then(|c| c.user_ident.clone())
-            .filter(|s| !s.is_empty())
-    });
-    let mappings = match (&pg.0, &user_ident) {
-        (Some(pool), Some(ident)) => CredentialMappings::Postgres {
-            pool,
-            user_ident: ident,
-        },
-        _ => CredentialMappings::None,
-    };
-    let mapped_credential_id = mappings.of(session_id).await?;
-    // The same for a credential profile the user assigned, before the
-    // profile is read.
-    if needs_confirmation(pg.0.is_some(), row_defaults, mapped_credential_id.is_some()) {
-        pins.check(&session, UsedAs::Target, pg_user.0.is_some())?;
-    }
+    // SSH path (default). In PG mode, the per-user credential mapping first
+    // (checked above); fall back to session's own credential_profile_id,
+    // then keyboard-interactive.
     let effective_credential_id = mapped_credential_id.or(row_credential_profile);
 
     let (username, auth_method, auth_credential) = if let Some(profile_id) = effective_credential_id
@@ -1217,6 +1219,7 @@ pub async fn session_connect(
         db.0.as_ref(),
         cred_db.0.as_ref(),
         &session,
+        assigned,
         pg.0.as_ref(),
         &mappings,
         pg_user.0.as_deref(),
@@ -1450,12 +1453,17 @@ fn jump_host_is_its_owners(pg_mode: bool, named_by_owner: &str, jump_host_owner:
 /// what the connection to every hop is made with, so a session of the same
 /// owner that the user never confirmed, or one whose switch has been turned
 /// since, would carry the hop's profile over weaker algorithms than the
-/// user agreed to. The caller has resolved the target's own profile by
-/// then, and has connected to nothing.
+/// user agreed to. The session is held to that with what the user has
+/// assigned to it, `assigned`, as the caller has read it. The caller has
+/// resolved the target's own profile by then, and has connected to nothing.
+// Each is something the walk reads by itself, and the tests pass each of
+// them apart; a struct for them would only be taken apart again.
+#[allow(clippy::too_many_arguments)]
 async fn resolve_jump_chain(
     db: &dyn DatabaseProvider,
     cred_db: &dyn DatabaseProvider,
     session: &Session,
+    assigned: Assigned,
     pg_pool: Option<&sqlx::PgPool>,
     mappings: &CredentialMappings<'_>,
     pg_user: Option<&str>,
@@ -1527,10 +1535,19 @@ async fn resolve_jump_chain(
         // before the profile is read; see `login_pins.rs`.
         if needs_confirmation(pg_pool.is_some(), row_defaults, mapped_profile_id.is_some()) {
             if !target_confirmed {
-                pins.check(session, UsedAs::Target, pg_user.is_some())?;
+                pins.check(session, UsedAs::Target, assigned, pg_user.is_some())?;
                 target_confirmed = true;
             }
-            pins.check(&jump_session, UsedAs::JumpHost, pg_user.is_some())?;
+            let hop_assigned = Assigned {
+                credential_profile_id: mapped_profile_id,
+                login_sequence_id: None,
+            };
+            pins.check(
+                &jump_session,
+                UsedAs::JumpHost,
+                hop_assigned,
+                pg_user.is_some(),
+            )?;
         }
         let effective_profile_id = mapped_profile_id.or(row_credential_profile);
 
@@ -1718,6 +1735,7 @@ mod tests {
             db,
             db,
             &target,
+            Assigned::NONE,
             pg_pool,
             &CredentialMappings::None,
             Some("alice"),
@@ -1930,6 +1948,7 @@ mod tests {
             &db,
             &db,
             &target,
+            Assigned::NONE,
             Some(&pg),
             &CredentialMappings::None,
             Some("alice"),
@@ -1953,7 +1972,17 @@ mod tests {
         let through_bastion = |pins| {
             let (db, shared, pg, assigned) = (&db, &shared, &pg, &assigned);
             async move {
-                resolve_jump_chain(db, db, shared, Some(pg), assigned, Some("alice"), pins).await
+                resolve_jump_chain(
+                    db,
+                    db,
+                    shared,
+                    Assigned::NONE,
+                    Some(pg),
+                    assigned,
+                    Some("alice"),
+                    pins,
+                )
+                .await
             }
         };
 
@@ -1968,7 +1997,10 @@ mod tests {
         );
         // The session confirmed and its jump host not: refused at that.
         pins.confirm(
-            (shared.id, crate::login_pins::SessionPin::of(&shared)),
+            (
+                shared.id,
+                crate::login_pins::SessionPin::of(&shared, Assigned::NONE),
+            ),
             Vec::new(),
         )
         .unwrap();
@@ -1980,8 +2012,14 @@ mod tests {
         // Both confirmed, each as what it is: the chain resolves.
         let row = db.get_session(bastion).await.unwrap().unwrap();
         pins.confirm(
-            (shared.id, crate::login_pins::SessionPin::of(&shared)),
-            vec![(bastion, crate::login_pins::JumpHostPin::of(&row))],
+            (
+                shared.id,
+                crate::login_pins::SessionPin::of(&shared, Assigned::NONE),
+            ),
+            vec![(
+                bastion,
+                crate::login_pins::JumpHostPin::of(&row, Some(profile)),
+            )],
         )
         .unwrap();
         let hops = through_bastion(&pins)
@@ -1989,16 +2027,68 @@ mod tests {
             .expect("refused though confirmed");
         assert_eq!(hops.len(), 1);
         assert_eq!(hops[0].host, "bastion.example");
+        // Another profile of hers assigned to the jump host since, in any
+        // other way than the dialog: refused, and told why.
+        let reassigned = CredentialMappings::Fixed([(bastion, Uuid::new_v4())].into());
+        let error = resolve_jump_chain(
+            &db,
+            &db,
+            &shared,
+            Assigned::NONE,
+            Some(&pg),
+            &reassigned,
+            Some("alice"),
+            &pins,
+        )
+        .await
+        .err()
+        .expect("not refused");
+        assert!(
+            error.starts_with("Jump host \"bastion\" is not your own")
+                && error.contains("the credential profile you assigned"),
+            "{error}"
+        );
+        // And a profile assigned to the session itself since, which it was
+        // confirmed without.
+        let error = resolve_jump_chain(
+            &db,
+            &db,
+            &shared,
+            Assigned {
+                credential_profile_id: Some(profile),
+                login_sequence_id: None,
+            },
+            Some(&pg),
+            &assigned,
+            Some("alice"),
+            &pins,
+        )
+        .await
+        .err()
+        .expect("not refused");
+        assert!(
+            error.starts_with("Session \"shared\" is not your own")
+                && error.contains("the credential profile you assigned"),
+            "{error}"
+        );
         // Another session of the same owner through the same jump host, which
         // was never confirmed: the profile for the jump host is not used
         // through it, whatever its switch says.
         let other = session("other", "bob", Some(bastion), None).await;
         let other = db.get_session(other).await.unwrap().unwrap();
-        let error =
-            resolve_jump_chain(&db, &db, &other, Some(&pg), &assigned, Some("alice"), &pins)
-                .await
-                .err()
-                .expect("not refused");
+        let error = resolve_jump_chain(
+            &db,
+            &db,
+            &other,
+            Assigned::NONE,
+            Some(&pg),
+            &assigned,
+            Some("alice"),
+            &pins,
+        )
+        .await
+        .err()
+        .expect("not refused");
         assert!(
             error.starts_with("Session \"other\" is not your own, and you have not confirmed"),
             "{error}"
@@ -2010,6 +2100,7 @@ mod tests {
             &db,
             &db,
             &switched,
+            Assigned::NONE,
             Some(&pg),
             &assigned,
             Some("alice"),
@@ -2031,10 +2122,19 @@ mod tests {
             "{error}"
         );
         // Without a known role nothing of hers is used.
-        let error = resolve_jump_chain(&db, &db, &shared, Some(&pg), &assigned, None, &pins)
-            .await
-            .err()
-            .expect("not refused");
+        let error = resolve_jump_chain(
+            &db,
+            &db,
+            &shared,
+            Assigned::NONE,
+            Some(&pg),
+            &assigned,
+            None,
+            &pins,
+        )
+        .await
+        .err()
+        .expect("not refused");
         assert!(error.contains("Restart ShellStation"), "{error}");
         // And with nothing assigned there is nothing to confirm: the jump
         // host has no profile for her, which is the error.
@@ -2042,6 +2142,7 @@ mod tests {
             &db,
             &db,
             &shared,
+            Assigned::NONE,
             Some(&pg),
             &CredentialMappings::None,
             Some("alice"),
@@ -2061,6 +2162,7 @@ mod tests {
             &db,
             &db,
             &shared,
+            Assigned::NONE,
             None,
             &CredentialMappings::None,
             Some("alice"),

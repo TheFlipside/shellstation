@@ -9,7 +9,7 @@ fn require_pg_pool(pg: &PgPoolState) -> Result<&sqlx::PgPool, String> {
         .ok_or_else(|| "Session credentials are only available in PostgreSQL mode".to_string())
 }
 
-fn require_user_ident(config: &ConfigState) -> Result<String, String> {
+pub(crate) fn require_user_ident(config: &ConfigState) -> Result<String, String> {
     let cfg = config
         .config
         .lock()

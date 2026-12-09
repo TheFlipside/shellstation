@@ -30,7 +30,9 @@ interface Assigned {
  * is all of this. Of a jump host it is the host, the port and the jump host
  * it goes on to, and the rest is `null`: a jump host's own protocol, user
  * name and switch are not what it is connected to with, and the dialog does
- * not show them.
+ * not show them. With it is what the user had assigned to the session then:
+ * its credential profile and, of the session the dialog is for, its login
+ * sequence.
  */
 interface Before {
   protocol: string | null;
@@ -39,16 +41,18 @@ interface Before {
   username: string | null;
   legacy_algorithms: boolean | null;
   jump_host_id: string | null;
+  credential_profile_id: string | null;
+  login_sequence_id: string | null;
 }
 
 /** What of a session the dialog shows, and the backend holds a session to. */
 type Shown = "protocol" | "hostname" | "port" | "username" | "legacy" | "jumpHost";
 
 /**
- * What the dialog shows of a session as it is now, as the backend will hold
- * the session to it once the user has saved.
+ * What the dialog shows of a session as it is now, with what is assigned to
+ * it, as the backend will hold the session to it once the user has saved.
  */
-function beforeOf(s: Session, asJumpHost: boolean): Before {
+function beforeOf(s: Session, asJumpHost: boolean, assigned: Assigned): Before {
   return {
     protocol: asJumpHost ? null : s.protocol,
     hostname: s.hostname,
@@ -56,6 +60,28 @@ function beforeOf(s: Session, asJumpHost: boolean): Before {
     username: asJumpHost ? null : s.username,
     legacy_algorithms: asJumpHost ? null : s.legacy_algorithms,
     jump_host_id: s.jump_host_id,
+    credential_profile_id: assigned.profiles[s.id] || null,
+    login_sequence_id: asJumpHost ? null : assigned.loginSequence || null,
+  };
+}
+
+/**
+ * Whether what is assigned to a session now is not what the user confirmed
+ * with it: its credential profile, where the dialog shows one, and of the
+ * session the dialog is for, its login sequence. As the backend holds a
+ * connect to it (`SessionPin::changes` in `login_pins.rs`); a profile counts
+ * for SSH only.
+ */
+function assignedChangedSince(
+  before: Before,
+  s: Session,
+  asJumpHost: boolean,
+  assigned: Assigned,
+  isSsh: boolean,
+): { profile: boolean; sequence: boolean } {
+  return {
+    profile: isSsh && before.credential_profile_id !== (assigned.profiles[s.id] || null),
+    sequence: !asJumpHost && before.login_sequence_id !== (assigned.loginSequence || null),
   };
 }
 
@@ -116,14 +142,18 @@ const stay = (): void => {};
  * them can hold more, and would push the rest of the dialog out of sight.
  * Whatever is not Telnet is shown as the backend connects to it, as SSH.
  *
- * Saving also confirms what the dialog shows. The owner can change what the
- * session names afterwards, so the backend uses what the user assigned only
- * for what the user confirmed (`login_pins.rs`): a save tells it what was
- * shown, before anything is assigned, and it refuses if the session is not
- * that any more. Where the user has assigned something and the session
- * names something else than they confirmed, or was never confirmed, the
- * dialog says so. What has changed is marked, and what was confirmed before
- * is crossed out under what the session names now.
+ * Saving also confirms what the dialog shows, with what is assigned. The
+ * owner can change what the session names afterwards, and a mapping can be
+ * written in other ways than this dialog, so the backend uses what the user
+ * assigned only for what the user confirmed, and only where it is what they
+ * confirmed with it (`login_pins.rs`). A save writes what was picked and
+ * then tells the backend what was shown, sessions and picks, and the
+ * backend refuses if either is not that any more: nothing written is used
+ * before that. Where the user has assigned something and the session names
+ * something else than they confirmed, or what is assigned is not what they
+ * confirmed, or nothing was confirmed, the dialog says so. What has changed
+ * is marked, and what the session named before is crossed out under what it
+ * names now.
  *
  * The session and its chain are taken as they are when the dialog opens.
  * Nothing can be picked or saved before what is assigned has been read, so
@@ -237,29 +267,9 @@ export function SessionLoginDialog({
     // writes only the rest.
     const done: Assigned = { profiles: { ...saved.profiles }, loginSequence: saved.loginSequence };
     const save = async (): Promise<void> => {
-      // First what the user saw, so that nothing is assigned to a session
-      // that has been changed since. Nothing is confirmed where nothing is
-      // assigned: clearing an assignment needs no look at the session.
-      if (Object.values(picked.profiles).some(Boolean) || picked.loginSequence) {
-        const shown = [target, ...chain.hops];
-        await invoke("session_login_confirm", {
-          sessions: shown.map((s) => ({
-            id: s.id,
-            protocol: s.protocol,
-            hostname: s.hostname,
-            port: s.port,
-            username: s.username,
-            legacy_algorithms: s.legacy_algorithms,
-            jump_host_id: s.jump_host_id,
-          })),
-        });
-        // It is confirmed from here on, also if assigning then fails.
-        const now: Record<string, Before | undefined> = {};
-        shown.forEach((s, i) => {
-          now[s.id] = beforeOf(s, i > 0);
-        });
-        setConfirmed(now);
-      }
+      // What was picked first. The backend uses none of it for a session
+      // that is not the user's own until it is confirmed below, with the
+      // picks, and refuses then where a session is no longer what was shown.
       for (const [sessionId, profileId] of Object.entries(picked.profiles)) {
         if (profileId === done.profiles[sessionId]) continue;
         await invoke("set_session_credential", {
@@ -274,6 +284,31 @@ export function SessionLoginDialog({
           loginSequenceId: picked.loginSequence || null,
         });
         done.loginSequence = picked.loginSequence;
+      }
+      // Then what the user saw, and what they picked. Nothing is confirmed
+      // where nothing is assigned: clearing an assignment needs no look at
+      // the session, and nothing is used then.
+      if (Object.values(picked.profiles).some(Boolean) || picked.loginSequence) {
+        const shown = [target, ...chain.hops];
+        await invoke("session_login_confirm", {
+          sessions: shown.map((s, i) => ({
+            id: s.id,
+            protocol: s.protocol,
+            hostname: s.hostname,
+            port: s.port,
+            username: s.username,
+            legacy_algorithms: s.legacy_algorithms,
+            jump_host_id: s.jump_host_id,
+            // The dialog shows no profile for a Telnet session.
+            assigned_profile_id: (isSsh && picked.profiles[s.id]) || null,
+            assigned_login_sequence_id: i === 0 ? picked.loginSequence || null : null,
+          })),
+        });
+        const now: Record<string, Before | undefined> = {};
+        shown.forEach((s, i) => {
+          now[s.id] = beforeOf(s, i > 0, picked);
+        });
+        setConfirmed(now);
       }
     };
     save().then(onClose, (err: unknown) => {
@@ -310,10 +345,21 @@ export function SessionLoginDialog({
   // session to be confirmed as well, also where nothing is assigned to it.
   const isAssigned = (s: Session, i: number): boolean =>
     saved !== null && (Boolean(saved.profiles[s.id]) || (i === 0 && Boolean(saved.loginSequence)));
+  // What is assigned to each session shown differently than the user
+  // confirmed with it.
+  const assignedChanges = shown.map((s, i) => {
+    const before = confirmed[s.id];
+    return before && saved
+      ? assignedChangedSince(before, s, i > 0, saved, isSsh)
+      : { profile: false, sequence: false };
+  });
   const toConfirm = shown.some((s, i) => {
     const used = i === 0 ? shown.some(isAssigned) : isAssigned(s, i);
-    return used && (!confirmed[s.id] || (changes[i]?.size ?? 0) > 0);
+    const assignedChanged = assignedChanges[i]?.profile || assignedChanges[i]?.sequence;
+    return used && (!confirmed[s.id] || (changes[i]?.size ?? 0) > 0 || assignedChanged);
   });
+  const changedLabel = (isChanged: boolean | undefined): string | undefined =>
+    isChanged ? "dialog-label-changed" : undefined;
 
   const given = (isChanged: boolean): string =>
     isChanged ? "dialog-given-value dialog-given-changed" : "dialog-given-value";
@@ -415,7 +461,9 @@ export function SessionLoginDialog({
           )}
           {isSsh && (
             <div className="dialog-field">
-              <label htmlFor="sld-profile">{t("session.credentialProfileLabel")}</label>
+              <label htmlFor="sld-profile" className={changedLabel(assignedChanges[0]?.profile)}>
+                {t("session.credentialProfileLabel")}
+              </label>
               <div className="dialog-row">
                 <div className="dialog-field-grow">
                   <CustomSelect
@@ -444,7 +492,7 @@ export function SessionLoginDialog({
                 <label
                   htmlFor={`sld-hop-${String(i)}`}
                   className={
-                    changes[i]?.has("jumpHost")
+                    changes[i]?.has("jumpHost") || assignedChanges[i + 1]?.profile
                       ? "dialog-quoted-text dialog-label-changed"
                       : "dialog-quoted-text"
                   }
@@ -500,7 +548,9 @@ export function SessionLoginDialog({
             <p className="dialog-info dialog-warning">{t("sessionLogin.jumpHostUnavailable")}</p>
           )}
           <div className="dialog-field">
-            <label htmlFor="sld-loginseq">{t("session.loginSequenceLabel")}</label>
+            <label htmlFor="sld-loginseq" className={changedLabel(assignedChanges[0]?.sequence)}>
+              {t("session.loginSequenceLabel")}
+            </label>
             <div className="dialog-row">
               <div className="dialog-field-grow">
                 <CustomSelect

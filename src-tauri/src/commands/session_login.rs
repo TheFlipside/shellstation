@@ -2,10 +2,11 @@ use serde::{Deserialize, Serialize};
 use tauri::State;
 use uuid::Uuid;
 
+use crate::config::ConfigState;
 use crate::db::models::Session;
 use crate::db::{DbState, PgPoolState};
 use crate::login_pins::{
-    name_for_message, unconfirmable, JumpHostPin, LoginPinState, SessionPin, UsedAs,
+    name_for_message, unconfirmable, Assigned, JumpHostPin, LoginPinState, SessionPin, UsedAs,
 };
 
 use super::MAX_JUMP_HOPS;
@@ -23,6 +24,13 @@ use super::MAX_JUMP_HOPS;
 /// backend sends a session. Of a jump host the dialog shows the host, the
 /// port and, as the next entry, the jump host it goes on to; the rest is
 /// taken as sent and not looked at.
+///
+/// With it is what the dialog showed as assigned to the session: the
+/// credential profile the user picked for it, which the dialog shows for an
+/// SSH session and its jump hosts, and the login sequence, for the session
+/// the dialog is for. They are named apart from the session's own
+/// `credential_profile_id` and `login_sequence_id`, which are what its row
+/// names and count for its owner alone.
 #[derive(Debug, Deserialize)]
 pub struct ShownSession {
     id: String,
@@ -32,6 +40,10 @@ pub struct ShownSession {
     username: String,
     legacy_algorithms: bool,
     jump_host_id: Option<String>,
+    #[serde(default)]
+    assigned_profile_id: Option<String>,
+    #[serde(default)]
+    assigned_login_sequence_id: Option<String>,
 }
 
 /// What was confirmed of a session, for the dialog: of the session it is
@@ -45,6 +57,9 @@ pub struct ConfirmedBefore {
     username: Option<String>,
     legacy_algorithms: Option<bool>,
     jump_host_id: Option<Uuid>,
+    /// What the user had assigned to it then.
+    credential_profile_id: Option<Uuid>,
+    login_sequence_id: Option<Uuid>,
 }
 
 impl From<SessionPin> for ConfirmedBefore {
@@ -56,6 +71,8 @@ impl From<SessionPin> for ConfirmedBefore {
             username: Some(pin.username),
             legacy_algorithms: Some(pin.legacy_algorithms),
             jump_host_id: pin.jump_host_id,
+            credential_profile_id: pin.credential_profile_id,
+            login_sequence_id: pin.login_sequence_id,
         }
     }
 }
@@ -69,6 +86,8 @@ impl From<JumpHostPin> for ConfirmedBefore {
             username: None,
             legacy_algorithms: None,
             jump_host_id: pin.jump_host_id,
+            credential_profile_id: pin.credential_profile_id,
+            login_sequence_id: None,
         }
     }
 }
@@ -120,23 +139,69 @@ fn check_as_shown(shown: &ShownSession, now: &Session, used_as: UsedAs) -> Resul
     Ok(())
 }
 
+const ASSIGNED_SINCE_SHOWN: &str =
+    "What is assigned to a session shown here has been changed since this \
+     dialog was opened, so nothing was confirmed. Close the dialog and open \
+     My Login again to see what is assigned now.";
+
+/// Check that what the user has assigned to a session now, `now`, is what
+/// the dialog showed, and give that back to be confirmed.
+///
+/// The dialog writes what the user picked before it confirms, so the two
+/// are the same unless something else assigned in between. A profile is
+/// compared where the dialog shows one, which it does not for a Telnet
+/// session (`telnet`), and a login sequence for the session the dialog is
+/// for.
+fn check_assigned_as_shown(
+    shown: &ShownSession,
+    now: Assigned,
+    used_as: UsedAs,
+    telnet: bool,
+) -> Result<Assigned, String> {
+    let id = |text: &Option<String>| {
+        text.as_deref()
+            .filter(|s| !s.is_empty())
+            .map(parse_uuid)
+            .transpose()
+    };
+    let profile = id(&shown.assigned_profile_id)?;
+    let sequence = match used_as {
+        UsedAs::Target => id(&shown.assigned_login_sequence_id)?,
+        UsedAs::JumpHost => None,
+    };
+    if !telnet && profile != now.credential_profile_id {
+        return Err(ASSIGNED_SINCE_SHOWN.to_string());
+    }
+    if used_as == UsedAs::Target && sequence != now.login_sequence_id {
+        return Err(ASSIGNED_SINCE_SHOWN.to_string());
+    }
+    Ok(Assigned {
+        credential_profile_id: profile,
+        login_sequence_id: sequence,
+    })
+}
+
 /// Confirm what the dialog showed of a session and its jump hosts, so that
 /// what the user assigns to them is used for it.
 ///
 /// Each session is read again here, and all of them are confirmed or none:
 /// see [`check_as_shown`]. The sessions have to be the chain the dialog
 /// shows: each but the last names the next as its jump host, so that a
-/// session is confirmed as a jump host only where it is one.
+/// session is confirmed as a jump host only where it is one. What is
+/// assigned to them is confirmed with them, and has to be what the dialog
+/// showed: see [`check_assigned_as_shown`].
 #[tauri::command]
 pub async fn session_login_confirm(
     db: State<'_, DbState>,
     pg: State<'_, PgPoolState>,
+    config: State<'_, ConfigState>,
     pins: State<'_, LoginPinState>,
     sessions: Vec<ShownSession>,
 ) -> Result<(), String> {
-    if pg.0.is_none() {
+    let Some(pool) = pg.0.as_ref() else {
         return Err("Sessions are confirmed only in PostgreSQL mode".to_string());
-    }
+    };
+    let ident = super::session_credentials::require_user_ident(&config)?;
     if sessions.is_empty() || sessions.len() > MAX_SHOWN {
         return Err(format!(
             "Between 1 and {MAX_SHOWN} sessions are confirmed at a time"
@@ -163,14 +228,40 @@ pub async fn session_login_confirm(
     if !is_chain(&rows) {
         return Err(CHANGED_SINCE_SHOWN.to_string());
     }
-    let mut rows = rows.into_iter();
+    // As the backend connects: whatever is not Telnet is SSH, and only an
+    // SSH session uses a profile and goes through jump hosts.
+    let telnet = rows.first().is_some_and(|s| s.protocol == "telnet");
+    let mut assigned = Vec::with_capacity(rows.len());
+    for (i, (shown, row)) in sessions.iter().zip(&rows).enumerate() {
+        let id = row.id.to_string();
+        let now = Assigned {
+            credential_profile_id: if telnet {
+                None
+            } else {
+                super::session_credentials::query_user_credential(pool, &id, &ident).await?
+            },
+            login_sequence_id: if i == 0 {
+                super::session_login_sequences::query_user_login_sequence(pool, &id, &ident).await?
+            } else {
+                None
+            },
+        };
+        let used_as = if i == 0 {
+            UsedAs::Target
+        } else {
+            UsedAs::JumpHost
+        };
+        assigned.push(check_assigned_as_shown(shown, now, used_as, telnet)?);
+    }
+    let mut rows = rows.into_iter().zip(assigned);
     // Not empty, as checked above.
-    let Some(target) = rows.next() else {
+    let Some((target, target_assigned)) = rows.next() else {
         return Err("No session to confirm".to_string());
     };
     pins.confirm(
-        (target.id, SessionPin::of(&target)),
-        rows.map(|hop| (hop.id, JumpHostPin::of(&hop))).collect(),
+        (target.id, SessionPin::of(&target, target_assigned)),
+        rows.map(|(hop, a)| (hop.id, JumpHostPin::of(&hop, a.credential_profile_id)))
+            .collect(),
     )
 }
 
@@ -227,6 +318,8 @@ mod tests {
             username: session.username.clone(),
             legacy_algorithms: session.legacy_algorithms,
             jump_host_id: session.jump_host_id.map(|id| id.to_string()),
+            assigned_profile_id: None,
+            assigned_login_sequence_id: None,
         }
     }
 
@@ -281,6 +374,83 @@ mod tests {
             assert!(stale(UsedAs::Target, change).is_err());
             assert_eq!(stale(UsedAs::JumpHost, change), Ok(()));
         }
+    }
+
+    #[test]
+    fn what_is_assigned_is_confirmed_as_the_dialog_showed_it() {
+        let now = session();
+        let profile = Uuid::new_v4();
+        let sequence = Uuid::new_v4();
+        let mut sent = shown(&now);
+        sent.assigned_profile_id = Some(profile.to_string());
+        sent.assigned_login_sequence_id = Some(sequence.to_string());
+        let both = Assigned {
+            credential_profile_id: Some(profile),
+            login_sequence_id: Some(sequence),
+        };
+        assert_eq!(
+            check_assigned_as_shown(&sent, both, UsedAs::Target, false),
+            Ok(both)
+        );
+        // Something else assigned in between: another profile, another
+        // sequence, or none.
+        for now in [
+            Assigned {
+                credential_profile_id: Some(Uuid::new_v4()),
+                ..both
+            },
+            Assigned {
+                login_sequence_id: Some(Uuid::new_v4()),
+                ..both
+            },
+            Assigned {
+                credential_profile_id: None,
+                ..both
+            },
+            Assigned::NONE,
+        ] {
+            let error = check_assigned_as_shown(&sent, now, UsedAs::Target, false).unwrap_err();
+            assert!(error.contains("nothing was confirmed"), "{error}");
+        }
+        // Of a jump host only the profile counts, and nothing is confirmed
+        // of a sequence the dialog does not show for one.
+        let only_profile = Assigned {
+            credential_profile_id: Some(profile),
+            login_sequence_id: None,
+        };
+        assert_eq!(
+            check_assigned_as_shown(&sent, only_profile, UsedAs::JumpHost, false),
+            Ok(only_profile)
+        );
+        // The dialog shows no profile for a Telnet session, so one that is
+        // there is not held against it, and none is confirmed.
+        let mut telnet = shown(&now);
+        telnet.assigned_login_sequence_id = Some(sequence.to_string());
+        let there = Assigned {
+            credential_profile_id: Some(profile),
+            login_sequence_id: Some(sequence),
+        };
+        assert_eq!(
+            check_assigned_as_shown(&telnet, there, UsedAs::Target, true),
+            Ok(Assigned {
+                credential_profile_id: None,
+                login_sequence_id: Some(sequence),
+            })
+        );
+        // An empty pick is none.
+        let mut empty = shown(&now);
+        empty.assigned_profile_id = Some(String::new());
+        assert_eq!(
+            check_assigned_as_shown(&empty, Assigned::NONE, UsedAs::Target, false),
+            Ok(Assigned::NONE)
+        );
+        let mut odd = shown(&now);
+        odd.assigned_profile_id = Some("no-uuid".to_string());
+        assert!(
+            check_assigned_as_shown(&odd, Assigned::NONE, UsedAs::Target, false)
+                .unwrap_err()
+                .starts_with("Invalid UUID")
+        );
     }
 
     #[test]
@@ -346,7 +516,9 @@ mod tests {
     #[test]
     fn what_was_confirmed_is_sent_with_what_a_jump_host_is_not_held_to_left_out() {
         let now = session();
-        let of_session = serde_json::to_value(ConfirmedBefore::from(SessionPin::of(&now))).unwrap();
+        let of_session =
+            serde_json::to_value(ConfirmedBefore::from(SessionPin::of(&now, Assigned::NONE)))
+                .unwrap();
         assert_eq!(
             of_session,
             serde_json::json!({
@@ -356,10 +528,12 @@ mod tests {
                 "username": "admin",
                 "legacy_algorithms": false,
                 "jump_host_id": now.jump_host_id,
+                "credential_profile_id": null,
+                "login_sequence_id": null,
             })
         );
         let of_jump_host =
-            serde_json::to_value(ConfirmedBefore::from(JumpHostPin::of(&now))).unwrap();
+            serde_json::to_value(ConfirmedBefore::from(JumpHostPin::of(&now, None))).unwrap();
         assert_eq!(
             of_jump_host,
             serde_json::json!({
@@ -369,6 +543,8 @@ mod tests {
                 "username": null,
                 "legacy_algorithms": null,
                 "jump_host_id": now.jump_host_id,
+                "credential_profile_id": null,
+                "login_sequence_id": null,
             })
         );
     }

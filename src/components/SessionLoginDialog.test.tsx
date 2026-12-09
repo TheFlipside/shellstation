@@ -65,7 +65,8 @@ type Args = Record<string, string | null>;
 /**
  * What was confirmed of a session, as the backend answers: all of it for the
  * session a dialog is for, and for a jump host the host, the port and the
- * jump host it goes on to, with the rest `null`.
+ * jump host it goes on to, with the rest `null`; with what was assigned to
+ * it then.
  */
 interface Pin {
   protocol: string | null;
@@ -74,10 +75,18 @@ interface Pin {
   username: string | null;
   legacy_algorithms: boolean | null;
   jump_host_id: string | null;
+  credential_profile_id: string | null;
+  login_sequence_id: string | null;
+}
+
+/** What is assigned to a session, as a test gives it. */
+interface Picks {
+  profile?: string;
+  sequence?: string;
 }
 
 /** What is confirmed of a session as the one a dialog is for. */
-function pinOf(s: Session): Pin {
+function pinOf(s: Session, picks: Picks = {}): Pin {
   return {
     protocol: s.protocol,
     hostname: s.hostname,
@@ -85,17 +94,47 @@ function pinOf(s: Session): Pin {
     username: s.username,
     legacy_algorithms: s.legacy_algorithms,
     jump_host_id: s.jump_host_id,
+    credential_profile_id: picks.profile ?? null,
+    login_sequence_id: picks.sequence ?? null,
   };
 }
 
 /** What the dialog sends of a session when it confirms it. */
-function shownOf(s: Session): { id: string } & Pin {
-  return { id: s.id, ...pinOf(s) };
+interface Shown {
+  id: string;
+  protocol: string;
+  hostname: string;
+  port: number;
+  username: string;
+  legacy_algorithms: boolean;
+  jump_host_id: string | null;
+  assigned_profile_id: string | null;
+  assigned_login_sequence_id: string | null;
 }
 
-/** What is confirmed of a session as a jump host. */
-function hopPinOf(s: Session): Pin {
-  return { ...pinOf(s), protocol: null, username: null, legacy_algorithms: null };
+function shownOf(s: Session, picks: Picks = {}): Shown {
+  return {
+    id: s.id,
+    protocol: s.protocol,
+    hostname: s.hostname,
+    port: s.port,
+    username: s.username,
+    legacy_algorithms: s.legacy_algorithms,
+    jump_host_id: s.jump_host_id,
+    assigned_profile_id: picks.profile ?? null,
+    assigned_login_sequence_id: picks.sequence ?? null,
+  };
+}
+
+/** What is confirmed of a session as a jump host, with its profile. */
+function hopPinOf(s: Session, profile: string | null = null): Pin {
+  return {
+    ...pinOf(s),
+    protocol: null,
+    username: null,
+    legacy_algorithms: null,
+    credential_profile_id: profile,
+  };
 }
 
 /**
@@ -117,9 +156,27 @@ function backend(
     }
     if (cmd === "session_login_confirm") {
       // The first as the session the dialog is for, the others as jump hosts.
-      (args as { sessions: ({ id: string } & Pin)[] }).sessions.forEach(({ id, ...pin }, i) => {
-        pins[id] =
-          i === 0 ? pin : { ...pin, protocol: null, username: null, legacy_algorithms: null };
+      (args as { sessions: Shown[] }).sessions.forEach((shown, i) => {
+        const pin: Pin = {
+          protocol: shown.protocol,
+          hostname: shown.hostname,
+          port: shown.port,
+          username: shown.username,
+          legacy_algorithms: shown.legacy_algorithms,
+          jump_host_id: shown.jump_host_id,
+          credential_profile_id: shown.assigned_profile_id,
+          login_sequence_id: shown.assigned_login_sequence_id,
+        };
+        pins[shown.id] =
+          i === 0
+            ? pin
+            : {
+                ...pin,
+                protocol: null,
+                username: null,
+                legacy_algorithms: null,
+                login_sequence_id: null,
+              };
       });
       return Promise.resolve(null);
     }
@@ -389,11 +446,14 @@ describe("SessionLoginDialog", () => {
       expect(onClose).toHaveBeenCalledTimes(1);
     });
     expect(writes()).toEqual([]);
-    // Saving is also how the user confirms what the session names.
-    expect(confirmations()).toEqual([[shownOf(session())]]);
+    // Saving is also how the user confirms what the session names, with
+    // what is assigned to it.
+    expect(confirmations()).toEqual([
+      [shownOf(session(), { profile: PROFILE_A, sequence: SEQUENCE })],
+    ]);
   });
 
-  it("confirms what it shows before it assigns anything", async () => {
+  it("assigns what was picked, and then confirms it with what it shows", async () => {
     backend({});
     const onClose = open(WITH_HOP, [WITH_HOP, BASTION]);
     await waitFor(() => {
@@ -407,11 +467,12 @@ describe("SessionLoginDialog", () => {
       expect(onClose).toHaveBeenCalledTimes(1);
     });
     expect(commands()).toEqual([
+      "set_session_credential",
+      "set_session_credential",
       "session_login_confirm",
-      "set_session_credential",
-      "set_session_credential",
     ]);
-    // The session and its jump host, each as the dialog showed it.
+    // The session and its jump host, each as the dialog showed it, with
+    // what was picked for it.
     expect(confirmations()).toEqual([
       [
         {
@@ -422,6 +483,8 @@ describe("SessionLoginDialog", () => {
           username: "",
           legacy_algorithms: false,
           jump_host_id: HOP,
+          assigned_profile_id: PROFILE_A,
+          assigned_login_sequence_id: null,
         },
         // The jump host is sent whole; the backend takes what a jump host is
         // held to.
@@ -433,13 +496,17 @@ describe("SessionLoginDialog", () => {
           username: "",
           legacy_algorithms: false,
           jump_host_id: null,
+          assigned_profile_id: PROFILE_B,
+          assigned_login_sequence_id: null,
         },
       ],
     ]);
   });
 
-  it("assigns nothing to a session that is no longer what it showed", async () => {
-    // The backend reads the session again and refuses to confirm it.
+  it("confirms nothing of a session that is no longer what it showed", async () => {
+    // The backend reads the session again and refuses to confirm it. What
+    // was picked is written, and waits to be confirmed: the backend uses
+    // none of it until then.
     const stored: Record<string, string> = {};
     backend(stored, "session_login_confirm");
     const onClose = open(session(), [session()]);
@@ -450,9 +517,9 @@ describe("SessionLoginDialog", () => {
     pick("sld-loginseq", "enable");
     fireEvent.click(saveButton());
     expect(await screen.findByRole("alert")).toHaveTextContent("session_login_confirm failed");
-    expect(writes()).toEqual([]);
-    expect(stored).toEqual({});
+    expect(stored).toEqual({ [`profile:${TARGET}`]: PROFILE_A, [`sequence:${TARGET}`]: SEQUENCE });
     expect(onClose).not.toHaveBeenCalled();
+    expect(notice()).toHaveTextContent("sessionLogin.notConfirmed");
   });
 
   it("says so where something assigned waits to be confirmed", async () => {
@@ -545,9 +612,9 @@ describe("SessionLoginDialog", () => {
     expect(document.getElementById("sld-was-jump-0")?.textContent).toBe(HOP);
   });
 
-  it("no longer says that something waits once a save has confirmed it", async () => {
-    // Confirming works and assigning then fails: what is assigned by now is
-    // confirmed, so the notice is gone while the error shows.
+  it("still says that something waits where a write fails before it is confirmed", async () => {
+    // Assigning fails, so nothing is confirmed: the notice stays while the
+    // error shows.
     const stored: Record<string, string> = { [`profile:${TARGET}`]: PROFILE_A };
     backend(stored, "set_session_login_sequence");
     const onClose = open(session(), [session()]);
@@ -559,16 +626,20 @@ describe("SessionLoginDialog", () => {
     fireEvent.click(saveButton());
     expect(await screen.findByRole("alert")).toHaveTextContent("set_session_login_sequence failed");
     expect(onClose).not.toHaveBeenCalled();
-    expect(notice()).toBeNull();
+    expect(notice()).toHaveTextContent("sessionLogin.notConfirmed");
+    expect(confirmations()).toEqual([]);
   });
 
   it("says nothing where the session names what was confirmed", async () => {
     backend({ [`profile:${TARGET}`]: PROFILE_A, [`profile:${HOP}`]: PROFILE_B }, undefined, {
-      [TARGET]: pinOf(WITH_HOP),
+      [TARGET]: pinOf(WITH_HOP, { profile: PROFILE_A }),
       // Of a jump host only its host, its port and where it goes on are
       // confirmed: its own protocol, user name and switch are not what it is
       // connected to with.
-      [HOP]: hopPinOf({ ...BASTION, protocol: "telnet", username: "x", legacy_algorithms: true }),
+      [HOP]: hopPinOf(
+        { ...BASTION, protocol: "telnet", username: "x", legacy_algorithms: true },
+        PROFILE_B,
+      ),
     });
     open(WITH_HOP, [WITH_HOP, BASTION]);
     await waitFor(() => {
@@ -585,9 +656,11 @@ describe("SessionLoginDialog", () => {
     ["the switch for legacy algorithms", { legacy_algorithms: true }],
     ["the protocol", { protocol: "telnet" }],
     ["the jump host", { jump_host_id: HOP }],
+    ["the credential profile", { credential_profile_id: PROFILE_A }],
+    ["the login sequence", { login_sequence_id: null }],
   ])("asks again where %s is another than was confirmed", async (_what, change) => {
     backend({ [`sequence:${TARGET}`]: SEQUENCE }, undefined, {
-      [TARGET]: { ...pinOf(session()), ...change },
+      [TARGET]: { ...pinOf(session(), { sequence: SEQUENCE }), ...change },
     });
     open(session(), [session()]);
     await waitFor(() => {
@@ -601,7 +674,9 @@ describe("SessionLoginDialog", () => {
     // host is used with the session's switch for legacy algorithms, so the
     // session waits to be confirmed as well: here the jump host is confirmed
     // and the session never was.
-    backend({ [`profile:${HOP}`]: PROFILE_B }, undefined, { [HOP]: hopPinOf(BASTION) });
+    backend({ [`profile:${HOP}`]: PROFILE_B }, undefined, {
+      [HOP]: hopPinOf(BASTION, PROFILE_B),
+    });
     open(WITH_HOP, [WITH_HOP, BASTION]);
     await waitFor(() => {
       expect(saveButton()).toBeEnabled();
@@ -611,8 +686,12 @@ describe("SessionLoginDialog", () => {
 
   it.each([
     ["was never confirmed", {}],
-    ["names another host", { [HOP]: hopPinOf({ ...BASTION, hostname: "old.example" }) }],
-    ["goes on to another jump host", { [HOP]: hopPinOf({ ...BASTION, jump_host_id: TARGET }) }],
+    ["names another host", { [HOP]: hopPinOf({ ...BASTION, hostname: "old.example" }, PROFILE_B) }],
+    [
+      "goes on to another jump host",
+      { [HOP]: hopPinOf({ ...BASTION, jump_host_id: TARGET }, PROFILE_B) },
+    ],
+    ["was confirmed with another profile", { [HOP]: hopPinOf(BASTION, PROFILE_A) }],
   ])("asks where a jump host with a profile %s", async (_what, hopPins) => {
     backend({ [`profile:${HOP}`]: PROFILE_B }, undefined, {
       [TARGET]: pinOf(WITH_HOP),
@@ -628,7 +707,7 @@ describe("SessionLoginDialog", () => {
   it("says nothing where the session and its jump host with a profile are confirmed", async () => {
     backend({ [`profile:${HOP}`]: PROFILE_B }, undefined, {
       [TARGET]: pinOf(WITH_HOP),
-      [HOP]: hopPinOf(BASTION),
+      [HOP]: hopPinOf(BASTION, PROFILE_B),
     });
     open(WITH_HOP, [WITH_HOP, BASTION]);
     await waitFor(() => {
@@ -653,9 +732,9 @@ describe("SessionLoginDialog", () => {
       },
       undefined,
       {
-        [TARGET]: pinOf(WITH_HOP),
-        [HOP]: hopPinOf({ ...near, jump_host_id: GONE }),
-        [FAR]: hopPinOf({ ...far, port: 2022 }),
+        [TARGET]: pinOf(WITH_HOP, { profile: PROFILE_A }),
+        [HOP]: hopPinOf({ ...near, jump_host_id: GONE }, PROFILE_B),
+        [FAR]: hopPinOf({ ...far, port: 2022 }, PROFILE_B),
         [GONE]: hopPinOf(session({ hostname: "gone.example", port: 22 })),
       },
     );
@@ -683,7 +762,7 @@ describe("SessionLoginDialog", () => {
     expect(document.getElementById("sld-was-jump-2")).toBeNull();
   });
 
-  it("no longer says that a jump host waits once a save has confirmed it", async () => {
+  it("still says that a jump host waits where a write fails before it is confirmed", async () => {
     const stored: Record<string, string> = { [`profile:${HOP}`]: PROFILE_B };
     backend(stored, "set_session_login_sequence");
     const onClose = open(WITH_HOP, [WITH_HOP, BASTION]);
@@ -695,14 +774,50 @@ describe("SessionLoginDialog", () => {
     fireEvent.click(saveButton());
     expect(await screen.findByRole("alert")).toHaveTextContent("set_session_login_sequence failed");
     expect(onClose).not.toHaveBeenCalled();
-    expect(notice()).toBeNull();
+    expect(notice()).toHaveTextContent("sessionLogin.notConfirmed");
     expect(screen.getByRole("dialog").querySelector("del")).toBeNull();
+  });
+
+  it("marks a profile or sequence that is not what was confirmed with the session", async () => {
+    // Assigned in another way than this dialog since: another profile to
+    // the session, none to its jump host, and another sequence.
+    backend({ [`profile:${TARGET}`]: PROFILE_B, [`sequence:${TARGET}`]: SEQUENCE }, undefined, {
+      [TARGET]: pinOf(WITH_HOP, { profile: PROFILE_A }),
+      [HOP]: hopPinOf(BASTION, PROFILE_B),
+    });
+    open(WITH_HOP, [WITH_HOP, BASTION]);
+    await waitFor(() => {
+      expect(saveButton()).toBeEnabled();
+    });
+    expect(notice()).toHaveTextContent("sessionLogin.notConfirmed");
+    const label = (id: string): Element | null => document.querySelector(`label[for="${id}"]`);
+    expect(label("sld-profile")).toHaveClass("dialog-label-changed");
+    expect(label("sld-hop-0")).toHaveClass("dialog-label-changed");
+    expect(label("sld-loginseq")).toHaveClass("dialog-label-changed");
+    // What the session names is as it was confirmed.
+    expect(screen.getByRole("dialog").querySelector("del")).toBeNull();
+  });
+
+  it("marks nothing where what is assigned is what was confirmed", async () => {
+    backend({ [`profile:${TARGET}`]: PROFILE_A, [`sequence:${TARGET}`]: SEQUENCE }, undefined, {
+      [TARGET]: pinOf(session(), { profile: PROFILE_A, sequence: SEQUENCE }),
+    });
+    open(session(), [session()]);
+    await waitFor(() => {
+      expect(saveButton()).toBeEnabled();
+    });
+    expect(notice()).toBeNull();
+    expect(document.querySelector(".dialog-label-changed")).toBeNull();
   });
 
   it("does not ask again for the switch or the jump host of a Telnet session", async () => {
     const telnet = session({ protocol: "telnet" });
     backend({ [`sequence:${TARGET}`]: SEQUENCE }, undefined, {
-      [TARGET]: { ...pinOf(telnet), legacy_algorithms: true, jump_host_id: HOP },
+      [TARGET]: {
+        ...pinOf(telnet, { sequence: SEQUENCE }),
+        legacy_algorithms: true,
+        jump_host_id: HOP,
+      },
     });
     open(telnet, [telnet]);
     await waitFor(() => {
@@ -843,18 +958,18 @@ describe("SessionLoginDialog", () => {
     expect(document.getElementById("sld-profile")).toBeDisabled();
     expect(document.getElementById("sld-loginseq")).toBeDisabled();
     // Escape is taken and leaves the dialog open; a second submit starts
-    // nothing more. The save is at its first step, which confirms.
+    // nothing more. The save is at its first step, which writes.
     fireEvent.keyDown(document, { key: "Escape" });
     fireEvent.submit(form());
     expect(onClose).not.toHaveBeenCalled();
-    expect(confirmations()).toHaveLength(1);
-    expect(writes()).toHaveLength(0);
+    expect(writes()).toHaveLength(1);
+    expect(confirmations()).toHaveLength(0);
     write.resolve(null);
     await waitFor(() => {
       expect(onClose).toHaveBeenCalledTimes(1);
     });
-    expect(confirmations()).toHaveLength(1);
     expect(writes()).toHaveLength(1);
+    expect(confirmations()).toHaveLength(1);
   });
 
   it("closes on Escape while nothing is being saved", async () => {

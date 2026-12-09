@@ -26,6 +26,13 @@
 //! not been shown must not count as confirmed when the same session is
 //! later connected to by itself.
 //!
+//! What the user assigned is part of what is confirmed: the credential
+//! profile of each session shown and the login sequence of the session the
+//! dialog is for. A mapping can get to a session in other ways than the
+//! dialog, by a statement of the user's own or by the claim of one from
+//! before mappings had an owner, which anyone could rewrite then; a connect
+//! uses one only where it is the one the user saved in the dialog.
+//!
 //! What is confirmed is kept in a file of the user's own, in the app's
 //! config directory, and not in the shared database: what one user has
 //! confirmed is nothing another role could write there, whatever its
@@ -59,6 +66,31 @@ pub struct SessionPin {
     pub username: String,
     pub legacy_algorithms: bool,
     pub jump_host_id: Option<Uuid>,
+    /// The credential profile the user assigned to it, or none. Not looked
+    /// at for a Telnet session, which uses none.
+    pub credential_profile_id: Option<Uuid>,
+    /// The login sequence the user assigned to it, or none.
+    pub login_sequence_id: Option<Uuid>,
+}
+
+/// What the user has assigned to a session, as a connect is about to use
+/// it, or as the dialog showed it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Assigned {
+    /// The credential profile the user assigned, or none.
+    pub credential_profile_id: Option<Uuid>,
+    /// The login sequence the user assigned, or none; always none for a
+    /// session used as a jump host, which runs none.
+    pub login_sequence_id: Option<Uuid>,
+}
+
+#[cfg(test)]
+impl Assigned {
+    /// Nothing assigned.
+    pub const NONE: Self = Self {
+        credential_profile_id: None,
+        login_sequence_id: None,
+    };
 }
 
 /// What a session named when the user confirmed it as a jump host: its
@@ -73,12 +105,15 @@ pub struct JumpHostPin {
     pub hostname: String,
     pub port: i32,
     pub jump_host_id: Option<Uuid>,
+    /// The credential profile the user assigned to it, or none. A jump host
+    /// is not connected to without one, and runs no login sequence.
+    pub credential_profile_id: Option<Uuid>,
 }
 
 impl SessionPin {
-    /// What `session` names now.
+    /// What `session` names now, with what the user assigned to it.
     #[must_use]
-    pub fn of(session: &Session) -> Self {
+    pub fn of(session: &Session, assigned: Assigned) -> Self {
         Self {
             protocol: session.protocol.clone(),
             hostname: session.hostname.clone(),
@@ -86,6 +121,8 @@ impl SessionPin {
             username: session.username.clone(),
             legacy_algorithms: session.legacy_algorithms,
             jump_host_id: session.jump_host_id,
+            credential_profile_id: assigned.credential_profile_id,
+            login_sequence_id: assigned.login_sequence_id,
         }
     }
 
@@ -98,11 +135,13 @@ impl SessionPin {
             hostname: self.hostname.clone(),
             port: self.port,
             jump_host_id: self.jump_host_id,
+            credential_profile_id: self.credential_profile_id,
         }
     }
 
-    /// What `session` names differently now, in words for a message.
-    fn changes(&self, session: &Session) -> Vec<String> {
+    /// What `session` names differently now, and what the user has assigned
+    /// to it differently, in words for a message.
+    fn changes(&self, session: &Session, assigned: Assigned) -> Vec<String> {
         let mut changes = Vec::new();
         if self.protocol != session.protocol {
             changes.push(format!(
@@ -111,13 +150,15 @@ impl SessionPin {
                 ascii_for_message(&session.protocol)
             ));
         }
-        // Telnet has no algorithms to negotiate and goes through no jump
-        // host, so there neither the switch nor the jump host is anything a
-        // connection goes by.
+        // Telnet has no algorithms to negotiate, goes through no jump host
+        // and uses no credential profile, so there neither the switch, the
+        // jump host nor the profile is anything a connection goes by.
         let telnet = self.protocol == "telnet" && session.protocol == "telnet";
-        let mut named = self.as_jump_host().changes(session);
+        let mut named = self
+            .as_jump_host()
+            .changes(session, assigned.credential_profile_id);
         if telnet {
-            named.retain(|change| change != JUMP_HOST_CHANGED);
+            named.retain(|change| change != JUMP_HOST_CHANGED && change != PROFILE_CHANGED);
         }
         changes.extend(named);
         if self.username != session.username {
@@ -134,18 +175,27 @@ impl SessionPin {
                 on_off(session.legacy_algorithms)
             ));
         }
+        if self.login_sequence_id != assigned.login_sequence_id {
+            changes.push(SEQUENCE_CHANGED.to_string());
+        }
         changes
     }
 }
 
 impl JumpHostPin {
-    /// What `session` names now, as a jump host.
+    /// What `session` names now, as a jump host, with the credential profile
+    /// the user assigned to it.
     #[must_use]
-    pub fn of(session: &Session) -> Self {
-        SessionPin::of(session).as_jump_host()
+    pub fn of(session: &Session, credential_profile_id: Option<Uuid>) -> Self {
+        Self {
+            hostname: session.hostname.clone(),
+            port: session.port,
+            jump_host_id: session.jump_host_id,
+            credential_profile_id,
+        }
     }
 
-    fn changes(&self, session: &Session) -> Vec<String> {
+    fn changes(&self, session: &Session, credential_profile_id: Option<Uuid>) -> Vec<String> {
         let mut changes = Vec::new();
         if self.hostname != session.hostname {
             changes.push(format!(
@@ -160,12 +210,18 @@ impl JumpHostPin {
         if self.jump_host_id != session.jump_host_id {
             changes.push(JUMP_HOST_CHANGED.to_string());
         }
+        if self.credential_profile_id != credential_profile_id {
+            changes.push(PROFILE_CHANGED.to_string());
+        }
         changes
     }
 }
 
 /// How a message names a change of the jump host a session goes on to.
 const JUMP_HOST_CHANGED: &str = "jump host";
+/// How a message names a change of what the user assigned.
+const PROFILE_CHANGED: &str = "the credential profile you assigned";
+const SEQUENCE_CHANGED: &str = "the login sequence you assigned";
 
 fn on_off(on: bool) -> &'static str {
     if on {
@@ -300,7 +356,9 @@ impl Confirmed {
 /// Why a connect does not use what the user assigned to `session`, or `None`
 /// where the session names what the user confirmed.
 ///
-/// `confirmed` is what the user confirmed of the session. `role_known` is
+/// `confirmed` is what the user confirmed of the session, and `assigned` what
+/// the user has assigned to it now, as the connect would use it; of a jump
+/// host only the credential profile counts. `role_known` is
 /// whether the app knows which database role it connected as: without that
 /// it takes no session for the user's own, and the dialog that confirms one
 /// is not offered, so the message says what helps then.
@@ -313,6 +371,7 @@ pub fn refusal(
     confirmed: &Confirmed,
     session: &Session,
     used_as: UsedAs,
+    assigned: Assigned,
     role_known: bool,
 ) -> Option<String> {
     let what = match used_as {
@@ -336,13 +395,20 @@ pub fn refusal(
         ));
     }
     let changes = match used_as {
-        UsedAs::Target => confirmed.target.as_ref().map(|pin| pin.changes(session)),
+        UsedAs::Target => confirmed
+            .target
+            .as_ref()
+            .map(|pin| pin.changes(session, assigned)),
         UsedAs::JumpHost => {
-            let as_one = confirmed.jump_host.as_ref().map(|pin| pin.changes(session));
+            let profile = assigned.credential_profile_id;
+            let as_one = confirmed
+                .jump_host
+                .as_ref()
+                .map(|pin| pin.changes(session, profile));
             let as_target = confirmed
                 .target
                 .as_ref()
-                .map(|pin| pin.as_jump_host().changes(session));
+                .map(|pin| pin.as_jump_host().changes(session, profile));
             match (as_one, as_target) {
                 (Some(a), Some(b)) => Some(if b.is_empty() { b } else { a }),
                 (a, b) => a.or(b),
@@ -362,8 +428,8 @@ pub fn refusal(
         return None;
     }
     Some(format!(
-        "{what} \"{name}\" is not your own, and has been changed since you \
-         confirmed what it connects to ({}). Your credential profile and \
+        "{what} \"{name}\" is not your own, and it or what you assigned to \
+         it has been changed since you confirmed what it connects to ({}). Your credential profile and \
          login sequence are not used for it until you have confirmed it \
          again: open My Login from the context menu of the session you are \
          connecting to, check what it shows, and save.",
@@ -439,14 +505,32 @@ fn ascii_for_message(text: &str) -> String {
 }
 
 /// The file the pins are kept in, as it is written.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct PinFile {
+    /// Which form the file has: [`PIN_FORMAT`]. A file of an earlier
+    /// version has none, and holds no assignments, so it counts as nothing
+    /// confirmed.
+    format: u32,
     /// What was confirmed of a session as the one connected to.
     #[serde(default)]
     sessions: HashMap<Uuid, SessionPin>,
     /// What was confirmed of a session as a jump host.
     #[serde(default)]
     jump_hosts: HashMap<Uuid, JumpHostPin>,
+}
+
+/// The form of the file this version writes: 2 since the pins hold what the
+/// user assigned.
+const PIN_FORMAT: u32 = 2;
+
+impl Default for PinFile {
+    fn default() -> Self {
+        Self {
+            format: PIN_FORMAT,
+            sessions: HashMap::new(),
+            jump_hosts: HashMap::new(),
+        }
+    }
 }
 
 impl PinFile {
@@ -458,7 +542,7 @@ impl PinFile {
     }
 }
 
-/// The largest pin file that is read. A pin is some 200 bytes, so this is
+/// The largest pin file that is read. A pin is some 300 bytes, so this is
 /// room for tens of thousands; a file beyond it is not one the app wrote.
 const MAX_PIN_FILE_BYTES: u64 = 16 * 1024 * 1024;
 
@@ -514,11 +598,19 @@ impl LoginPinState {
         let parsed = if contents.len() as u64 > MAX_PIN_FILE_BYTES {
             Err("it is too large".to_string())
         } else {
-            serde_json::from_slice::<PinFile>(&contents).map_err(|e| e.to_string())
+            serde_json::from_slice::<PinFile>(&contents)
+                .map_err(|e| e.to_string())
+                .and_then(|file| {
+                    if file.format == PIN_FORMAT {
+                        Ok(file)
+                    } else {
+                        Err(format!("it is of form {}", file.format))
+                    }
+                })
         };
         Read::Pins(parsed.unwrap_or_else(|e| {
             tracing::warn!(
-                "The file of confirmed sessions is not one the app wrote; sessions of other users have to be confirmed again: {e}"
+                "The file of confirmed sessions is not one this version writes; sessions of other users have to be confirmed again: {e}"
             );
             PinFile::default()
         }))
@@ -556,6 +648,7 @@ impl LoginPinState {
         &self,
         session: &Session,
         used_as: UsedAs,
+        assigned: Assigned,
         role_known: bool,
     ) -> Result<(), String> {
         let (confirmed, unread) = self
@@ -569,7 +662,7 @@ impl LoginPinState {
                  login sequence are not used for one. Try again."
             ));
         }
-        match refusal(&confirmed, session, used_as, role_known) {
+        match refusal(&confirmed, session, used_as, assigned, role_known) {
             Some(why) => Err(why),
             None => Ok(()),
         }
@@ -663,7 +756,7 @@ pub(crate) mod tests {
 
     fn as_target(session: &Session) -> Confirmed {
         Confirmed {
-            target: Some(SessionPin::of(session)),
+            target: Some(SessionPin::of(session, Assigned::NONE)),
             jump_host: None,
         }
     }
@@ -671,7 +764,7 @@ pub(crate) mod tests {
     fn as_jump_host(session: &Session) -> Confirmed {
         Confirmed {
             target: None,
-            jump_host: Some(JumpHostPin::of(session)),
+            jump_host: Some(JumpHostPin::of(session, None)),
         }
     }
 
@@ -691,15 +784,33 @@ pub(crate) mod tests {
     #[test]
     fn a_session_that_names_what_was_confirmed_is_not_refused() {
         let s = session("core");
-        assert_eq!(refusal(&as_target(&s), &s, UsedAs::Target, true), None);
-        assert_eq!(refusal(&as_jump_host(&s), &s, UsedAs::JumpHost, true), None);
+        assert_eq!(
+            refusal(&as_target(&s), &s, UsedAs::Target, Assigned::NONE, true),
+            None
+        );
+        assert_eq!(
+            refusal(
+                &as_jump_host(&s),
+                &s,
+                UsedAs::JumpHost,
+                Assigned::NONE,
+                true
+            ),
+            None
+        );
         // What a pin does not hold does not count: the name, the tags.
         let mut renamed = s.clone();
         renamed.name = "edge".to_string();
         renamed.tags = "[\"jumphost\"]".to_string();
         renamed.icon = "server".to_string();
         assert_eq!(
-            refusal(&as_target(&s), &renamed, UsedAs::Target, true),
+            refusal(
+                &as_target(&s),
+                &renamed,
+                UsedAs::Target,
+                Assigned::NONE,
+                true
+            ),
             None
         );
     }
@@ -707,11 +818,25 @@ pub(crate) mod tests {
     #[test]
     fn a_session_that_was_never_confirmed_is_refused() {
         let s = session("core");
-        let why = refusal(&Confirmed::default(), &s, UsedAs::Target, true).unwrap();
+        let why = refusal(
+            &Confirmed::default(),
+            &s,
+            UsedAs::Target,
+            Assigned::NONE,
+            true,
+        )
+        .unwrap();
         assert!(why.starts_with("Session \"core\" is not your own"), "{why}");
         assert!(why.contains("have not confirmed"), "{why}");
         assert!(why.contains("My Login"), "{why}");
-        let why = refusal(&Confirmed::default(), &s, UsedAs::JumpHost, true).unwrap();
+        let why = refusal(
+            &Confirmed::default(),
+            &s,
+            UsedAs::JumpHost,
+            Assigned::NONE,
+            true,
+        )
+        .unwrap();
         assert!(
             why.starts_with("Jump host \"core\" is not your own"),
             "{why}"
@@ -725,7 +850,7 @@ pub(crate) mod tests {
         let changed = |change: fn(&mut Session)| {
             let mut s = s.clone();
             change(&mut s);
-            refusal(&confirmed, &s, UsedAs::Target, true)
+            refusal(&confirmed, &s, UsedAs::Target, Assigned::NONE, true)
         };
         let why = changed(|s| s.hostname = "elsewhere.example".to_string()).unwrap();
         assert!(
@@ -763,7 +888,7 @@ pub(crate) mod tests {
         // looked up and connected to from the user's own machine.
         let mut via = s.clone();
         via.jump_host_id = Some(Uuid::new_v4());
-        assert!(refusal(&as_target(&via), &s, UsedAs::Target, true).is_some());
+        assert!(refusal(&as_target(&via), &s, UsedAs::Target, Assigned::NONE, true).is_some());
     }
 
     #[test]
@@ -773,10 +898,13 @@ pub(crate) mod tests {
         let confirmed = as_target(&telnet);
         let mut switched = telnet.clone();
         switched.legacy_algorithms = true;
-        assert_eq!(refusal(&confirmed, &switched, UsedAs::Target, true), None);
+        assert_eq!(
+            refusal(&confirmed, &switched, UsedAs::Target, Assigned::NONE, true),
+            None
+        );
         // But not where the protocol changes with it.
         switched.protocol = "ssh".to_string();
-        let why = refusal(&confirmed, &switched, UsedAs::Target, true).unwrap();
+        let why = refusal(&confirmed, &switched, UsedAs::Target, Assigned::NONE, true).unwrap();
         assert!(why.contains("protocol telnet → ssh"), "{why}");
         assert!(why.contains("legacy algorithms off → on"), "{why}");
     }
@@ -788,10 +916,13 @@ pub(crate) mod tests {
         let confirmed = as_target(&telnet);
         let mut via = telnet.clone();
         via.jump_host_id = Some(Uuid::new_v4());
-        assert_eq!(refusal(&confirmed, &via, UsedAs::Target, true), None);
+        assert_eq!(
+            refusal(&confirmed, &via, UsedAs::Target, Assigned::NONE, true),
+            None
+        );
         // An SSH session is, and so is one that becomes one.
         via.protocol = "ssh".to_string();
-        let why = refusal(&confirmed, &via, UsedAs::Target, true).unwrap();
+        let why = refusal(&confirmed, &via, UsedAs::Target, Assigned::NONE, true).unwrap();
         assert!(why.contains("protocol telnet → ssh, jump host"), "{why}");
     }
 
@@ -802,7 +933,7 @@ pub(crate) mod tests {
         let changed = |change: fn(&mut Session)| {
             let mut s = s.clone();
             change(&mut s);
-            refusal(&confirmed, &s, UsedAs::JumpHost, true)
+            refusal(&confirmed, &s, UsedAs::JumpHost, Assigned::NONE, true)
         };
         assert!(changed(|s| s.hostname = "elsewhere.example".to_string()).is_some());
         assert!(changed(|s| s.port = 2222).is_some());
@@ -824,15 +955,25 @@ pub(crate) mod tests {
         bastion.protocol = "telnet".to_string();
         bastion.legacy_algorithms = true;
         let both = Confirmed {
-            jump_host: Some(JumpHostPin::of(&bastion)),
+            jump_host: Some(JumpHostPin::of(&bastion, None)),
             ..was
         };
-        assert_eq!(refusal(&both, &bastion, UsedAs::JumpHost, true), None);
+        assert_eq!(
+            refusal(&both, &bastion, UsedAs::JumpHost, Assigned::NONE, true),
+            None
+        );
         // Connected to by itself, it is still held to what the user saw of it.
-        let why = refusal(&both, &bastion, UsedAs::Target, true).unwrap();
+        let why = refusal(&both, &bastion, UsedAs::Target, Assigned::NONE, true).unwrap();
         assert!(why.contains("protocol ssh → telnet"), "{why}");
         // And one confirmed as a jump host only was never confirmed as more.
-        let why = refusal(&as_jump_host(&bastion), &bastion, UsedAs::Target, true).unwrap();
+        let why = refusal(
+            &as_jump_host(&bastion),
+            &bastion,
+            UsedAs::Target,
+            Assigned::NONE,
+            true,
+        )
+        .unwrap();
         assert!(why.contains("have not confirmed"), "{why}");
     }
 
@@ -841,26 +982,133 @@ pub(crate) mod tests {
         // Whoever confirmed it as the session connected to has seen its
         // host, its port and where it goes on.
         let s = session("bastion");
-        assert_eq!(refusal(&as_target(&s), &s, UsedAs::JumpHost, true), None);
+        assert_eq!(
+            refusal(&as_target(&s), &s, UsedAs::JumpHost, Assigned::NONE, true),
+            None
+        );
         let mut moved = s.clone();
         moved.hostname = "elsewhere.example".to_string();
-        let why = refusal(&as_target(&s), &moved, UsedAs::JumpHost, true).unwrap();
+        let why = refusal(
+            &as_target(&s),
+            &moved,
+            UsedAs::JumpHost,
+            Assigned::NONE,
+            true,
+        )
+        .unwrap();
         assert!(
             why.contains("host switch.example → elsewhere.example"),
             "{why}"
         );
         // With both, either will do, and the message is of the jump host's.
         let both = Confirmed {
-            target: Some(SessionPin::of(&s)),
-            jump_host: Some(JumpHostPin::of(&moved)),
+            target: Some(SessionPin::of(&s, Assigned::NONE)),
+            jump_host: Some(JumpHostPin::of(&moved, None)),
         };
-        assert_eq!(refusal(&both, &s, UsedAs::JumpHost, true), None);
-        assert_eq!(refusal(&both, &moved, UsedAs::JumpHost, true), None);
+        assert_eq!(
+            refusal(&both, &s, UsedAs::JumpHost, Assigned::NONE, true),
+            None
+        );
+        assert_eq!(
+            refusal(&both, &moved, UsedAs::JumpHost, Assigned::NONE, true),
+            None
+        );
         let mut third = s.clone();
         third.hostname = "third.example".to_string();
-        let why = refusal(&both, &third, UsedAs::JumpHost, true).unwrap();
+        let why = refusal(&both, &third, UsedAs::JumpHost, Assigned::NONE, true).unwrap();
         assert!(
             why.contains("host elsewhere.example → third.example"),
+            "{why}"
+        );
+    }
+
+    #[test]
+    fn what_was_assigned_counts_as_part_of_what_was_confirmed() {
+        let s = session("core");
+        let profile = Uuid::new_v4();
+        let sequence = Uuid::new_v4();
+        let both = Assigned {
+            credential_profile_id: Some(profile),
+            login_sequence_id: Some(sequence),
+        };
+        let confirmed = Confirmed {
+            target: Some(SessionPin::of(&s, both)),
+            jump_host: None,
+        };
+        assert_eq!(refusal(&confirmed, &s, UsedAs::Target, both, true), None);
+        // Another profile, another sequence, or one where none was: each is
+        // refused, and named without saying which it is.
+        for (now, named) in [
+            (
+                Assigned {
+                    credential_profile_id: Some(Uuid::new_v4()),
+                    ..both
+                },
+                "the credential profile you assigned",
+            ),
+            (
+                Assigned {
+                    login_sequence_id: None,
+                    ..both
+                },
+                "the login sequence you assigned",
+            ),
+        ] {
+            let why = refusal(&confirmed, &s, UsedAs::Target, now, true).unwrap();
+            assert!(why.contains(named), "{why}");
+            assert!(
+                why.contains("what you assigned to it has been changed since"),
+                "{why}"
+            );
+            assert!(!why.contains(&profile.to_string()), "{why}");
+        }
+        let without = Confirmed {
+            target: Some(SessionPin::of(&s, Assigned::NONE)),
+            jump_host: None,
+        };
+        assert!(refusal(&without, &s, UsedAs::Target, both, true).is_some());
+
+        // A jump host is held to its profile, as one and as a session
+        // confirmed as the one connected to; its sequence is not used.
+        let hop = Assigned {
+            credential_profile_id: Some(profile),
+            login_sequence_id: None,
+        };
+        let as_one = Confirmed {
+            target: None,
+            jump_host: Some(JumpHostPin::of(&s, Some(profile))),
+        };
+        assert_eq!(refusal(&as_one, &s, UsedAs::JumpHost, hop, true), None);
+        assert_eq!(refusal(&confirmed, &s, UsedAs::JumpHost, hop, true), None);
+        let other = Assigned {
+            credential_profile_id: Some(Uuid::new_v4()),
+            login_sequence_id: None,
+        };
+        for confirmed in [&as_one, &confirmed] {
+            let why = refusal(confirmed, &s, UsedAs::JumpHost, other, true).unwrap();
+            assert!(why.contains("the credential profile you assigned"), "{why}");
+        }
+
+        // A Telnet session uses no profile, so one is not held against it;
+        // its sequence is.
+        let mut telnet = s.clone();
+        telnet.protocol = "telnet".to_string();
+        let confirmed = Confirmed {
+            target: Some(SessionPin::of(&telnet, both)),
+            jump_host: None,
+        };
+        let another_profile = Assigned {
+            credential_profile_id: Some(Uuid::new_v4()),
+            ..both
+        };
+        assert_eq!(
+            refusal(&confirmed, &telnet, UsedAs::Target, another_profile, true),
+            None
+        );
+        let why = refusal(&confirmed, &telnet, UsedAs::Target, Assigned::NONE, true).unwrap();
+        assert!(why.contains("the login sequence you assigned"), "{why}");
+        assert!(
+            !why.contains("the credential profile you assigned"),
             "{why}"
         );
     }
@@ -1001,7 +1249,7 @@ pub(crate) mod tests {
 
         // A connect refuses such a session whatever was confirmed of it.
         let (_, odd) = unconfirmable_as(UsedAs::Target, |s| s.port = 65536 + 22);
-        let why = refusal(&as_target(&odd), &odd, UsedAs::Target, true).unwrap();
+        let why = refusal(&as_target(&odd), &odd, UsedAs::Target, Assigned::NONE, true).unwrap();
         assert!(why.contains("its port is none"), "{why}");
         assert!(why.contains("cannot be confirmed"), "{why}");
         assert!(why.contains("not used for it"), "{why}");
@@ -1012,7 +1260,7 @@ pub(crate) mod tests {
     fn without_a_known_role_the_message_says_to_restart() {
         let s = session("core");
         for confirmed in [Confirmed::default(), as_target(&s)] {
-            let why = refusal(&confirmed, &s, UsedAs::Target, false).unwrap();
+            let why = refusal(&confirmed, &s, UsedAs::Target, Assigned::NONE, false).unwrap();
             assert!(why.contains("Restart ShellStation"), "{why}");
             assert!(!why.contains("My Login"), "{why}");
         }
@@ -1026,7 +1274,7 @@ pub(crate) mod tests {
         let confirmed = as_target(&s);
         s.hostname = "b\u{430}stion.example".to_string();
         s.username = "ro\"ot".to_string();
-        let why = refusal(&confirmed, &s, UsedAs::Target, true).unwrap();
+        let why = refusal(&confirmed, &s, UsedAs::Target, Assigned::NONE, true).unwrap();
         assert!(
             why.starts_with("Session \"co\\u{202E}re\\u{000A}\\u{0022} is yours\""),
             "{why}"
@@ -1071,18 +1319,28 @@ pub(crate) mod tests {
 
         // Nothing is confirmed where there is no file.
         assert_eq!(pins.confirmed(core.id).unwrap(), Confirmed::default());
-        assert!(pins.check(&core, UsedAs::Target, true).is_err());
+        assert!(pins
+            .check(&core, UsedAs::Target, Assigned::NONE, true)
+            .is_err());
 
         pins.confirm(
-            (core.id, SessionPin::of(&core)),
-            vec![(bastion.id, JumpHostPin::of(&bastion))],
+            (core.id, SessionPin::of(&core, Assigned::NONE)),
+            vec![(bastion.id, JumpHostPin::of(&bastion, None))],
         )
         .unwrap();
-        assert!(pins.check(&core, UsedAs::Target, true).is_ok());
-        assert!(pins.check(&bastion, UsedAs::JumpHost, true).is_ok());
+        assert!(pins
+            .check(&core, UsedAs::Target, Assigned::NONE, true)
+            .is_ok());
+        assert!(pins
+            .check(&bastion, UsedAs::JumpHost, Assigned::NONE, true)
+            .is_ok());
         // Each for what it was confirmed as.
-        assert!(pins.check(&bastion, UsedAs::Target, true).is_err());
-        assert!(pins.check(&other, UsedAs::Target, true).is_err());
+        assert!(pins
+            .check(&bastion, UsedAs::Target, Assigned::NONE, true)
+            .is_err());
+        assert!(pins
+            .check(&other, UsedAs::Target, Assigned::NONE, true)
+            .is_err());
 
         // Another instance finds the same in the file.
         let again = LoginPinState::new(dir.file());
@@ -1092,20 +1350,31 @@ pub(crate) mod tests {
         // Confirming again replaces what was confirmed, and keeps the rest.
         let mut moved = core.clone();
         moved.hostname = "elsewhere.example".to_string();
-        assert!(again.check(&moved, UsedAs::Target, true).is_err());
+        assert!(again
+            .check(&moved, UsedAs::Target, Assigned::NONE, true)
+            .is_err());
         again
-            .confirm((moved.id, SessionPin::of(&moved)), Vec::new())
+            .confirm(
+                (moved.id, SessionPin::of(&moved, Assigned::NONE)),
+                Vec::new(),
+            )
             .unwrap();
-        assert!(again.check(&moved, UsedAs::Target, true).is_ok());
-        assert!(again.check(&core, UsedAs::Target, true).is_err());
-        assert!(again.check(&bastion, UsedAs::JumpHost, true).is_ok());
+        assert!(again
+            .check(&moved, UsedAs::Target, Assigned::NONE, true)
+            .is_ok());
+        assert!(again
+            .check(&core, UsedAs::Target, Assigned::NONE, true)
+            .is_err());
+        assert!(again
+            .check(&bastion, UsedAs::JumpHost, Assigned::NONE, true)
+            .is_ok());
     }
 
     #[test]
     fn a_file_the_app_did_not_write_holds_nothing_confirmed() {
         let (dir, pins) = store();
         let core = session("core");
-        pins.confirm((core.id, SessionPin::of(&core)), Vec::new())
+        pins.confirm((core.id, SessionPin::of(&core, Assigned::NONE)), Vec::new())
             .unwrap();
         let path = dir.file();
 
@@ -1117,18 +1386,42 @@ pub(crate) mod tests {
                 Confirmed::default(),
                 "{contents}"
             );
-            assert!(pins.check(&core, UsedAs::Target, true).is_err());
+            assert!(pins
+                .check(&core, UsedAs::Target, Assigned::NONE, true)
+                .is_err());
             // It is written anew by the next confirmation.
-            pins.confirm((core.id, SessionPin::of(&core)), Vec::new())
+            pins.confirm((core.id, SessionPin::of(&core, Assigned::NONE)), Vec::new())
                 .unwrap();
             let pins = LoginPinState::new(path.clone());
-            assert!(pins.check(&core, UsedAs::Target, true).is_ok());
+            assert!(pins
+                .check(&core, UsedAs::Target, Assigned::NONE, true)
+                .is_ok());
         }
-        // A file without the lists holds none, and is no error; nor is one
-        // from before jump hosts were kept apart.
-        std::fs::write(&path, "{}").unwrap();
-        let pins = LoginPinState::new(path.clone());
-        assert_eq!(pins.confirmed(core.id).unwrap(), Confirmed::default());
+        // A file without the lists holds none; so does one of this form
+        // without them.
+        for contents in ["{}", "{\"format\": 2}"] {
+            std::fs::write(&path, contents).unwrap();
+            let pins = LoginPinState::new(path.clone());
+            assert_eq!(pins.confirmed(core.id).unwrap(), Confirmed::default());
+        }
+        // One of an earlier version, whose pins hold nothing of what was
+        // assigned, or of another form, holds nothing confirmed.
+        let pin = "{\"protocol\": \"ssh\", \"hostname\": \"switch.example\", \
+                   \"port\": 22, \"username\": \"admin\", \
+                   \"legacy_algorithms\": false, \"jump_host_id\": null}";
+        for format in ["", "\"format\": 1,", "\"format\": 3,"] {
+            let contents = format!(
+                "{{{format} \"sessions\": {{\"{}\": {pin}}}, \"jump_hosts\": {{}}}}",
+                core.id
+            );
+            std::fs::write(&path, &contents).unwrap();
+            let pins = LoginPinState::new(path.clone());
+            assert_eq!(
+                pins.confirmed(core.id).unwrap(),
+                Confirmed::default(),
+                "{contents}"
+            );
+        }
         // One that is larger than the app would write.
         let file = std::fs::File::create(&path).unwrap();
         file.set_len(MAX_PIN_FILE_BYTES + 1).unwrap();
@@ -1148,11 +1441,13 @@ pub(crate) mod tests {
         let core = session("core");
         assert_eq!(pins.confirmed(core.id).unwrap(), Confirmed::default());
         // A connect is refused, and told that it is for now.
-        let error = pins.check(&core, UsedAs::Target, true).unwrap_err();
+        let error = pins
+            .check(&core, UsedAs::Target, Assigned::NONE, true)
+            .unwrap_err();
         assert!(error.contains("could not be read just now"), "{error}");
         assert!(!error.contains("have not confirmed"), "{error}");
         let error = pins
-            .confirm((core.id, SessionPin::of(&core)), Vec::new())
+            .confirm((core.id, SessionPin::of(&core, Assigned::NONE)), Vec::new())
             .unwrap_err();
         assert!(error.starts_with("Nothing was saved"), "{error}");
         assert!(error.contains("could not be read"), "{error}");
@@ -1163,14 +1458,23 @@ pub(crate) mod tests {
         std::fs::remove_dir(&path).unwrap();
         let other = session("other");
         LoginPinState::new(path.clone())
-            .confirm((other.id, SessionPin::of(&other)), Vec::new())
+            .confirm(
+                (other.id, SessionPin::of(&other, Assigned::NONE)),
+                Vec::new(),
+            )
             .unwrap();
-        assert!(pins.check(&other, UsedAs::Target, true).is_ok());
-        pins.confirm((core.id, SessionPin::of(&core)), Vec::new())
+        assert!(pins
+            .check(&other, UsedAs::Target, Assigned::NONE, true)
+            .is_ok());
+        pins.confirm((core.id, SessionPin::of(&core, Assigned::NONE)), Vec::new())
             .unwrap();
         let again = LoginPinState::new(path);
-        assert!(again.check(&other, UsedAs::Target, true).is_ok());
-        assert!(again.check(&core, UsedAs::Target, true).is_ok());
+        assert!(again
+            .check(&other, UsedAs::Target, Assigned::NONE, true)
+            .is_ok());
+        assert!(again
+            .check(&core, UsedAs::Target, Assigned::NONE, true)
+            .is_ok());
     }
 
     #[test]
@@ -1178,21 +1482,28 @@ pub(crate) mod tests {
         let (dir, pins) = store();
         let core = session("core");
         let other = session("other");
-        pins.confirm((core.id, SessionPin::of(&core)), Vec::new())
+        pins.confirm((core.id, SessionPin::of(&core, Assigned::NONE)), Vec::new())
             .unwrap();
         // The file's directory is replaced by a file, so nothing can be
         // written into it.
         std::fs::remove_dir_all(dir.0.join("sub")).unwrap();
         std::fs::write(dir.0.join("sub"), "in the way").unwrap();
         let error = pins
-            .confirm((other.id, SessionPin::of(&other)), Vec::new())
+            .confirm(
+                (other.id, SessionPin::of(&other, Assigned::NONE)),
+                Vec::new(),
+            )
             .unwrap_err();
         assert!(
             error.starts_with("Failed to write down what was confirmed"),
             "{error}"
         );
-        assert!(pins.check(&other, UsedAs::Target, true).is_err());
+        assert!(pins
+            .check(&other, UsedAs::Target, Assigned::NONE, true)
+            .is_err());
         // What was confirmed before is still remembered.
-        assert!(pins.check(&core, UsedAs::Target, true).is_ok());
+        assert!(pins
+            .check(&core, UsedAs::Target, Assigned::NONE, true)
+            .is_ok());
     }
 }
