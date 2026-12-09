@@ -111,12 +111,37 @@ jobs:
           rm -rf src-tauri/target
 
       - name: Install npm dependencies
+        env:
+          # The tokens a runner may hand every step, and where its cache and
+          # artifact services are, blanked for the steps that run what npm
+          # and cargo bring, which are not to read the job's token or the
+          # token for the cache and the artifacts. The steps that need them
+          # (checkout, upload-artifact) keep them. The check below refuses
+          # the build where one still has a value.
+          GITHUB_TOKEN: ""
+          GITEA_TOKEN: ""
+          FORGEJO_TOKEN: ""
+          ACTIONS_RUNTIME_TOKEN: ""
+          ACTIONS_RUNTIME_URL: ""
+          ACTIONS_CACHE_URL: ""
+          ACTIONS_RESULTS_URL: ""
+          ACTIONS_ID_TOKEN_REQUEST_TOKEN: ""
+          ACTIONS_ID_TOKEN_REQUEST_URL: ""
         run: npm ci
 
       - name: Check what else cargo reads
         env:
           CARGO_HOME: ${{ steps.cargo_home.outputs.path }}
           MADE_CARGO_HOME: ${{ steps.cargo_home.outputs.path }}
+          GITHUB_TOKEN: ""
+          GITEA_TOKEN: ""
+          FORGEJO_TOKEN: ""
+          ACTIONS_RUNTIME_TOKEN: ""
+          ACTIONS_RUNTIME_URL: ""
+          ACTIONS_CACHE_URL: ""
+          ACTIONS_RESULTS_URL: ""
+          ACTIONS_ID_TOKEN_REQUEST_TOKEN: ""
+          ACTIONS_ID_TOKEN_REQUEST_URL: ""
         # Cargo also reads .cargo/config.toml in every directory above the one
         # it builds in, which is ~/.cargo/config.toml where the checkout is
         # under the home directory, rustup a rust-toolchain file there, and
@@ -156,6 +181,28 @@ jobs:
                 ;;
             esac
           done
+          # The names of the runner's own variables, for the release's log,
+          # which anyone may read: not the host's others. No variable whose
+          # name contains that of a token, secret, password or key may have
+          # a value, nor one that says where the runner's services are. The
+          # runner gives every step of a job the same variables, and this
+          # step blanks them as the build does. It goes by names only.
+          runner_vars=""
+          for name in $(compgen -e); do
+            upper="$(printf '%s' "$name" | tr '[:lower:]' '[:upper:]')"
+            case "$upper" in
+              GITHUB_* | GITEA_* | FORGEJO_* | ACTIONS_* | RUNNER_*) runner_vars="$runner_vars $name" ;;
+            esac
+            case "$upper" in
+              *TOKEN* | *SECRET* | *PASSWORD* | *PASSWD* | *CREDENTIAL* | *PRIVATE_KEY* | *API_KEY* | *ACCESS_KEY* | ACTIONS_*_URL)
+                if [ -n "${!name}" ]; then
+                  echo "::error::$name has a value in the build's steps"
+                  found=1
+                fi
+                ;;
+            esac
+          done
+          echo "The runner's variables here:${runner_vars}"
           # The cargo home the job made, and still empty: nothing runs cargo
           # before the build, and cargo reads a config.toml there too.
           if [ -z "${MADE_CARGO_HOME:-}" ] || [ "${CARGO_HOME:-}" != "$MADE_CARGO_HOME" ]; then
@@ -172,6 +219,15 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
           CARGO_HOME: ${{ steps.cargo_home.outputs.path }}
+          GITHUB_TOKEN: ""
+          GITEA_TOKEN: ""
+          FORGEJO_TOKEN: ""
+          ACTIONS_RUNTIME_TOKEN: ""
+          ACTIONS_RUNTIME_URL: ""
+          ACTIONS_CACHE_URL: ""
+          ACTIONS_RESULTS_URL: ""
+          ACTIONS_ID_TOKEN_REQUEST_TOKEN: ""
+          ACTIONS_ID_TOKEN_REQUEST_URL: ""
         run: npm run tauri build -- --bundles deb,appimage
 
       - name: Collect artifacts
@@ -259,12 +315,31 @@ jobs:
           }
 
       - name: Install npm dependencies
+        env:
+          GITHUB_TOKEN: ""
+          GITEA_TOKEN: ""
+          FORGEJO_TOKEN: ""
+          ACTIONS_RUNTIME_TOKEN: ""
+          ACTIONS_RUNTIME_URL: ""
+          ACTIONS_CACHE_URL: ""
+          ACTIONS_RESULTS_URL: ""
+          ACTIONS_ID_TOKEN_REQUEST_TOKEN: ""
+          ACTIONS_ID_TOKEN_REQUEST_URL: ""
         run: npm ci
 
       - name: Check what else cargo reads
         env:
           CARGO_HOME: ${{ steps.cargo_home.outputs.path }}
           MADE_CARGO_HOME: ${{ steps.cargo_home.outputs.path }}
+          GITHUB_TOKEN: ""
+          GITEA_TOKEN: ""
+          FORGEJO_TOKEN: ""
+          ACTIONS_RUNTIME_TOKEN: ""
+          ACTIONS_RUNTIME_URL: ""
+          ACTIONS_CACHE_URL: ""
+          ACTIONS_RESULTS_URL: ""
+          ACTIONS_ID_TOKEN_REQUEST_TOKEN: ""
+          ACTIONS_ID_TOKEN_REQUEST_URL: ""
         # As in build-linux.
         shell: powershell
         run: |
@@ -289,6 +364,15 @@ jobs:
               $found = $true
             }
           }
+          # As in build-linux: the runner's names, and no token with a value.
+          "The runner's variables here: " + ((Get-ChildItem env: | Where-Object { $_.Name -match "^(GITHUB|GITEA|FORGEJO|ACTIONS|RUNNER)_" } | Sort-Object Name | ForEach-Object { $_.Name }) -join " ")
+          foreach ($var in Get-ChildItem env:) {
+            $tokenLike = $var.Name -match "TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|PRIVATE_KEY|API_KEY|ACCESS_KEY|^ACTIONS_.*_URL$"
+            if ($tokenLike -and $var.Value) {
+              Write-Output "::error::$($var.Name) has a value in the build's steps"
+              $found = $true
+            }
+          }
           # As in build-linux.
           if (-not $env:MADE_CARGO_HOME -or $env:CARGO_HOME -ne $env:MADE_CARGO_HOME) {
             Write-Output "::error::CARGO_HOME is not the cargo home this job made"
@@ -308,6 +392,15 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
           CARGO_HOME: ${{ steps.cargo_home.outputs.path }}
+          GITHUB_TOKEN: ""
+          GITEA_TOKEN: ""
+          FORGEJO_TOKEN: ""
+          ACTIONS_RUNTIME_TOKEN: ""
+          ACTIONS_RUNTIME_URL: ""
+          ACTIONS_CACHE_URL: ""
+          ACTIONS_RESULTS_URL: ""
+          ACTIONS_ID_TOKEN_REQUEST_TOKEN: ""
+          ACTIONS_ID_TOKEN_REQUEST_URL: ""
         run: npm run tauri build -- --bundles msi,nsis
 
       - name: Collect artifacts
@@ -399,12 +492,31 @@ jobs:
           rm -rf src-tauri/target
 
       - name: Install npm dependencies
+        env:
+          GITHUB_TOKEN: ""
+          GITEA_TOKEN: ""
+          FORGEJO_TOKEN: ""
+          ACTIONS_RUNTIME_TOKEN: ""
+          ACTIONS_RUNTIME_URL: ""
+          ACTIONS_CACHE_URL: ""
+          ACTIONS_RESULTS_URL: ""
+          ACTIONS_ID_TOKEN_REQUEST_TOKEN: ""
+          ACTIONS_ID_TOKEN_REQUEST_URL: ""
         run: npm ci
 
       - name: Check what else cargo reads
         env:
           CARGO_HOME: ${{ steps.cargo_home.outputs.path }}
           MADE_CARGO_HOME: ${{ steps.cargo_home.outputs.path }}
+          GITHUB_TOKEN: ""
+          GITEA_TOKEN: ""
+          FORGEJO_TOKEN: ""
+          ACTIONS_RUNTIME_TOKEN: ""
+          ACTIONS_RUNTIME_URL: ""
+          ACTIONS_CACHE_URL: ""
+          ACTIONS_RESULTS_URL: ""
+          ACTIONS_ID_TOKEN_REQUEST_TOKEN: ""
+          ACTIONS_ID_TOKEN_REQUEST_URL: ""
         # As in build-linux.
         shell: bash
         run: |
@@ -433,6 +545,28 @@ jobs:
                 ;;
             esac
           done
+          # The names of the runner's own variables, for the release's log,
+          # which anyone may read: not the host's others. No variable whose
+          # name contains that of a token, secret, password or key may have
+          # a value, nor one that says where the runner's services are. The
+          # runner gives every step of a job the same variables, and this
+          # step blanks them as the build does. It goes by names only.
+          runner_vars=""
+          for name in $(compgen -e); do
+            upper="$(printf '%s' "$name" | tr '[:lower:]' '[:upper:]')"
+            case "$upper" in
+              GITHUB_* | GITEA_* | FORGEJO_* | ACTIONS_* | RUNNER_*) runner_vars="$runner_vars $name" ;;
+            esac
+            case "$upper" in
+              *TOKEN* | *SECRET* | *PASSWORD* | *PASSWD* | *CREDENTIAL* | *PRIVATE_KEY* | *API_KEY* | *ACCESS_KEY* | ACTIONS_*_URL)
+                if [ -n "${!name}" ]; then
+                  echo "::error::$name has a value in the build's steps"
+                  found=1
+                fi
+                ;;
+            esac
+          done
+          echo "The runner's variables here:${runner_vars}"
           # The cargo home the job made, and still empty: nothing runs cargo
           # before the build, and cargo reads a config.toml there too.
           if [ -z "${MADE_CARGO_HOME:-}" ] || [ "${CARGO_HOME:-}" != "$MADE_CARGO_HOME" ]; then
@@ -449,6 +583,15 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
           CARGO_HOME: ${{ steps.cargo_home.outputs.path }}
+          GITHUB_TOKEN: ""
+          GITEA_TOKEN: ""
+          FORGEJO_TOKEN: ""
+          ACTIONS_RUNTIME_TOKEN: ""
+          ACTIONS_RUNTIME_URL: ""
+          ACTIONS_CACHE_URL: ""
+          ACTIONS_RESULTS_URL: ""
+          ACTIONS_ID_TOKEN_REQUEST_TOKEN: ""
+          ACTIONS_ID_TOKEN_REQUEST_URL: ""
         # `app` bundle is needed so tauri can produce the `.app.tar.gz`
         # updater artifact alongside the .dmg first-install artifact.
         run: npm run tauri build -- --target x86_64-apple-darwin --bundles dmg,app
@@ -523,12 +666,31 @@ jobs:
           rm -rf src-tauri/target
 
       - name: Install npm dependencies
+        env:
+          GITHUB_TOKEN: ""
+          GITEA_TOKEN: ""
+          FORGEJO_TOKEN: ""
+          ACTIONS_RUNTIME_TOKEN: ""
+          ACTIONS_RUNTIME_URL: ""
+          ACTIONS_CACHE_URL: ""
+          ACTIONS_RESULTS_URL: ""
+          ACTIONS_ID_TOKEN_REQUEST_TOKEN: ""
+          ACTIONS_ID_TOKEN_REQUEST_URL: ""
         run: npm ci
 
       - name: Check what else cargo reads
         env:
           CARGO_HOME: ${{ steps.cargo_home.outputs.path }}
           MADE_CARGO_HOME: ${{ steps.cargo_home.outputs.path }}
+          GITHUB_TOKEN: ""
+          GITEA_TOKEN: ""
+          FORGEJO_TOKEN: ""
+          ACTIONS_RUNTIME_TOKEN: ""
+          ACTIONS_RUNTIME_URL: ""
+          ACTIONS_CACHE_URL: ""
+          ACTIONS_RESULTS_URL: ""
+          ACTIONS_ID_TOKEN_REQUEST_TOKEN: ""
+          ACTIONS_ID_TOKEN_REQUEST_URL: ""
         # As in build-linux.
         shell: bash
         run: |
@@ -557,6 +719,28 @@ jobs:
                 ;;
             esac
           done
+          # The names of the runner's own variables, for the release's log,
+          # which anyone may read: not the host's others. No variable whose
+          # name contains that of a token, secret, password or key may have
+          # a value, nor one that says where the runner's services are. The
+          # runner gives every step of a job the same variables, and this
+          # step blanks them as the build does. It goes by names only.
+          runner_vars=""
+          for name in $(compgen -e); do
+            upper="$(printf '%s' "$name" | tr '[:lower:]' '[:upper:]')"
+            case "$upper" in
+              GITHUB_* | GITEA_* | FORGEJO_* | ACTIONS_* | RUNNER_*) runner_vars="$runner_vars $name" ;;
+            esac
+            case "$upper" in
+              *TOKEN* | *SECRET* | *PASSWORD* | *PASSWD* | *CREDENTIAL* | *PRIVATE_KEY* | *API_KEY* | *ACCESS_KEY* | ACTIONS_*_URL)
+                if [ -n "${!name}" ]; then
+                  echo "::error::$name has a value in the build's steps"
+                  found=1
+                fi
+                ;;
+            esac
+          done
+          echo "The runner's variables here:${runner_vars}"
           # The cargo home the job made, and still empty: nothing runs cargo
           # before the build, and cargo reads a config.toml there too.
           if [ -z "${MADE_CARGO_HOME:-}" ] || [ "${CARGO_HOME:-}" != "$MADE_CARGO_HOME" ]; then
@@ -573,6 +757,15 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
           CARGO_HOME: ${{ steps.cargo_home.outputs.path }}
+          GITHUB_TOKEN: ""
+          GITEA_TOKEN: ""
+          FORGEJO_TOKEN: ""
+          ACTIONS_RUNTIME_TOKEN: ""
+          ACTIONS_RUNTIME_URL: ""
+          ACTIONS_CACHE_URL: ""
+          ACTIONS_RESULTS_URL: ""
+          ACTIONS_ID_TOKEN_REQUEST_TOKEN: ""
+          ACTIONS_ID_TOKEN_REQUEST_URL: ""
         run: npm run tauri build -- --target aarch64-apple-darwin --bundles dmg,app
 
       - name: Collect artifacts
