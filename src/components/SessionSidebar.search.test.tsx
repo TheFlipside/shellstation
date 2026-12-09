@@ -20,6 +20,7 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import { invoke } from "@tauri-apps/api/core";
 import { useSessionStore, type Folder, type Session } from "../stores/sessionStore";
 import { searchTree } from "../search";
+import { useAppStore } from "../stores/appStore";
 import { SessionSidebar } from "./SessionSidebar";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
@@ -308,6 +309,86 @@ describe("the sidebar's search", () => {
       });
     });
     expect(rows()).toEqual(["0:Laboratory", "1:lab-prod", "1:lab-two", "0:lab-prod", "0:lab-two"]);
+  });
+});
+
+describe("another user's shared session whose folder the user cannot see", () => {
+  /** Shared by bob out of a personal folder of his. */
+  const bobDb: Session = {
+    ...session("s-bob-db", "prod-db", "f-bob-personal"),
+    owner: "bob",
+    visibility: "shared",
+  };
+  /** Of a folder that is not there, but not shared: the tree does not show it. */
+  const unshared = session("s-unshared", "prod-hidden", "f-bob-personal");
+
+  beforeEach(() => {
+    stored = { folders, sessions: [...sessions, bobDb, unshared] };
+    useSessionStore.setState({ connectSession });
+  });
+
+  afterEach(() => {
+    useSessionStore.setState({ connectSession: realConnectSession });
+  });
+
+  it("is found, as the tree lists it under Shared, and connected to from the results", async () => {
+    await renderSidebar();
+    expect(rows()).toEqual(["0:Customers", "0:Lab", "0:sidebar.sharedFolder"]);
+
+    await search("prod");
+    // After the folder that was found and its content, as a session found by
+    // its own name; not the session the tree does not show either.
+    expect(rows()).toEqual(["0:Production", "1:web", "0:lab-prod", "0:prod-db"]);
+
+    pressInTree("ArrowUp");
+    expect(useSessionStore.getState().selectedItemId).toBe(bobDb.id);
+    expect(useSessionStore.getState().selectedIn).toBeNull();
+    // Left has no folder's row to go to.
+    pressInTree("ArrowLeft");
+    expect(useSessionStore.getState().selectedItemId).toBe(bobDb.id);
+    pressInTree("Enter");
+    expect(connectSession).toHaveBeenCalledExactlyOnceWith(bobDb.id);
+
+    // Cleared, the tree opens Shared to show the selection there.
+    fireEvent.change(field(), { target: { value: "" } });
+    await waitFor(() => {
+      expect(rows()).toEqual(["0:Customers", "0:Lab", "0:sidebar.sharedFolder", "1:prod-db"]);
+    });
+    expect(useSessionStore.getState().selectedItemId).toBe(bobDb.id);
+  });
+
+  it("is not deleted or copied from the results in PostgreSQL mode", async () => {
+    await renderSidebar();
+    await search("prod-db");
+    expect(rows()).toEqual(["0:prod-db"]);
+    pressInTree("ArrowDown");
+    expect(useSessionStore.getState().selectedItemId).toBe(bobDb.id);
+    // In SQLite mode, where every session is the user's, the keys act on
+    // the row: what holds them back below is that it is another user's.
+    for (const press of [
+      () => {
+        pressInTree("Delete");
+      },
+      () => {
+        fireEvent.keyDown(document, { key: "d", ctrlKey: true });
+      },
+    ]) {
+      press();
+      expect(document.querySelector(".dialog-overlay")).not.toBeNull();
+      fireEvent.click(screen.getByText("dialog.cancel"));
+      expect(document.querySelector(".dialog-overlay")).toBeNull();
+    }
+
+    act(() => {
+      useAppStore.setState({ dbBackend: "postgres", pgUser: "alice" });
+    });
+    try {
+      pressInTree("Delete");
+      fireEvent.keyDown(document, { key: "d", ctrlKey: true });
+      expect(document.querySelector(".dialog-overlay")).toBeNull();
+    } finally {
+      useAppStore.setState({ dbBackend: "sqlite", pgUser: null });
+    }
   });
 });
 

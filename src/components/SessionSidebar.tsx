@@ -86,6 +86,16 @@ function tagsToDisplay(json: string): string {
   return json;
 }
 
+/**
+ * Whether the tree lists a session under its Shared heading: another user's
+ * shared session whose folder the user cannot see, as in PostgreSQL mode
+ * where a session is shared out of a personal folder. A search finds it as
+ * it finds a session of a folder the tree shows.
+ */
+function listedUnderShared(session: Session, folderIds: ReadonlySet<string>): boolean {
+  return session.visibility === "shared" && !folderIds.has(session.folder_id);
+}
+
 interface ContextState {
   x: number;
   y: number;
@@ -409,12 +419,16 @@ export function SessionSidebar(): React.JSX.Element {
   const folderIds = useMemo(() => new Set(folders.map((f) => f.id)), [folders]);
   const reachableFolderIds = useMemo(() => reachableFolders(folders), [folders]);
 
-  // Filter search results to exclude sessions in unreachable folders (orphaned
-  // due to broken parent chains after DB manipulation or multi-user RLS).
+  // Filter search results to the sessions the tree shows: those in a folder
+  // it shows, and those it lists under Shared. Left out are sessions in a
+  // folder that is there but unreachable (orphaned by a broken parent chain
+  // after DB manipulation or multi-user RLS), which the tree does not show.
   const displaySessions = useMemo(() => {
     if (!searchResults) return sessions;
-    return searchResults.sessions.filter((s) => reachableFolderIds.has(s.folder_id));
-  }, [searchResults, sessions, reachableFolderIds]);
+    return searchResults.sessions.filter(
+      (s) => reachableFolderIds.has(s.folder_id) || listedUnderShared(s, folderIds),
+    );
+  }, [searchResults, sessions, reachableFolderIds, folderIds]);
 
   // The folders a search found, held to the same rule: one that the tree
   // does not show is not listed.
@@ -1335,7 +1349,7 @@ export function SessionSidebar(): React.JSX.Element {
   // In PG mode with RLS, this happens when another user shares a session but its folder
   // is personal and therefore not visible.
   const orphanShared = useMemo(
-    () => sessions.filter((s) => s.visibility === "shared" && !folderIds.has(s.folder_id)),
+    () => sessions.filter((s) => listedUnderShared(s, folderIds)),
     [sessions, folderIds],
   );
   const showSharedFolder = !searchResults && orphanShared.length > 0;
@@ -1344,6 +1358,21 @@ export function SessionSidebar(): React.JSX.Element {
   // starts in the collapsed state rather than reusing stale expansion.
   // During the render, as state that follows another value.
   if (!showSharedFolder && sharedExpanded) setSharedExpanded(false);
+  // Where the search is cleared with a session of the Shared heading
+  // selected, which a search finds as well, the heading opens, so that the
+  // tree shows the selection and scrolls to it, as it does an item of a
+  // folder that is open.
+  const [sharedSearching, setSharedSearching] = useState(searchResults !== null);
+  if (sharedSearching !== (searchResults !== null)) {
+    setSharedSearching(searchResults !== null);
+    if (
+      searchResults === null &&
+      selectedItemType === "session" &&
+      orphanShared.some((s) => s.id === selectedItemId)
+    ) {
+      setSharedExpanded(true);
+    }
+  }
 
   return (
     <div className="session-sidebar">
