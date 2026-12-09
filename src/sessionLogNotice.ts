@@ -29,10 +29,20 @@ const MAX_NAME_CHARS = 64;
  * can in its tab; the warning itself always follows it.
  */
 export function nameForNotice(title: string): string {
+  return textForNotice(title, MAX_NAME_CHARS);
+}
+
+/**
+ * Any text a notice quotes that someone else can have a say in, such as a
+ * backend's error, which can quote a host or user name another user wrote:
+ * without the characters that change how text displays, and cut at
+ * `maxChars` characters, with an ellipsis where it was cut.
+ */
+export function textForNotice(text: string, maxChars: number): string {
   // By code point, so that a cut never splits a surrogate pair.
-  const chars = Array.from(title.replace(DISPLAY_CONTROL_RE, ""));
-  if (chars.length <= MAX_NAME_CHARS) return chars.join("");
-  return `${chars.slice(0, MAX_NAME_CHARS).join("")}…`;
+  const chars = Array.from(text.replace(DISPLAY_CONTROL_RE, ""));
+  if (chars.length <= maxChars) return chars.join("");
+  return `${chars.slice(0, maxChars).join("")}…`;
 }
 
 /**

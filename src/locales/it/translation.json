@@ -21,6 +21,7 @@
     "moveDown": "Sposta giù",
     "delete": "Elimina",
     "connect": "Connetti",
+    "openAll": "Apri tutte le sessioni",
     "edit": "Modifica",
     "clone": "Clona sessione",
     "sortAlphabetically": "Ordina alfabeticamente",
@@ -253,6 +254,14 @@
     "confirm": "Incolla",
     "truncated": "Anteprima troncata; verrà incollato il contenuto completo."
   },
+  "openAll": {
+    "title": "Apri tutte le sessioni",
+    "message": "Aprire una connessione a ogni sessione in «{{name}}» e nelle cartelle al suo interno?",
+    "count": "Sessioni da aprire: {{count}}",
+    "dontWarnAgain": "Non avvisarmi più",
+    "settingsHint": "L'avviso, e oltre quante sessioni compare, si possono cambiare in Impostazioni, alla voce Sessioni.",
+    "confirm": "Apri tutte"
+  },
   "terminal": {
     "newTab": "Terminale {{count}}",
     "newLocalTerminal": "Nuovo terminale locale",
@@ -271,6 +280,8 @@
     "scrollRight": "Scorri schede a destra",
     "processExited": "[Processo terminato]",
     "connectionFailed": "Connessione fallita: {{message}}",
+    "connectionFailedFor": "{{name}}: connessione fallita: {{message}}",
+    "connectionFailedMore": "Altre sessioni che non è stato possibile aprire: {{count}}",
     "sshConnectionFailed": "Connessione SSH fallita: {{message}}",
     "tabContextReconnect": "Riconnetti",
     "reconnectHint": "[Premi Invio per riconnetterti]",
@@ -371,6 +382,10 @@
     "toastAutoDismissHint": "Quando attivato, le notifiche toast vengono nascoste automaticamente dopo un numero di secondi. Quando disattivato, le notifiche rimangono visibili fino alla chiusura manuale.",
     "toastDismissSecondsLabel": "Nascondi dopo",
     "confirmOnQuitHint": "Quando attivato, viene mostrata una finestra di conferma prima di uscire se ci sono schede terminale aperte. Quando disattivato, l'applicazione si chiude immediatamente con Ctrl+Q / Cmd+Q.",
+    "confirmOpenAllLabel": "Avvisa prima di aprire molte sessioni insieme",
+    "confirmOpenAllHint": "«Apri tutte le sessioni», nel menu contestuale di una cartella, chiede conferma quando aprirebbe più sessioni del numero indicato sotto.",
+    "openAllThresholdLabel": "Avvisa quando si aprono più sessioni di",
+    "openAllThresholdHint": "Un numero intero da 1 a 300. Predefinito: 10.",
     "autoCheckUpdatesLabel": "Cerca aggiornamenti all'avvio",
     "autoCheckUpdatesHint": "Se attivato, l'app verifica silenziosamente la presenza di una versione più recente a ogni avvio e mostra una finestra di dialogo se ne è disponibile una. Puoi sempre verificare manualmente da Aiuto → Cerca aggiornamenti…",
     "quitConfirmMessage": "Ci sono {{count}} sessione/i aperta/e. Sei sicuro di voler uscire?",

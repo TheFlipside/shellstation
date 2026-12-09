@@ -21,6 +21,7 @@
     "moveDown": "Bajar",
     "delete": "Eliminar",
     "connect": "Conectar",
+    "openAll": "Abrir todas las sesiones",
     "edit": "Editar",
     "clone": "Clonar sesión",
     "sortAlphabetically": "Ordenar alfabéticamente",
@@ -253,6 +254,14 @@
     "confirm": "Pegar",
     "truncated": "Vista previa truncada; se pegará el contenido completo."
   },
+  "openAll": {
+    "title": "Abrir todas las sesiones",
+    "message": "¿Abrir una conexión a cada sesión de «{{name}}» y de las carpetas que contiene?",
+    "count": "Sesiones que se abrirán: {{count}}",
+    "dontWarnAgain": "No volver a avisar",
+    "settingsHint": "El aviso, y a partir de cuántas sesiones aparece, se pueden cambiar en Ajustes, en Sesiones.",
+    "confirm": "Abrir todas"
+  },
   "terminal": {
     "newTab": "Terminal {{count}}",
     "newLocalTerminal": "Nuevo terminal local",
@@ -271,6 +280,8 @@
     "scrollRight": "Desplazar pestañas a la derecha",
     "processExited": "[Proceso terminado]",
     "connectionFailed": "Error de conexión: {{message}}",
+    "connectionFailedFor": "{{name}}: error de conexión: {{message}}",
+    "connectionFailedMore": "Otras sesiones que no se pudieron abrir: {{count}}",
     "sshConnectionFailed": "Error de conexión SSH: {{message}}",
     "tabContextReconnect": "Reconectar",
     "reconnectHint": "[Presiona Enter para reconectar]",
@@ -371,6 +382,10 @@
     "toastAutoDismissHint": "Cuando está activado, las notificaciones toast se ocultan automáticamente después de un número de segundos. Cuando está desactivado, las notificaciones permanecen visibles hasta que se cierren manualmente.",
     "toastDismissSecondsLabel": "Ocultar después de",
     "confirmOnQuitHint": "Cuando está activado, se muestra un diálogo de confirmación antes de salir si hay pestañas de terminal abiertas. Cuando está desactivado, la aplicación se cierra inmediatamente con Ctrl+Q / Cmd+Q.",
+    "confirmOpenAllLabel": "Avisar antes de abrir muchas sesiones a la vez",
+    "confirmOpenAllHint": "«Abrir todas las sesiones», en el menú contextual de una carpeta, pregunta antes cuando abriría más sesiones que el número de abajo.",
+    "openAllThresholdLabel": "Avisar al abrir más sesiones que",
+    "openAllThresholdHint": "Un número entero de 1 a 300. Predeterminado: 10.",
     "autoCheckUpdatesLabel": "Buscar actualizaciones al inicio",
     "autoCheckUpdatesHint": "Si está habilitado, la aplicación comprueba silenciosamente si hay una nueva versión cada vez que se inicia y muestra un diálogo si la hay. Siempre puedes comprobarlo manualmente en Ayuda → Buscar actualizaciones…",
     "quitConfirmMessage": "Hay {{count}} sesión(es) abierta(s). ¿Estás seguro de que deseas salir?",

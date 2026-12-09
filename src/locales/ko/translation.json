@@ -21,6 +21,7 @@
     "moveDown": "아래로 이동",
     "delete": "삭제",
     "connect": "연결",
+    "openAll": "모든 세션 열기",
     "edit": "편집",
     "clone": "세션 복제",
     "sortAlphabetically": "알파벳순 정렬",
@@ -253,6 +254,14 @@
     "confirm": "붙여넣기",
     "truncated": "미리보기가 잘렸습니다. 전체 내용이 붙여넣어집니다."
   },
+  "openAll": {
+    "title": "모든 세션 열기",
+    "message": "“{{name}}” 및 그 아래 폴더에 있는 모든 세션에 연결하시겠습니까?",
+    "count": "열 세션 수: {{count}}",
+    "dontWarnAgain": "다시 경고하지 않음",
+    "settingsHint": "이 경고와 경고가 표시되는 세션 수는 설정의 세션에서 변경할 수 있습니다.",
+    "confirm": "모두 열기"
+  },
   "terminal": {
     "newTab": "터미널 {{count}}",
     "newLocalTerminal": "새 로컬 터미널",
@@ -271,6 +280,8 @@
     "scrollRight": "탭을 오른쪽으로 스크롤",
     "processExited": "[프로세스 종료]",
     "connectionFailed": "연결 실패: {{message}}",
+    "connectionFailedFor": "{{name}}: 연결 실패: {{message}}",
+    "connectionFailedMore": "그 밖에 열지 못한 세션 수: {{count}}",
     "sshConnectionFailed": "SSH 연결 실패: {{message}}",
     "tabContextReconnect": "재연결",
     "reconnectHint": "[Enter 키를 눌러 재연결]",
@@ -371,6 +382,10 @@
     "toastAutoDismissHint": "활성화하면 토스트 알림이 설정된 초 후에 자동으로 숨겨집니다. 비활성화하면 수동으로 닫을 때까지 표시됩니다.",
     "toastDismissSecondsLabel": "숨기기 지연",
     "confirmOnQuitHint": "활성화하면 터미널 탭이 열려 있을 때 종료 전에 확인 대화상자가 표시됩니다. 비활성화하면 Ctrl+Q / Cmd+Q로 즉시 종료됩니다.",
+    "confirmOpenAllLabel": "한 번에 많은 세션을 열기 전에 경고",
+    "confirmOpenAllHint": "폴더 컨텍스트 메뉴의 “모든 세션 열기”가 아래 수보다 많은 세션을 열려고 할 때 먼저 확인합니다.",
+    "openAllThresholdLabel": "다음 수보다 많은 세션을 열 때 경고",
+    "openAllThresholdHint": "1에서 300 사이의 정수입니다. 기본값: 10.",
     "autoCheckUpdatesLabel": "시작 시 업데이트 확인",
     "autoCheckUpdatesHint": "활성화하면 앱이 시작될 때마다 새 버전을 자동으로 확인하고 사용 가능한 경우 대화 상자를 표시합니다. 도움말 → 업데이트 확인…에서 언제든지 수동으로 확인할 수 있습니다.",
     "quitConfirmMessage": "{{count}}개의 열린 세션이 있습니다. 정말 종료하시겠습니까?",

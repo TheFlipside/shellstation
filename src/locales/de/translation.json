@@ -21,6 +21,7 @@
     "moveDown": "Nach unten",
     "delete": "Löschen",
     "connect": "Verbinden",
+    "openAll": "Alle Sitzungen öffnen",
     "edit": "Bearbeiten",
     "clone": "Sitzung klonen",
     "sortAlphabetically": "Alphabetisch sortieren",
@@ -253,6 +254,14 @@
     "confirm": "Einfügen",
     "truncated": "Vorschau gekürzt; der vollständige Inhalt wird eingefügt."
   },
+  "openAll": {
+    "title": "Alle Sitzungen öffnen",
+    "message": "Eine Verbindung zu jeder Sitzung in „{{name}}“ und in den Ordnern darunter öffnen?",
+    "count": "Zu öffnende Sitzungen: {{count}}",
+    "dontWarnAgain": "Nicht mehr warnen",
+    "settingsHint": "Die Warnung und ab wie vielen Sitzungen sie erscheint, lassen sich in den Einstellungen unter Sitzungen ändern.",
+    "confirm": "Alle öffnen"
+  },
   "terminal": {
     "newTab": "Terminal {{count}}",
     "newLocalTerminal": "Neues lokales Terminal",
@@ -271,6 +280,8 @@
     "scrollRight": "Tabs nach rechts scrollen",
     "processExited": "[Prozess beendet]",
     "connectionFailed": "Verbindung fehlgeschlagen: {{message}}",
+    "connectionFailedFor": "{{name}}: Verbindung fehlgeschlagen: {{message}}",
+    "connectionFailedMore": "Weitere Sitzungen, die nicht geöffnet werden konnten: {{count}}",
     "sshConnectionFailed": "SSH-Verbindung fehlgeschlagen: {{message}}",
     "tabContextReconnect": "Neu verbinden",
     "reconnectHint": "[Enter drücken zum Neuverbinden]",
@@ -371,6 +382,10 @@
     "toastDismissSecondsLabel": "Ausblenden nach",
     "confirmOnQuitLabel": "Bestätigung vor dem Beenden bei offenen Sitzungen",
     "confirmOnQuitHint": "Wenn aktiviert, wird vor dem Beenden eine Bestätigung angezeigt, falls Terminal-Tabs geöffnet sind. Wenn deaktiviert, wird die Anwendung bei Strg+Q / Cmd+Q sofort geschlossen.",
+    "confirmOpenAllLabel": "Vor dem Öffnen vieler Sitzungen auf einmal warnen",
+    "confirmOpenAllHint": "„Alle Sitzungen öffnen“ im Kontextmenü eines Ordners fragt nach, wenn mehr Sitzungen als die unten angegebene Anzahl geöffnet würden.",
+    "openAllThresholdLabel": "Warnen bei mehr Sitzungen als",
+    "openAllThresholdHint": "Eine ganze Zahl von 1 bis 300. Standard: 10.",
     "autoCheckUpdatesLabel": "Beim Start nach Updates suchen",
     "autoCheckUpdatesHint": "Wenn aktiviert, prüft die App bei jedem Start im Hintergrund auf eine neuere Version und zeigt einen Dialog, falls eine verfügbar ist. Du kannst jederzeit manuell über Hilfe → Auf Updates prüfen… nachsehen.",
     "quitConfirmMessage": "Es sind {{count}} Sitzung(en) geöffnet. Möchten Sie wirklich beenden?",

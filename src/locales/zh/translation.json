@@ -21,6 +21,7 @@
     "moveDown": "下移",
     "delete": "删除",
     "connect": "连接",
+    "openAll": "打开所有会话",
     "edit": "编辑",
     "clone": "克隆会话",
     "sortAlphabetically": "按字母顺序排列",
@@ -253,6 +254,14 @@
     "confirm": "粘贴",
     "truncated": "预览已截断；将粘贴完整内容。"
   },
+  "openAll": {
+    "title": "打开所有会话",
+    "message": "要连接“{{name}}”及其下所有文件夹中的每个会话吗？",
+    "count": "将打开的会话数：{{count}}",
+    "dontWarnAgain": "不再警告",
+    "settingsHint": "可在设置的“会话”中更改此警告以及触发警告的会话数。",
+    "confirm": "全部打开"
+  },
   "terminal": {
     "newTab": "终端 {{count}}",
     "newLocalTerminal": "新建本地终端",
@@ -271,6 +280,8 @@
     "scrollRight": "向右滚动标签页",
     "processExited": "[进程已退出]",
     "connectionFailed": "连接失败：{{message}}",
+    "connectionFailedFor": "{{name}}：连接失败：{{message}}",
+    "connectionFailedMore": "其他未能打开的会话数：{{count}}",
     "sshConnectionFailed": "SSH 连接失败：{{message}}",
     "tabContextReconnect": "重新连接",
     "reconnectHint": "[按 Enter 键重新连接]",
@@ -371,6 +382,10 @@
     "toastAutoDismissHint": "启用后，通知会在设定的秒数后自动隐藏。禁用后，通知会保持可见直到手动关闭。",
     "toastDismissSecondsLabel": "隐藏延迟",
     "confirmOnQuitHint": "启用后，如果有打开的终端标签页，退出前会显示确认对话框。禁用后，按 Ctrl+Q / Cmd+Q 会立即关闭应用程序。",
+    "confirmOpenAllLabel": "一次打开大量会话前发出警告",
+    "confirmOpenAllHint": "文件夹右键菜单中的“打开所有会话”在要打开的会话数超过下方数字时会先询问。",
+    "openAllThresholdLabel": "打开的会话数超过此值时警告",
+    "openAllThresholdHint": "1 到 300 之间的整数。默认值：10。",
     "autoCheckUpdatesLabel": "启动时检查更新",
     "autoCheckUpdatesHint": "启用后，应用程序每次启动时都会静默检查是否有新版本，如果有可用更新，将显示对话框。您可以随时通过 帮助 → 检查更新… 手动检查。",
     "quitConfirmMessage": "有 {{count}} 个开放的会话。确定要退出吗？",

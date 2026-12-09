@@ -21,6 +21,7 @@
     "moveDown": "Move Down",
     "delete": "Delete",
     "connect": "Connect",
+    "openAll": "Open All Sessions",
     "edit": "Edit",
     "clone": "Clone Session",
     "sortAlphabetically": "Sort Alphabetically",
@@ -254,6 +255,14 @@
     "confirm": "Paste",
     "truncated": "Preview truncated; the full content will be pasted."
   },
+  "openAll": {
+    "title": "Open All Sessions",
+    "message": "Open a connection to every session in “{{name}}” and in the folders below it?",
+    "count": "Sessions to open: {{count}}",
+    "dontWarnAgain": "Don't warn me again",
+    "settingsHint": "The warning, and how many sessions it starts above, can be changed in Settings under Sessions.",
+    "confirm": "Open All"
+  },
   "terminal": {
     "newTab": "Terminal {{count}}",
     "newLocalTerminal": "New local terminal",
@@ -272,6 +281,8 @@
     "scrollRight": "Scroll tabs right",
     "processExited": "[Process exited]",
     "connectionFailed": "Connection failed: {{message}}",
+    "connectionFailedFor": "{{name}}: connection failed: {{message}}",
+    "connectionFailedMore": "Other sessions that could not be opened: {{count}}",
     "sshConnectionFailed": "SSH connection failed: {{message}}",
     "tabContextReconnect": "Reconnect",
     "reconnectHint": "[Press Enter to reconnect]",
@@ -372,6 +383,10 @@
     "toastAutoDismissHint": "When enabled, toast notifications are automatically dismissed after a set number of seconds. When disabled, notifications stay until manually closed.",
     "toastDismissSecondsLabel": "Dismiss after",
     "confirmOnQuitHint": "When enabled, a confirmation dialog is shown before quitting if there are open terminal tabs. When disabled, the application closes immediately on Ctrl+Q / Cmd+Q regardless of open sessions.",
+    "confirmOpenAllLabel": "Warn before opening many sessions at once",
+    "confirmOpenAllHint": "Open All Sessions, in a folder's context menu, asks first when it would open more sessions than the number below.",
+    "openAllThresholdLabel": "Warn when opening more sessions than",
+    "openAllThresholdHint": "A whole number from 1 to 300. Default: 10.",
     "autoCheckUpdatesLabel": "Check for updates on startup",
     "autoCheckUpdatesHint": "When enabled, the app silently checks for a newer version each time it starts and shows a dialog if one is available. You can always check manually via Help → Check for Updates…",
     "quitConfirmMessage": "There are {{count}} open session(s). Are you sure you want to quit?",

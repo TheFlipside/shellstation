@@ -21,6 +21,7 @@
     "moveDown": "Aşağı Taşı",
     "delete": "Sil",
     "connect": "Bağlan",
+    "openAll": "Tüm oturumları aç",
     "edit": "Düzenle",
     "clone": "Oturumu Klonla",
     "sortAlphabetically": "Alfabetik sırala",
@@ -253,6 +254,14 @@
     "confirm": "Yapıştır",
     "truncated": "Önizleme kısaltıldı; tam içerik yapıştırılacak."
   },
+  "openAll": {
+    "title": "Tüm oturumları aç",
+    "message": "“{{name}}” ve altındaki klasörlerdeki her oturuma bağlantı açılsın mı?",
+    "count": "Açılacak oturum sayısı: {{count}}",
+    "dontWarnAgain": "Bir daha uyarma",
+    "settingsHint": "Uyarı ve kaç oturumun üzerinde gösterileceği, Ayarlar'daki Oturumlar bölümünden değiştirilebilir.",
+    "confirm": "Tümünü aç"
+  },
   "terminal": {
     "newTab": "Terminal {{count}}",
     "newLocalTerminal": "Yeni yerel terminal",
@@ -271,6 +280,8 @@
     "scrollRight": "Sekmeleri sağa kaydır",
     "processExited": "[İşlem sonlandı]",
     "connectionFailed": "Bağlantı hatası: {{message}}",
+    "connectionFailedFor": "{{name}}: bağlantı hatası: {{message}}",
+    "connectionFailedMore": "Açılamayan diğer oturumlar: {{count}}",
     "sshConnectionFailed": "SSH bağlantı hatası: {{message}}",
     "tabContextReconnect": "Yeniden Bağlan",
     "reconnectHint": "[Yeniden bağlanmak için Enter tuşuna basın]",
@@ -371,6 +382,10 @@
     "toastAutoDismissHint": "Etkinleştirildiğinde toast bildirimleri belirlenen saniye sonra otomatik olarak gizlenir.",
     "toastDismissSecondsLabel": "Gizleme süresi",
     "confirmOnQuitHint": "Etkinleştirildiğinde terminal sekmeleri açıkken çıkmadan önce onay gösterilir. Devre dışı bırakıldığında Ctrl+Q / Cmd+Q ile hemen kapatılır.",
+    "confirmOpenAllLabel": "Aynı anda çok sayıda oturum açmadan önce uyar",
+    "confirmOpenAllHint": "Bir klasörün bağlam menüsündeki “Tüm oturumları aç”, aşağıdaki sayıdan fazla oturum açılacaksa önce sorar.",
+    "openAllThresholdLabel": "Şu sayıdan fazla oturum açılırken uyar",
+    "openAllThresholdHint": "1 ile 300 arasında bir tam sayı. Varsayılan: 10.",
     "autoCheckUpdatesLabel": "Başlangıçta güncellemeleri denetle",
     "autoCheckUpdatesHint": "Etkinleştirildiğinde, uygulama her başlatıldığında sessizce yeni bir sürüm olup olmadığını kontrol eder ve varsa bir iletişim kutusu gösterir. Her zaman Yardım → Güncellemeleri Denetle… aracılığıyla manuel olarak kontrol edebilirsiniz.",
     "quitConfirmMessage": "{{count}} açık oturum var. Çıkmak istediğinizden emin misiniz?",

@@ -240,6 +240,7 @@ describe("importSettings", () => {
     "autoCheckForUpdates",
     "confirmOnQuit",
     "confirmOnCloseTab",
+    "confirmOpenAll",
   ] as const)("can switch the safety setting %s on, but never off", async (key) => {
     useSettingsStore.setState({ [key]: false });
     await importSettings({ [key]: true });
@@ -259,10 +260,29 @@ describe("importSettings", () => {
     },
   );
 
+  // A higher number lets Open All Sessions start more connections without
+  // asking, so a file can only bring it down, and only to a number the
+  // Settings dialog takes.
+  it("can lower the number of sessions Open All warns above, but never raise it", async () => {
+    useSettingsStore.setState({ openAllThreshold: 10 });
+    for (const value of [50, 300, 10]) {
+      await importSettings({ openAllThreshold: value });
+      expect(useSettingsStore.getState().openAllThreshold).toBe(10);
+    }
+    await importSettings({ openAllThreshold: 4 });
+    expect(useSettingsStore.getState().openAllThreshold).toBe(4);
+    for (const value of [0, -1, 2.5, "2", null]) {
+      await importSettings({ openAllThreshold: value });
+      expect(useSettingsStore.getState().openAllThreshold).toBe(4);
+    }
+  });
+
   it("leaves out what an export would weaken, even this machine's own", async () => {
     useSettingsStore.setState({
       confirmOnQuit: false,
       confirmOnCloseTab: false,
+      confirmOpenAll: false,
+      openAllThreshold: 300,
       pasteOnRightClick: true,
       copyOnSelect: true,
       closeOnDisconnect: true,
@@ -274,6 +294,8 @@ describe("importSettings", () => {
     expect(useSettingsStore.getState()).toMatchObject({
       confirmOnQuit: true,
       confirmOnCloseTab: true,
+      confirmOpenAll: true,
+      openAllThreshold: 10,
       pasteOnRightClick: false,
       copyOnSelect: false,
       closeOnDisconnect: false,
@@ -897,6 +919,7 @@ describe("settings left in localStorage", () => {
     copyOnSelect: false,
     pasteOnRightClick: false,
     confirmMultilinePaste: false,
+    confirmOpenAll: true,
     toastAutoDismiss: true,
     autoCheckForUpdates: true,
   };
@@ -964,6 +987,24 @@ describe("settings left in localStorage", () => {
       storeState({ terminalFontSize: value });
       await useSettingsStore.persist.rehydrate();
       expect(useSettingsStore.getState().terminalFontSize).toBe(14);
+    },
+  );
+
+  it.each([[0], [301], [2.5], ["20"], [null], [{}]])(
+    "uses the default number for Open All's warning when %j is stored",
+    async (value) => {
+      storeState({ openAllThreshold: value });
+      await useSettingsStore.persist.rehydrate();
+      expect(useSettingsStore.getState().openAllThreshold).toBe(10);
+    },
+  );
+
+  it.each([[1], [25], [300]])(
+    "reads a stored number of %d for Open All's warning",
+    async (value) => {
+      storeState({ openAllThreshold: value });
+      await useSettingsStore.persist.rehydrate();
+      expect(useSettingsStore.getState().openAllThreshold).toBe(value);
     },
   );
 

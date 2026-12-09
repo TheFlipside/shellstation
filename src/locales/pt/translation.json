@@ -21,6 +21,7 @@
     "moveDown": "Mover para baixo",
     "delete": "Excluir",
     "connect": "Conectar",
+    "openAll": "Abrir todas as sessões",
     "edit": "Editar",
     "clone": "Clonar sessão",
     "sortAlphabetically": "Ordenar alfabeticamente",
@@ -253,6 +254,14 @@
     "confirm": "Colar",
     "truncated": "Pré-visualização truncada; o conteúdo completo será colado."
   },
+  "openAll": {
+    "title": "Abrir todas as sessões",
+    "message": "Abrir uma conexão com cada sessão em “{{name}}” e nas pastas abaixo dela?",
+    "count": "Sessões a abrir: {{count}}",
+    "dontWarnAgain": "Não avisar novamente",
+    "settingsHint": "O aviso, e a partir de quantas sessões ele aparece, podem ser alterados em Configurações, em Sessões.",
+    "confirm": "Abrir todas"
+  },
   "terminal": {
     "newTab": "Terminal {{count}}",
     "newLocalTerminal": "Novo terminal local",
@@ -271,6 +280,8 @@
     "scrollRight": "Rolar abas para a direita",
     "processExited": "[Processo encerrado]",
     "connectionFailed": "Falha na conexão: {{message}}",
+    "connectionFailedFor": "{{name}}: falha na conexão: {{message}}",
+    "connectionFailedMore": "Outras sessões que não puderam ser abertas: {{count}}",
     "sshConnectionFailed": "Falha na conexão SSH: {{message}}",
     "tabContextReconnect": "Reconectar",
     "reconnectHint": "[Pressione Enter para reconectar]",
@@ -371,6 +382,10 @@
     "toastAutoDismissHint": "Quando ativado, as notificações toast são ocultadas automaticamente após um número definido de segundos. Quando desativado, as notificações permanecem visíveis até serem fechadas manualmente.",
     "toastDismissSecondsLabel": "Ocultar após",
     "confirmOnQuitHint": "Quando ativado, um diálogo de confirmação é exibido antes de sair se houver abas de terminal abertas. Quando desativado, a aplicação fecha imediatamente com Ctrl+Q / Cmd+Q.",
+    "confirmOpenAllLabel": "Avisar antes de abrir muitas sessões de uma vez",
+    "confirmOpenAllHint": "“Abrir todas as sessões”, no menu de contexto de uma pasta, pergunta antes quando abriria mais sessões do que o número abaixo.",
+    "openAllThresholdLabel": "Avisar ao abrir mais sessões que",
+    "openAllThresholdHint": "Um número inteiro de 1 a 300. Padrão: 10.",
     "autoCheckUpdatesLabel": "Verificar atualizações ao iniciar",
     "autoCheckUpdatesHint": "Quando ativado, o aplicativo verifica silenciosamente se há uma versão mais recente toda vez que é iniciado e mostra um diálogo se houver uma disponível. Você sempre pode verificar manualmente em Ajuda → Verificar atualizações…",
     "quitConfirmMessage": "Há {{count}} sessão(ões) aberta(s). Tem certeza de que deseja sair?",

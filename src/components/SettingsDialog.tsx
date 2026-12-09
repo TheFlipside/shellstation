@@ -41,6 +41,7 @@ import {
   type SectionSelection,
 } from "../dataTransfer";
 import { SecureCrtImportDialog } from "./SecureCrtImportDialog";
+import { OPEN_ALL_THRESHOLD, isOpenAllThreshold } from "../openAll";
 import {
   hasSecureCrtContent,
   importSecureCrtButtons,
@@ -164,6 +165,10 @@ export function SettingsDialog({ onClose }: SettingsDialogProps): React.JSX.Elem
     setPasteOnRightClick,
     confirmMultilinePaste,
     setConfirmMultilinePaste,
+    confirmOpenAll,
+    setConfirmOpenAll,
+    openAllThreshold,
+    setOpenAllThreshold,
     restrictPrivateIps,
     setRestrictPrivateIps,
     autoRefreshInterval,
@@ -208,6 +213,10 @@ export function SettingsDialog({ onClose }: SettingsDialogProps): React.JSX.Elem
   const previewSplitAt = previewText.lastIndexOf(" ") + 1;
   const previewHead = previewText.slice(0, previewSplitAt);
   const previewSelectedWord = previewText.slice(previewSplitAt);
+
+  // What is typed into the field for the number of sessions Open All warns
+  // above, while it is no number the setting takes; `null` shows the setting.
+  const [openAllDraft, setOpenAllDraft] = useState<string | null>(null);
 
   // Database config — local state, loaded from backend
   const [dbBackend, setDbBackend] = useState<"sqlite" | "postgres">("sqlite");
@@ -904,6 +913,46 @@ export function SettingsDialog({ onClose }: SettingsDialogProps): React.JSX.Elem
             ?
           </span>
         </div>
+        <div className="dialog-field dialog-field-row">
+          <input
+            type="checkbox"
+            id="settings-confirm-open-all"
+            checked={confirmOpenAll}
+            onChange={(e) => {
+              setConfirmOpenAll(e.target.checked);
+            }}
+          />
+          <label htmlFor="settings-confirm-open-all">{t("settings.confirmOpenAllLabel")}</label>
+          <span className="settings-help" title={t("settings.confirmOpenAllHint")}>
+            ?
+          </span>
+        </div>
+        {confirmOpenAll && (
+          <div className="dialog-field">
+            <label htmlFor="settings-open-all-threshold">
+              {t("settings.openAllThresholdLabel")}
+            </label>
+            <input
+              id="settings-open-all-threshold"
+              type="number"
+              value={openAllDraft ?? String(openAllThreshold)}
+              min={OPEN_ALL_THRESHOLD.min}
+              max={OPEN_ALL_THRESHOLD.max}
+              step={1}
+              onChange={(e) => {
+                setOpenAllDraft(e.target.value);
+                const count = Number(e.target.value);
+                if (isOpenAllThreshold(count)) setOpenAllThreshold(count);
+              }}
+              onBlur={() => {
+                setOpenAllDraft(null);
+              }}
+            />
+            <span className="settings-help" title={t("settings.openAllThresholdHint")}>
+              ?
+            </span>
+          </div>
+        )}
         <div className="dialog-field dialog-field-row">
           <input
             type="checkbox"

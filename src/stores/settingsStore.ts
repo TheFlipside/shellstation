@@ -2,6 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { create } from "zustand";
 import { persist } from "zustand/middleware";
 import i18n from "../i18n";
+import { DEFAULT_OPEN_ALL_THRESHOLD, isOpenAllThreshold } from "../openAll";
 
 export type ThemeMode = "dark" | "light" | "system";
 
@@ -161,6 +162,13 @@ interface SettingsState {
   pasteOnRightClick: boolean;
   confirmMultilinePaste: boolean;
   /**
+   * Ask before **Open All Sessions** opens more sessions than
+   * `openAllThreshold`. Default `true`.
+   */
+  confirmOpenAll: boolean;
+  /** How many sessions Open All may open without asking: 1 to 300, default 10. */
+  openAllThreshold: number;
+  /**
    * This and the other three connection settings are the backend's: the
    * store only shows them (see `loadConnectionSettings`), and their setters
    * change them in the backend.
@@ -195,6 +203,8 @@ interface SettingsState {
   setCopyOnSelect: (value: boolean) => void;
   setPasteOnRightClick: (value: boolean) => void;
   setConfirmMultilinePaste: (value: boolean) => void;
+  setConfirmOpenAll: (value: boolean) => void;
+  setOpenAllThreshold: (count: number) => void;
   /**
    * Switching the check off makes the backend ask in a native dialog; the
    * store follows whatever the user chose there.
@@ -275,6 +285,7 @@ const BOOLEAN_SETTING_FALLBACKS = {
   copyOnSelect: false,
   pasteOnRightClick: false,
   confirmMultilinePaste: true,
+  confirmOpenAll: true,
   toastAutoDismiss: true,
   autoCheckForUpdates: true,
 } satisfies Record<BooleanSettingKey, boolean>;
@@ -468,6 +479,8 @@ export const useSettingsStore = create<SettingsState>()(
       copyOnSelect: false,
       pasteOnRightClick: false,
       confirmMultilinePaste: false,
+      confirmOpenAll: true,
+      openAllThreshold: DEFAULT_OPEN_ALL_THRESHOLD,
       restrictPrivateIps: false,
       autoRefreshInterval: 0,
       connectTimeout: 10,
@@ -597,6 +610,12 @@ export const useSettingsStore = create<SettingsState>()(
       },
       setConfirmMultilinePaste: (value: boolean) => {
         set({ confirmMultilinePaste: value });
+      },
+      setConfirmOpenAll: (value: boolean) => {
+        set({ confirmOpenAll: value });
+      },
+      setOpenAllThreshold: (count: number) => {
+        if (isOpenAllThreshold(count)) set({ openAllThreshold: count });
       },
       setRestrictPrivateIps: async (value: boolean) => {
         const wasOn = get().restrictPrivateIps;
@@ -732,6 +751,11 @@ export const useSettingsStore = create<SettingsState>()(
               (state.autoRefreshInterval < 5 || state.autoRefreshInterval > 3600))
           ) {
             state.autoRefreshInterval = 0;
+          }
+          // The range the setter allows. A number that is no whole one, or
+          // none, would compare oddly with a count of sessions.
+          if (!isOpenAllThreshold(state.openAllThreshold)) {
+            state.openAllThreshold = DEFAULT_OPEN_ALL_THRESHOLD;
           }
           // Sanitize toast dismiss seconds (must be a positive finite number
           // within a sane upper bound).
@@ -952,6 +976,17 @@ const SETTING_IMPORTERS: Readonly<Record<ExportableSettingKey, SettingImporter>>
   }),
   confirmMultilinePaste: importEnableOnly((s) => {
     s.setConfirmMultilinePaste(true);
+  }),
+  // Opening every session of a folder at once can start hundreds of
+  // connections, each with the user's credentials: a file may switch the
+  // warning on and bring it down to fewer sessions, but not the reverse.
+  confirmOpenAll: importEnableOnly((s) => {
+    s.setConfirmOpenAll(true);
+  }),
+  // Compared with the live store, not with `s`, a copy taken when the
+  // import began.
+  openAllThreshold: importNumber((s, v) => {
+    if (v < useSettingsStore.getState().openAllThreshold) s.setOpenAllThreshold(v);
   }),
   restrictPrivateIps: importEnableOnly((s) => s.setRestrictPrivateIps(true)),
   autoRefreshInterval: importNumber((s, v) => {

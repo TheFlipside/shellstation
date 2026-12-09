@@ -21,6 +21,7 @@
     "moveDown": "Descendre",
     "delete": "Supprimer",
     "connect": "Connecter",
+    "openAll": "Ouvrir toutes les sessions",
     "edit": "Modifier",
     "clone": "Cloner la session",
     "sortAlphabetically": "Trier par ordre alphabétique",
@@ -253,6 +254,14 @@
     "confirm": "Coller",
     "truncated": "Aperçu tronqué ; le contenu complet sera collé."
   },
+  "openAll": {
+    "title": "Ouvrir toutes les sessions",
+    "message": "Ouvrir une connexion à chaque session de « {{name}} » et des dossiers qu'il contient ?",
+    "count": "Sessions à ouvrir : {{count}}",
+    "dontWarnAgain": "Ne plus m'avertir",
+    "settingsHint": "L'avertissement, et le nombre de sessions au-delà duquel il apparaît, se modifient dans Paramètres, sous Sessions.",
+    "confirm": "Tout ouvrir"
+  },
   "terminal": {
     "newTab": "Terminal {{count}}",
     "newLocalTerminal": "Nouveau terminal local",
@@ -271,6 +280,8 @@
     "scrollRight": "Défiler les onglets vers la droite",
     "processExited": "[Processus terminé]",
     "connectionFailed": "Échec de la connexion : {{message}}",
+    "connectionFailedFor": "{{name}} : échec de la connexion : {{message}}",
+    "connectionFailedMore": "Autres sessions qui n'ont pas pu être ouvertes : {{count}}",
     "sshConnectionFailed": "Échec de la connexion SSH : {{message}}",
     "tabContextReconnect": "Reconnecter",
     "reconnectHint": "[Appuyez sur Entrée pour reconnecter]",
@@ -371,6 +382,10 @@
     "toastAutoDismissHint": "Lorsqu'activé, les notifications toast sont automatiquement masquées après un nombre défini de secondes. Lorsque désactivé, les notifications restent visibles jusqu'à fermeture manuelle.",
     "toastDismissSecondsLabel": "Masquer après",
     "confirmOnQuitHint": "Lorsqu'activé, une boîte de dialogue de confirmation s'affiche avant de quitter si des onglets de terminal sont ouverts. Lorsque désactivé, l'application se ferme immédiatement avec Ctrl+Q / Cmd+Q.",
+    "confirmOpenAllLabel": "Avertir avant d'ouvrir de nombreuses sessions à la fois",
+    "confirmOpenAllHint": "« Ouvrir toutes les sessions », dans le menu contextuel d'un dossier, demande d'abord confirmation s'il ouvrirait plus de sessions que le nombre ci-dessous.",
+    "openAllThresholdLabel": "Avertir à l'ouverture de plus de sessions que",
+    "openAllThresholdHint": "Un nombre entier de 1 à 300. Par défaut : 10.",
     "autoCheckUpdatesLabel": "Rechercher des mises à jour au démarrage",
     "autoCheckUpdatesHint": "Si activé, l'application vérifie silencieusement la disponibilité d'une nouvelle version à chaque démarrage et affiche une boîte de dialogue si une mise à jour est disponible. Vous pouvez toujours vérifier manuellement via Aide → Rechercher des mises à jour…",
     "quitConfirmMessage": "Il y a {{count}} session(s) ouverte(s). Êtes-vous sûr de vouloir quitter ?",

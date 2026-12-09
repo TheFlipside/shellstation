@@ -21,6 +21,7 @@
     "moveDown": "Omlaag",
     "delete": "Verwijderen",
     "connect": "Verbinden",
+    "openAll": "Alle sessies openen",
     "edit": "Bewerken",
     "clone": "Sessie klonen",
     "sortAlphabetically": "Alfabetisch sorteren",
@@ -253,6 +254,14 @@
     "confirm": "Plakken",
     "truncated": "Voorbeeld is afgekapt; de volledige inhoud wordt geplakt."
   },
+  "openAll": {
+    "title": "Alle sessies openen",
+    "message": "Een verbinding openen met elke sessie in ‘{{name}}’ en in de mappen daaronder?",
+    "count": "Te openen sessies: {{count}}",
+    "dontWarnAgain": "Niet meer waarschuwen",
+    "settingsHint": "De waarschuwing, en vanaf hoeveel sessies ze verschijnt, kun je wijzigen in Instellingen onder Sessies.",
+    "confirm": "Alle openen"
+  },
   "terminal": {
     "newTab": "Terminal {{count}}",
     "newLocalTerminal": "Nieuwe lokale terminal",
@@ -271,6 +280,8 @@
     "scrollRight": "Tabbladen naar rechts scrollen",
     "processExited": "[Proces beëindigd]",
     "connectionFailed": "Verbinding mislukt: {{message}}",
+    "connectionFailedFor": "{{name}}: verbinding mislukt: {{message}}",
+    "connectionFailedMore": "Overige sessies die niet konden worden geopend: {{count}}",
     "sshConnectionFailed": "SSH-verbinding mislukt: {{message}}",
     "tabContextReconnect": "Opnieuw verbinden",
     "reconnectHint": "[Druk op Enter om opnieuw te verbinden]",
@@ -371,6 +382,10 @@
     "toastAutoDismissHint": "Indien ingeschakeld worden toastmeldingen automatisch verborgen na een ingesteld aantal seconden.",
     "toastDismissSecondsLabel": "Verbergen na",
     "confirmOnQuitHint": "Indien ingeschakeld wordt een bevestigingsdialoog getoond voordat u afsluit als er terminaltabbladen open zijn. Indien uitgeschakeld sluit de applicatie direct met Ctrl+Q / Cmd+Q.",
+    "confirmOpenAllLabel": "Waarschuwen voordat veel sessies tegelijk worden geopend",
+    "confirmOpenAllHint": "‘Alle sessies openen’ in het contextmenu van een map vraagt eerst om bevestiging als er meer sessies zouden worden geopend dan het aantal hieronder.",
+    "openAllThresholdLabel": "Waarschuwen bij het openen van meer sessies dan",
+    "openAllThresholdHint": "Een geheel getal van 1 tot 300. Standaard: 10.",
     "autoCheckUpdatesLabel": "Bij opstarten controleren op updates",
     "autoCheckUpdatesHint": "Indien ingeschakeld controleert de app bij elke start stil op een nieuwere versie en toont een dialoog als er één beschikbaar is. Je kunt altijd handmatig controleren via Help → Controleren op updates…",
     "quitConfirmMessage": "Er zijn {{count}} open sessie(s). Weet u zeker dat u wilt afsluiten?",

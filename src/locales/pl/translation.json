@@ -21,6 +21,7 @@
     "moveDown": "W dół",
     "delete": "Usuń",
     "connect": "Połącz",
+    "openAll": "Otwórz wszystkie sesje",
     "edit": "Edytuj",
     "clone": "Klonuj sesję",
     "sortAlphabetically": "Sortuj alfabetycznie",
@@ -253,6 +254,14 @@
     "confirm": "Wklej",
     "truncated": "Podgląd skrócony; zostanie wklejona pełna zawartość."
   },
+  "openAll": {
+    "title": "Otwórz wszystkie sesje",
+    "message": "Otworzyć połączenie z każdą sesją w „{{name}}” i w folderach poniżej?",
+    "count": "Sesje do otwarcia: {{count}}",
+    "dontWarnAgain": "Nie ostrzegaj ponownie",
+    "settingsHint": "Ostrzeżenie i liczbę sesji, powyżej której się pojawia, można zmienić w Ustawieniach, w sekcji Sesje.",
+    "confirm": "Otwórz wszystkie"
+  },
   "terminal": {
     "newTab": "Terminal {{count}}",
     "newLocalTerminal": "Nowy lokalny terminal",
@@ -271,6 +280,8 @@
     "scrollRight": "Przewiń karty w prawo",
     "processExited": "[Proces zakończony]",
     "connectionFailed": "Błąd połączenia: {{message}}",
+    "connectionFailedFor": "{{name}}: błąd połączenia: {{message}}",
+    "connectionFailedMore": "Pozostałe sesje, których nie udało się otworzyć: {{count}}",
     "sshConnectionFailed": "Błąd połączenia SSH: {{message}}",
     "tabContextReconnect": "Połącz ponownie",
     "reconnectHint": "[Naciśnij Enter, aby połączyć ponownie]",
@@ -371,6 +382,10 @@
     "toastAutoDismissHint": "Po włączeniu powiadomienia toast są automatycznie ukrywane po określonej liczbie sekund. Po wyłączeniu powiadomienia pozostają widoczne do ręcznego zamknięcia.",
     "toastDismissSecondsLabel": "Ukryj po",
     "confirmOnQuitHint": "Po włączeniu przed wyjściem wyświetlane jest okno potwierdzenia, jeśli są otwarte karty terminala. Po wyłączeniu aplikacja zamyka się natychmiast po Ctrl+Q / Cmd+Q.",
+    "confirmOpenAllLabel": "Ostrzegaj przed otwarciem wielu sesji naraz",
+    "confirmOpenAllHint": "„Otwórz wszystkie sesje” w menu kontekstowym folderu najpierw pyta, gdy otworzyłoby więcej sesji niż liczba poniżej.",
+    "openAllThresholdLabel": "Ostrzegaj przy otwieraniu więcej sesji niż",
+    "openAllThresholdHint": "Liczba całkowita od 1 do 300. Domyślnie: 10.",
     "autoCheckUpdatesLabel": "Sprawdź aktualizacje przy uruchomieniu",
     "autoCheckUpdatesHint": "Po włączeniu aplikacja przy każdym uruchomieniu po cichu sprawdza dostępność nowszej wersji i wyświetla okno dialogowe, jeśli jest dostępna. Zawsze możesz sprawdzić ręcznie przez Pomoc → Sprawdź aktualizacje…",
     "quitConfirmMessage": "Otwartych jest {{count}} sesja(-e). Czy na pewno chcesz wyjść?",

@@ -58,6 +58,9 @@ import { SettingsDialog } from "./SettingsDialog";
 import { CredentialManager } from "./CredentialManager";
 import { LoginSequenceManager } from "./LoginSequenceManager";
 import { FolderLoginSequenceDialog } from "./FolderLoginSequenceDialog";
+import { OpenAllDialog } from "./OpenAllDialog";
+import { sessionsUnderFolder } from "../openAll";
+import { nameForNotice, textForNotice } from "../sessionLogNotice";
 import { useAppStore } from "../stores/appStore";
 import { useSettingsStore } from "../stores/settingsStore";
 import { useHighlightStore } from "../stores/highlightStore";
@@ -66,6 +69,12 @@ import { useLoginSequenceStore } from "../stores/loginSequenceStore";
 
 // eslint-disable-next-line @typescript-eslint/no-empty-function
 const noop = (): void => {};
+
+/** How many of a batch's failures Open All Sessions tells each by itself. */
+const OPEN_ALL_FAILURES_TOLD = 5;
+
+/** How much of a backend's error a failure toast of Open All quotes, in characters. */
+const MAX_ERROR_CHARS = 300;
 
 /**
  * Show why the backend refused to save a folder or session, which it does
@@ -197,6 +206,12 @@ export function SessionSidebar(): React.JSX.Element {
   const [bulkEditFolder, setBulkEditFolder] = useState<{
     id: string;
     name: string;
+  } | null>(null);
+  // A folder whose sessions Open All would open more of than the warning
+  // starts above, while the user is asked.
+  const [openAllFolder, setOpenAllFolder] = useState<{
+    name: string;
+    sessionIds: string[];
   } | null>(null);
   // The item being dragged, and what dropping it where the pointer is would
   // do, which is what the tree marks. The ref has the drop that the state
@@ -342,6 +357,56 @@ export function SessionSidebar(): React.JSX.Element {
       });
     },
     [connectSession, t],
+  );
+
+  // Open All Sessions: the first failures are told each by itself, naming
+  // its session, since a batch can fail for some sessions and not for
+  // others; the rest in one toast at the end, so that a folder of many
+  // sessions that fail, as another user's shared one can be, does not push
+  // the user's other toasts out. The backend's error can quote a host or
+  // user name another user wrote, so it is quoted as the name is.
+  const openSessions = useCallback(
+    (sessionIds: readonly string[]): void => {
+      const toasts = useToastStore.getState();
+      let failed = 0;
+      useSessionStore
+        .getState()
+        .connectSessions(sessionIds, (session, err) => {
+          failed += 1;
+          if (failed > OPEN_ALL_FAILURES_TOLD) return;
+          const msg = err instanceof Error ? err.message : String(err);
+          toasts.addToast(
+            t("terminal.connectionFailedFor", {
+              name: nameForNotice(session.name),
+              message: textForNotice(msg, MAX_ERROR_CHARS),
+            }),
+          );
+        })
+        .then(() => {
+          const untold = failed - OPEN_ALL_FAILURES_TOLD;
+          if (untold > 0) {
+            toasts.addToast(t("terminal.connectionFailedMore", { count: String(untold) }));
+          }
+        })
+        .catch(noop);
+    },
+    [t],
+  );
+
+  // Opens them at once up to the number the warning starts above, and asks
+  // first beyond it, unless the user has switched the warning off.
+  const handleOpenAll = useCallback(
+    (folder: Folder): void => {
+      const sessionIds = sessionsUnderFolder(folders, sessions, folder.id).map((s) => s.id);
+      if (sessionIds.length === 0) return;
+      const { confirmOpenAll, openAllThreshold } = useSettingsStore.getState();
+      if (confirmOpenAll && sessionIds.length > openAllThreshold) {
+        setOpenAllFolder({ name: folder.name, sessionIds });
+        return;
+      }
+      openSessions(sessionIds);
+    },
+    [folders, sessions, openSessions],
   );
 
   // Consume a pending scroll request after the tree has rendered. Used by
@@ -867,7 +932,19 @@ export function SessionSidebar(): React.JSX.Element {
       // When isOwner is true, folder is guaranteed to be defined (owner equality
       // requires a non-undefined left side). Cast once for the visibility toggle.
       const ownerFolder = isOwner ? folder : null;
+      // Whoever's the folder is: a session is connected to by the user's
+      // own login, which the backend checks for each.
+      const hasSessions = folder
+        ? sessionsUnderFolder(folders, sessions, folder.id).length > 0
+        : false;
       return [
+        {
+          label: t("contextMenu.openAll"),
+          disabled: !hasSessions,
+          onClick: () => {
+            if (folder) handleOpenAll(folder);
+          },
+        },
         ...(!isPg || isOwner
           ? [
               {
@@ -1143,6 +1220,7 @@ export function SessionSidebar(): React.JSX.Element {
     loadAll,
     cloneSession,
     handleSessionDoubleClick,
+    handleOpenAll,
     selectParentRow,
     deleteFolder,
     deleteSession,
@@ -1894,6 +1972,20 @@ export function SessionSidebar(): React.JSX.Element {
         />
       )}
 
+      {openAllFolder && (
+        <OpenAllDialog
+          folderName={openAllFolder.name}
+          count={openAllFolder.sessionIds.length}
+          onConfirm={(warnAgain) => {
+            if (!warnAgain) useSettingsStore.getState().setConfirmOpenAll(false);
+            setOpenAllFolder(null);
+            openSessions(openAllFolder.sessionIds);
+          }}
+          onCancel={() => {
+            setOpenAllFolder(null);
+          }}
+        />
+      )}
       {confirmDialog && (
         <ConfirmDialog
           message={confirmDialog.message}

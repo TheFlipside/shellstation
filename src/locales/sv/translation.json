@@ -21,6 +21,7 @@
     "moveDown": "Flytta ned",
     "delete": "Ta bort",
     "connect": "Anslut",
+    "openAll": "Öppna alla sessioner",
     "edit": "Redigera",
     "clone": "Klona session",
     "sortAlphabetically": "Sortera alfabetiskt",
@@ -253,6 +254,14 @@
     "confirm": "Klistra in",
     "truncated": "Förhandsgranskningen är avkortad; det fullständiga innehållet klistras in."
   },
+  "openAll": {
+    "title": "Öppna alla sessioner",
+    "message": "Öppna en anslutning till varje session i ”{{name}}” och i mapparna under den?",
+    "count": "Sessioner att öppna: {{count}}",
+    "dontWarnAgain": "Varna inte igen",
+    "settingsHint": "Varningen, och över hur många sessioner den visas, kan ändras i Inställningar under Sessioner.",
+    "confirm": "Öppna alla"
+  },
   "terminal": {
     "newTab": "Terminal {{count}}",
     "newLocalTerminal": "Ny lokal terminal",
@@ -271,6 +280,8 @@
     "scrollRight": "Skrolla flikar åt höger",
     "processExited": "[Processen avslutad]",
     "connectionFailed": "Anslutningen misslyckades: {{message}}",
+    "connectionFailedFor": "{{name}}: anslutningen misslyckades: {{message}}",
+    "connectionFailedMore": "Övriga sessioner som inte kunde öppnas: {{count}}",
     "sshConnectionFailed": "SSH-anslutningen misslyckades: {{message}}",
     "tabContextReconnect": "Återanslut",
     "reconnectHint": "[Tryck Enter för att återansluta]",
@@ -371,6 +382,10 @@
     "toastAutoDismissHint": "När aktiverat döljs toast-aviseringar automatiskt efter ett inställt antal sekunder.",
     "toastDismissSecondsLabel": "Dölj efter",
     "confirmOnQuitHint": "När aktiverat visas en bekräftelsedialog innan du avslutar om terminalflikar är öppna. När inaktiverat stängs programmet direkt med Ctrl+Q / Cmd+Q.",
+    "confirmOpenAllLabel": "Varna innan många sessioner öppnas på en gång",
+    "confirmOpenAllHint": "”Öppna alla sessioner” i en mapps snabbmeny frågar först när fler sessioner skulle öppnas än antalet nedan.",
+    "openAllThresholdLabel": "Varna när fler sessioner öppnas än",
+    "openAllThresholdHint": "Ett heltal från 1 till 300. Standard: 10.",
     "autoCheckUpdatesLabel": "Sök efter uppdateringar vid start",
     "autoCheckUpdatesHint": "När det är aktiverat söker appen tyst efter en nyare version vid varje start och visar en dialog om en finns tillgänglig. Du kan alltid söka manuellt via Hjälp → Sök efter uppdateringar…",
     "quitConfirmMessage": "Det finns {{count}} öppna session(er). Är du säker på att du vill avsluta?",

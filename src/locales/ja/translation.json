@@ -21,6 +21,7 @@
     "moveDown": "下へ移動",
     "delete": "削除",
     "connect": "接続",
+    "openAll": "すべてのセッションを開く",
     "edit": "編集",
     "clone": "セッションを複製",
     "sortAlphabetically": "アルファベット順に並べ替え",
@@ -253,6 +254,14 @@
     "confirm": "貼り付け",
     "truncated": "プレビューは省略されています。実際には全文が貼り付けられます。"
   },
+  "openAll": {
+    "title": "すべてのセッションを開く",
+    "message": "「{{name}}」とその下のフォルダー内のすべてのセッションに接続しますか？",
+    "count": "開くセッション数: {{count}}",
+    "dontWarnAgain": "今後は警告しない",
+    "settingsHint": "この警告と、警告が出るセッション数は、設定の「セッション」で変更できます。",
+    "confirm": "すべて開く"
+  },
   "terminal": {
     "newTab": "ターミナル {{count}}",
     "newLocalTerminal": "新規ローカルターミナル",
@@ -271,6 +280,8 @@
     "scrollRight": "タブを右にスクロール",
     "processExited": "[プロセス終了]",
     "connectionFailed": "接続失敗: {{message}}",
+    "connectionFailedFor": "{{name}}: 接続失敗: {{message}}",
+    "connectionFailedMore": "ほかに開けなかったセッション数: {{count}}",
     "sshConnectionFailed": "SSH接続失敗: {{message}}",
     "tabContextReconnect": "再接続",
     "reconnectHint": "[Enterキーで再接続]",
@@ -371,6 +382,10 @@
     "toastAutoDismissHint": "有効にすると、トースト通知は設定された秒数後に自動的に非表示になります。無効にすると、手動で閉じるまで通知は表示されたままになります。",
     "toastDismissSecondsLabel": "非表示までの秒数",
     "confirmOnQuitHint": "有効にすると、ターミナルタブが開いている場合、終了前に確認ダイアログが表示されます。無効にすると、Ctrl+Q / Cmd+Qですぐに終了します。",
+    "confirmOpenAllLabel": "多数のセッションを一度に開く前に警告する",
+    "confirmOpenAllHint": "フォルダーのコンテキストメニューの「すべてのセッションを開く」で、下の数を超えるセッションを開く場合に確認します。",
+    "openAllThresholdLabel": "次の数を超えるセッションを開くときに警告",
+    "openAllThresholdHint": "1 から 300 までの整数。既定値: 10。",
     "autoCheckUpdatesLabel": "起動時に更新を確認",
     "autoCheckUpdatesHint": "有効にすると、アプリは起動するたびに新しいバージョンを静かに確認し、利用可能な場合はダイアログを表示します。ヘルプ → 更新を確認… からいつでも手動で確認できます。",
     "quitConfirmMessage": "{{count}}件のセッションが開いています。本当に終了しますか？",

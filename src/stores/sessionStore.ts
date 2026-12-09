@@ -5,6 +5,7 @@ import { useTerminalStore, type TabMeta } from "./terminalStore";
 import { invokeConnect } from "../page";
 import type { Drop } from "../treeDrop";
 import { searchTree, type SearchResults } from "../search";
+import { OPEN_ALL_AT_ONCE, batchTabIndex } from "../openAll";
 
 export type { SearchResults } from "../search";
 
@@ -242,6 +243,19 @@ interface SessionState {
 
   // Connect
   connectSession: (id: string) => Promise<void>;
+  /**
+   * Connect the given sessions, `OPEN_ALL_AT_ONCE` at a time, and open a tab
+   * for each that connects, the tabs in the order of `ids` whatever order
+   * they connect in, with the first of them shown. An id given twice is
+   * connected once. A session that is no longer there by the time its turn
+   * comes is passed over; one that fails is handed to `onFailure`, and the
+   * others go on. Never rejects: resolves once every one has connected or
+   * failed, also where `onFailure` throws.
+   */
+  connectSessions: (
+    ids: readonly string[],
+    onFailure: (session: Session, err: unknown) => void,
+  ) => Promise<void>;
 }
 
 /**
@@ -676,7 +690,114 @@ export const useSessionStore = create<SessionState>((set, get) => ({
     const { type, meta } = sessionTabKind(session);
     useTerminalStore.getState().addTab(connId, session.name, type, meta, session.id);
   },
+
+  connectSessions: async (ids, onFailure) => {
+    // Each session once, at the place it first has.
+    const queue = [...new Set(ids)];
+    // The batch's tabs by the place of their session in `queue`.
+    const opened: (string | undefined)[] = [];
+    // The caller's own failure must not end a worker, and with it the batch,
+    // while the other workers go on connecting.
+    const report = (session: Session, err: unknown): void => {
+      try {
+        onFailure(session, err);
+      } catch {
+        // Nothing to tell it with.
+      }
+    };
+    // The tab the batch itself showed last; `null` before it has shown one.
+    let shownByBatch: string | null = null;
+    let next = 0;
+    const connectNext = async (): Promise<void> => {
+      while (next < queue.length) {
+        const at = next++;
+        const session = get().sessions.find((s) => s.id === queue[at]);
+        if (!session) continue;
+        // Before the connect, so that nothing that could throw stands
+        // between a session that is up and its tab.
+        const { type, meta } = sessionTabKind(session);
+        let connId: string;
+        try {
+          connId = await invokeConnect("session_connect", { id: session.id, cols: 80, rows: 24 });
+        } catch (err) {
+          report(session, err);
+          continue;
+        }
+        const shownBefore = useTerminalStore.getState().activeTabId;
+        try {
+          useTerminalStore.getState().addTab(connId, session.name, type, meta, session.id);
+        } catch (err) {
+          // Without a tab nothing could close the session: it is closed here.
+          invoke(type === "ssh" ? "ssh_disconnect" : "telnet_disconnect", { id: connId }).catch(
+            () => undefined,
+          );
+          report(session, err);
+          continue;
+        }
+        opened[at] = connId;
+        try {
+          placeBatchTab(opened, at);
+        } catch {
+          // The tab is there, where it was added, and its session is up.
+        }
+        try {
+          shownByBatch = showBatchTab(opened, shownBefore, shownByBatch);
+        } catch {
+          // The tab just added is shown, as `addTab` left it.
+        }
+      }
+    };
+    const workers = Array.from({ length: Math.min(OPEN_ALL_AT_ONCE, queue.length) }, connectNext);
+    await Promise.all(workers);
+  },
 }));
+
+/**
+ * Put a tab that a batch has just opened among the batch's others, in the
+ * order of their sessions.
+ */
+function placeBatchTab(opened: readonly (string | undefined)[], at: number): void {
+  const terminals = useTerminalStore.getState();
+  const tabIds = terminals.tabs.map((tab) => tab.id);
+  const to = batchTabIndex(tabIds, opened, at);
+  const own = opened[at];
+  if (to !== null && own !== undefined) terminals.reorderTabs(tabIds.indexOf(own), to);
+}
+
+/**
+ * Which tab is shown once a batch has added one, which `addTab` shows. A
+ * batch's tabs connect in no order, so the one shown would be whichever
+ * connected last: the tab of the batch's first session that is open is
+ * shown instead. But once the batch has shown a tab (`shownByBatch`), and
+ * the user has gone to another since, any other, the batch's own included,
+ * the tab the user went to (`shownBefore`, shown before this one was added)
+ * stays shown: a batch can go on connecting for minutes, and must not take
+ * the user away from where they are typing. A user who has gone back to the
+ * tab the batch showed cannot be told from one who never left it, and is
+ * taken to the batch's first tab as that one would be. Returns the tab the batch now
+ * counts as the one it showed.
+ */
+function showBatchTab(
+  opened: readonly (string | undefined)[],
+  shownBefore: string | null,
+  shownByBatch: string | null,
+): string | null {
+  const terminals = useTerminalStore.getState();
+  const open = new Set(terminals.tabs.map((tab) => tab.id));
+  const userWentElsewhere =
+    shownByBatch !== null &&
+    shownBefore !== null &&
+    shownBefore !== shownByBatch &&
+    open.has(shownBefore);
+  if (userWentElsewhere) {
+    terminals.setActiveTab(shownBefore);
+    return shownByBatch;
+  }
+  const first = opened.find((id) => id !== undefined && open.has(id));
+  if (first === undefined) return shownByBatch;
+  terminals.setActiveTab(first);
+  return first;
+}
 
 /**
  * The tab type and meta for a connection to a saved session. session_connect
