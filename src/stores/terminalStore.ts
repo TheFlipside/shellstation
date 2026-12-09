@@ -25,6 +25,13 @@ export interface TerminalTab {
 
 interface TerminalState {
   tabs: TerminalTab[];
+  /**
+   * The tabs' IDs in the order they were opened, which the terminals are
+   * laid out in whatever order the tab bar shows: xterm.js loses its WebGL
+   * context when its container is moved in the DOM. A reconnect puts the new
+   * session in the old one's place, in the same update as the tab itself.
+   */
+  openOrder: string[];
   activeTabId: string | null;
   addTab: (
     id: string,
@@ -43,16 +50,18 @@ interface TerminalState {
 
 export const useTerminalStore = create<TerminalState>((set, get) => ({
   tabs: [],
+  openOrder: [],
   activeTabId: null,
   addTab: (id: string, title: string, type_: SessionType, meta?: TabMeta, sessionDbId?: string) => {
     set((state) => ({
       tabs: [...state.tabs, { id, title, type: type_, meta, sessionDbId }],
+      openOrder: state.openOrder.includes(id) ? state.openOrder : [...state.openOrder, id],
       activeTabId: id,
     }));
   },
 
   removeTab: (id: string) => {
-    const { tabs, activeTabId } = get();
+    const { tabs, openOrder, activeTabId } = get();
     const index = tabs.findIndex((t) => t.id === id);
     const newTabs = tabs.filter((t) => t.id !== id);
     let newActive = activeTabId;
@@ -67,7 +76,7 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
       }
     }
 
-    set({ tabs: newTabs, activeTabId: newActive });
+    set({ tabs: newTabs, openOrder: openOrder.filter((o) => o !== id), activeTabId: newActive });
   },
 
   setActiveTab: (id: string) => {
@@ -94,6 +103,7 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
       tabs: state.tabs.map((t) =>
         t.id === oldId ? { ...t, id: newId, type, meta, exited: false } : t,
       ),
+      openOrder: state.openOrder.map((o) => (o === oldId ? newId : o)),
       activeTabId: state.activeTabId === oldId ? newId : state.activeTabId,
     }));
   },

@@ -242,9 +242,13 @@ export function SettingsDialog({ onClose }: SettingsDialogProps): React.JSX.Elem
   const [userIdentSaved, setUserIdentSaved] = useState(false);
   const userIdentSavedTimer = useRef<number | null>(null);
 
-  useEffect(() => {
+  // The field follows the identity the app has, where that changes. During
+  // the render, as state that follows another value.
+  const [identShown, setIdentShown] = useState(appUserIdent);
+  if (appUserIdent !== identShown) {
+    setIdentShown(appUserIdent);
     setUserIdentInput(appUserIdent ?? "");
-  }, [appUserIdent]);
+  }
 
   // Clear the "saved" indicator timer on unmount so it cannot fire a
   // setState on a torn-down component.

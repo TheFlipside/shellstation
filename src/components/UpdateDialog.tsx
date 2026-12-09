@@ -89,6 +89,9 @@ export function UpdateDialog(): React.JSX.Element | null {
     if (autoCheckRef.current) return;
     autoCheckRef.current = true;
     if (autoCheckForUpdates) {
+      // A check of the update server, which the effect starts and whose
+      // state it shows: it says "checking" at once, before the answer.
+      // eslint-disable-next-line react-hooks/set-state-in-effect
       void runCheck(false);
     }
   }, [autoCheckForUpdates, runCheck]);

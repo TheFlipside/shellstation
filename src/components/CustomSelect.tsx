@@ -47,10 +47,12 @@ export function CustomSelect({
   }, []);
 
   // A select that stops taking input is closed, so that it does not come back
-  // open, where it was, once it takes input again.
-  useEffect(() => {
-    if (disabled) close();
-  }, [disabled, close]);
+  // open, where it was, once it takes input again. During the render, as
+  // state that follows a prop.
+  if (disabled && (open || focusIndex !== -1)) {
+    setOpen(false);
+    setFocusIndex(-1);
+  }
 
   // A dialog that opens while the list is open closes it: the list is
   // painted above a dialog opened inside the same overlay.
@@ -258,10 +260,9 @@ export function CustomSelect({
   }, []);
 
   useLayoutEffect(() => {
-    if (!open) {
-      setDropdownPos(null);
-      return;
-    }
+    // A closed list is not rendered, so where it was stays until it opens
+    // again and is measured, before it is painted.
+    if (!open) return;
     updatePosition();
     const handleReposition = (): void => {
       updatePosition();

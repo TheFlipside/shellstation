@@ -58,11 +58,13 @@ export default defineConfig(
       ],
 
       // --- React hooks ---
-      // Errors, not warnings: `eslint src/` passes with warnings, and a hook
-      // that misses a dependency runs with values of an earlier render. An
-      // effect that leaves one out on purpose says why where it does.
-      "react-hooks/rules-of-hooks": "error",
-      "react-hooks/exhaustive-deps": "error",
+      // The plugin's recommended set, the React Compiler's rules included,
+      // every one as an error: `eslint src/` passes with warnings, and a hook
+      // that misses a dependency runs with values of an earlier render. Code
+      // that breaks a rule on purpose disables it on that line and says why.
+      ...Object.fromEntries(
+        Object.keys(reactHooks.configs.flat.recommended.rules).map((rule) => [rule, "error"]),
+      ),
 
       // --- Tauri Security ---
       "security/detect-non-literal-fs-filename": "warn", // Critical if using tauri-plugin-fs

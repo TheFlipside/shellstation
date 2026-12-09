@@ -279,3 +279,23 @@ describe("the search after a refresh", () => {
     expect(queries()).toEqual(["labs"]);
   });
 });
+
+describe("the selection when the search ends", () => {
+  it("goes back to the item's row of its own, as the tree has it", () => {
+    for (const end of [
+      () => {
+        store.getState().clearSearch();
+      },
+      () => {
+        type("  ");
+      },
+    ]) {
+      store.getState().selectItem("s-1", "session", "f-1");
+      expect(store.getState().selectedIn).toBe("f-1");
+      end();
+      expect(store.getState().searchResults).toBeNull();
+      expect(store.getState().selectedItemId).toBe("s-1");
+      expect(store.getState().selectedIn).toBeNull();
+    }
+  });
+});

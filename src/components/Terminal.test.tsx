@@ -7,6 +7,7 @@
  * settings store is used so the tests exercise the same
  * `confirmMultilinePaste` path the app does.
  */
+import React from "react";
 import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from "vitest";
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import { invoke } from "@tauri-apps/api/core";
@@ -247,6 +248,21 @@ describe("Terminal paste confirmation", () => {
 
     expect(screen.getByText("pasteConfirm.title")).toBeInTheDocument();
     expect(latestTerminal().paste).not.toHaveBeenCalled();
+  });
+
+  it("pastes confirmed content once, also under StrictMode", () => {
+    // StrictMode runs state updaters twice; a paste sent from one was sent
+    // twice in a development build.
+    const { container } = render(
+      <React.StrictMode>
+        <Terminal sessionId="session-1" sessionType="local" visible />
+      </React.StrictMode>,
+    );
+    firePaste(container, MULTILINE);
+    fireEvent.click(screen.getByText("pasteConfirm.confirm"));
+
+    expect(latestTerminal().paste).toHaveBeenCalledExactlyOnceWith(MULTILINE);
+    expect(screen.queryByText("pasteConfirm.title")).not.toBeInTheDocument();
   });
 
   it("pastes single-line content directly, without a dialog", () => {

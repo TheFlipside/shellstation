@@ -15,7 +15,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { useSessionStore, type Session } from "../stores/sessionStore";
 import { useTerminalStore } from "../stores/terminalStore";
 import { useToastStore } from "../stores/toastStore";
-import { TerminalTabs } from "./TerminalTabs";
+import { TerminalTabs, keepInsertionOrder } from "./TerminalTabs";
 
 interface StubTerminalProps {
   sessionId: string;
@@ -108,7 +108,7 @@ afterEach(() => {
   // clearMocks keeps implementations, so put the default back.
   vi.mocked(invoke).mockImplementation(() => Promise.resolve(undefined as never));
   useSessionStore.setState({ sessions: [] });
-  useTerminalStore.setState({ tabs: [], activeTabId: null });
+  useTerminalStore.setState({ tabs: [], openOrder: [], activeTabId: null });
   useToastStore.setState({ toasts: [] });
 });
 
@@ -448,5 +448,19 @@ describe("TerminalTabs tab strip", () => {
     expect(scrollIntoView).toHaveBeenCalledTimes(1);
     expect(scrollIntoView).toHaveBeenCalledWith({ block: "nearest", inline: "nearest" });
     expect(scrollIntoView.mock.contexts[0]).toBe(screen.getByTitle("db-server"));
+  });
+});
+
+describe("keepInsertionOrder", () => {
+  const tabs = (...ids: string[]): { id: string }[] => ids.map((id) => ({ id }));
+
+  it("keeps the order the tabs were opened in, whatever order they are in now", () => {
+    const opened = ["a", "b", "c"];
+    // Reordered in the tab bar: the terminals stay where they are.
+    expect(keepInsertionOrder(opened, tabs("c", "a", "b"))).toBe(opened);
+    // A tab closed is left out, a new one goes at the end.
+    expect(keepInsertionOrder(opened, tabs("c", "a"))).toEqual(["a", "c"]);
+    expect(keepInsertionOrder(opened, tabs("b", "d", "a", "c"))).toEqual(["a", "b", "c", "d"]);
+    expect(keepInsertionOrder(opened, tabs("b", "d"))).toEqual(["b", "d"]);
   });
 });

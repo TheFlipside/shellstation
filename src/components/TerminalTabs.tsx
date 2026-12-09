@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
@@ -33,11 +33,29 @@ interface TerminalTabsProps {
   uiScale: number;
 }
 
+/**
+ * The order the terminals are laid out in: the order the tabs were opened
+ * (`previous`, the store's `openOrder`), without the tabs that are gone and
+ * with any tab it does not name at the end, or `previous` itself where it
+ * names every tab and no other. Reordering tabs must not reorder their
+ * terminals in the DOM, because xterm.js loses its WebGL context when its
+ * container is moved.
+ */
+export function keepInsertionOrder(previous: string[], tabs: readonly { id: string }[]): string[] {
+  const current = new Set(tabs.map((t) => t.id));
+  const kept = previous.filter((id) => current.has(id));
+  const known = new Set(kept);
+  const added = tabs.map((t) => t.id).filter((id) => !known.has(id));
+  if (added.length === 0 && kept.length === previous.length) return previous;
+  return [...kept, ...added];
+}
+
 export function TerminalTabs({ uiScale }: TerminalTabsProps): React.JSX.Element {
   const { t } = useTranslation();
   const {
     tabs,
     activeTabId,
+    openOrder,
     addTab,
     removeTab,
     setActiveTab,
@@ -51,7 +69,9 @@ export function TerminalTabs({ uiScale }: TerminalTabsProps): React.JSX.Element 
   const isDraggingRef = useRef(false);
   const tabBarRef = useRef<HTMLDivElement>(null);
   const tabScrollRef = useRef<HTMLDivElement>(null);
-  const [dropTargetIndex, setDropTargetIndex] = useState<number | null>(null);
+  // Where a dragged tab would go, and the place it was dragged from, which
+  // the render compares; the ref has the place for the handlers at once.
+  const [dropMark, setDropMark] = useState<{ from: number; to: number } | null>(null);
   const [isOverflowing, setIsOverflowing] = useState(false);
 
   // Detect whether the tab scroll area overflows (needs arrows).
@@ -105,16 +125,9 @@ export function TerminalTabs({ uiScale }: TerminalTabsProps): React.JSX.Element 
   // Stable insertion-order list of tab IDs for rendering Terminal components.
   // Reordering tabs in the store must NOT reorder DOM nodes, because xterm.js
   // loses its WebGL context when its container is detached/reattached.
-  const stableTabIdsRef = useRef<string[]>([]);
-  const currentIds = new Set(tabs.map((t) => t.id));
-  // Append any newly added tabs.
-  for (const tab of tabs) {
-    if (!stableTabIdsRef.current.includes(tab.id)) {
-      stableTabIdsRef.current.push(tab.id);
-    }
-  }
-  // Remove closed tabs.
-  stableTabIdsRef.current = stableTabIdsRef.current.filter((id) => currentIds.has(id));
+  // The store keeps it, so that a reconnect moves no terminal: the new
+  // session takes the old one's place in the same update as its tab.
+  const terminalOrder = useMemo(() => keepInsertionOrder(openOrder, tabs), [openOrder, tabs]);
   const tabById = new Map(tabs.map((t) => [t.id, t]));
 
   const getTabIndexAtX = useCallback(
@@ -148,7 +161,7 @@ export function TerminalTabs({ uiScale }: TerminalTabsProps): React.JSX.Element 
         if (Math.abs(e.clientX - dragStartXRef.current) < DRAG_THRESHOLD) return;
         isDraggingRef.current = true;
       }
-      setDropTargetIndex(getTabIndexAtX(e.clientX));
+      setDropMark({ from: dragIndexRef.current, to: getTabIndexAtX(e.clientX) });
     },
     [getTabIndexAtX],
   );
@@ -162,7 +175,7 @@ export function TerminalTabs({ uiScale }: TerminalTabsProps): React.JSX.Element 
       }
       dragIndexRef.current = null;
       isDraggingRef.current = false;
-      setDropTargetIndex(null);
+      setDropMark(null);
     },
     [getTabIndexAtX, reorderTabs],
   );
@@ -226,7 +239,7 @@ export function TerminalTabs({ uiScale }: TerminalTabsProps): React.JSX.Element 
         addToast(t("terminal.connectionFailed", { message }));
       }
     },
-    [addTab, t, addToast],
+    [addTab, t, addToast, setShowQuickConnect],
   );
 
   const showNextVerifyRequest = useCallback(() => {
@@ -293,7 +306,7 @@ export function TerminalTabs({ uiScale }: TerminalTabsProps): React.JSX.Element 
         destroyTab(id).catch(noop);
       }
     },
-    [confirmOnCloseTab, destroyTab, tabs, t],
+    [confirmOnCloseTab, destroyTab, tabs, t, setConfirmClose],
   );
 
   const destroyMultipleTabs = useCallback(
@@ -325,7 +338,7 @@ export function TerminalTabs({ uiScale }: TerminalTabsProps): React.JSX.Element 
         destroyMultipleTabs(ids).catch(noop);
       }
     },
-    [confirmOnCloseTab, destroyMultipleTabs, tabs, t],
+    [confirmOnCloseTab, destroyMultipleTabs, tabs, t, setConfirmClose],
   );
 
   const cloneTab = useCallback(
@@ -392,12 +405,8 @@ export function TerminalTabs({ uiScale }: TerminalTabsProps): React.JSX.Element 
             void disconnectSession(newConnId, newType);
             return;
           }
-          // Update stableTabIdsRef so the terminal keeps its DOM position.
-          const stableIds = stableTabIdsRef.current;
-          const idx = stableIds.indexOf(tabId);
-          if (idx !== -1) {
-            stableIds[idx] = newConnId;
-          }
+          // The new session takes the tab's place in the order of the
+          // terminals, in the same update, so that it keeps its DOM position.
           replaceTab(tabId, newConnId, newType, newMeta);
         })
         .catch((err: unknown) => {
@@ -571,7 +580,7 @@ export function TerminalTabs({ uiScale }: TerminalTabsProps): React.JSX.Element 
           {tabs.map((tab, index) => (
             <button
               key={tab.id}
-              className={`tab ${tab.id === activeTabId ? "tab-active" : ""}${dropTargetIndex === index && dragIndexRef.current !== null && dragIndexRef.current !== index ? " tab-drop-target" : ""}`}
+              className={`tab ${tab.id === activeTabId ? "tab-active" : ""}${dropMark?.to === index && dropMark.from !== index ? " tab-drop-target" : ""}`}
               onClick={() => {
                 setActiveTab(tab.id);
               }}
@@ -636,7 +645,7 @@ export function TerminalTabs({ uiScale }: TerminalTabsProps): React.JSX.Element 
         </div>
       </div>
       <div className="terminal-pane">
-        {stableTabIdsRef.current.map((id) => {
+        {terminalOrder.map((id) => {
           const tab = tabById.get(id);
           if (!tab) return null;
           return (
@@ -697,6 +706,9 @@ export function TerminalTabs({ uiScale }: TerminalTabsProps): React.JSX.Element 
         <ContextMenu
           x={tabCtx.x}
           y={tabCtx.y}
+          // The items' handlers read refs when they are clicked; building them
+          // reads none, which the rule cannot tell from inside the callback.
+          // eslint-disable-next-line react-hooks/refs
           items={getTabContextItems(tabCtx.tabId)}
           onClose={() => {
             setTabCtx(null);

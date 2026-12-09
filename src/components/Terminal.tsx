@@ -10,6 +10,7 @@ import { readText, writeText } from "@tauri-apps/plugin-clipboard-manager";
 import type { SessionType } from "../stores/terminalStore";
 import { useSettingsStore, ALLOWED_TERMINAL_FONTS } from "../stores/settingsStore";
 import { useSessionStore } from "../stores/sessionStore";
+import { useLatest } from "../hooks/useLatest";
 import { useHighlightStore } from "../stores/highlightStore";
 import { HighlightEngine } from "../highlightEngine";
 import { useTheme } from "../hooks/useTheme";
@@ -75,16 +76,11 @@ export function Terminal({
   const termRef = useRef<XTerm | null>(null);
   const fitAddonRef = useRef<FitAddon | null>(null);
   const highlightRef = useRef<HighlightEngine | null>(null);
-  const onExitRef = useRef(onExit);
-  onExitRef.current = onExit;
-  const exitedRef = useRef(exited);
-  exitedRef.current = exited;
-  const onReconnectRef = useRef(onReconnect);
-  onReconnectRef.current = onReconnect;
-  const onCloseRef = useRef(onClose);
-  onCloseRef.current = onClose;
-  const sessionDbIdRef = useRef(sessionDbId);
-  sessionDbIdRef.current = sessionDbId;
+  const onExitRef = useLatest(onExit);
+  const exitedRef = useLatest(exited);
+  const onReconnectRef = useLatest(onReconnect);
+  const onCloseRef = useLatest(onClose);
+  const sessionDbIdRef = useLatest(sessionDbId);
 
   const {
     terminalFontFamily,
@@ -107,19 +103,15 @@ export function Terminal({
   );
 
   // Keep mutable refs for values accessed inside event handlers that
-  // are registered once (not re-created on every settings change).
-  const copyOnSelectRef = useRef(copyOnSelect);
-  copyOnSelectRef.current = copyOnSelect;
-  const pasteOnRightClickRef = useRef(pasteOnRightClick);
-  pasteOnRightClickRef.current = pasteOnRightClick;
-  const confirmMultilinePasteRef = useRef(confirmMultilinePaste);
-  confirmMultilinePasteRef.current = confirmMultilinePaste;
-  const pendingPasteRef = useRef<string | null>(pendingPaste);
-  pendingPasteRef.current = pendingPaste;
-  const localZoomOffsetRef = useRef(localZoomOffset);
-  localZoomOffsetRef.current = localZoomOffset;
-  const baseFontSizeRef = useRef(terminalFontSize);
-  baseFontSizeRef.current = terminalFontSize;
+  // are registered once (not re-created on every settings change). The
+  // paste handler also writes `pendingPasteRef` at once, before the state it
+  // sets is rendered, so that a second paste in the same moment sees it.
+  const copyOnSelectRef = useLatest(copyOnSelect);
+  const pasteOnRightClickRef = useLatest(pasteOnRightClick);
+  const confirmMultilinePasteRef = useLatest(confirmMultilinePaste);
+  const pendingPasteRef = useLatest<string | null>(pendingPaste);
+  const localZoomOffsetRef = useLatest(localZoomOffset);
+  const baseFontSizeRef = useLatest(terminalFontSize);
 
   // Build highlight engine from the session's profile assignment.
   const session = useSessionStore((s) =>
@@ -429,6 +421,7 @@ export function Terminal({
           })
           .catch(noop);
       }
+      pendingPasteRef.current = null;
       setPendingPaste(null);
       unregisterTerminal(sessionId, term);
       term.dispose();
@@ -468,16 +461,15 @@ export function Terminal({
   // terminal in a background tab must not steal focus from the active one.
   // Reads `visible` through a ref because callers may fire on a delay (see the
   // 50 ms timer below), by which point the captured prop could be stale. The
-  // ref is written during render like the other prop mirrors above — writes to
-  // a ref are not a render side effect, and every effect below sees the value
-  // from the render it was scheduled by.
-  const visibleRef = useRef(visible);
-  visibleRef.current = visible;
+  // ref is written when the render is committed, like the other prop mirrors
+  // above (`useLatest`), so every effect below sees the value of the render
+  // it was scheduled by.
+  const visibleRef = useLatest(visible);
   const focusIfVisible = useCallback((): void => {
     if (visibleRef.current) {
       termRef.current?.focus();
     }
-  }, []);
+  }, [visibleRef]);
 
   // Re-fit and focus when visibility changes.
   useEffect(() => {
@@ -521,17 +513,18 @@ export function Terminal({
         <PasteConfirmDialog
           content={pendingPaste}
           onConfirm={() => {
-            // Functional updater reads the latest pending content, even if
-            // a re-render happened between the user clicking Confirm and
-            // this handler firing.
-            setPendingPaste((current) => {
-              if (current !== null) {
-                termRef.current?.paste(current);
-              }
-              return null;
-            });
+            // What the dialog shows, and only while it is still what the
+            // paste handler left pending: taken at once, so that a second
+            // Confirm in the same moment pastes nothing. Not in a state
+            // updater, which React may run twice: the paste would be sent
+            // twice.
+            const text = pendingPasteRef.current;
+            pendingPasteRef.current = null;
+            setPendingPaste(null);
+            if (text !== null && text === pendingPaste) termRef.current?.paste(text);
           }}
           onCancel={() => {
+            pendingPasteRef.current = null;
             setPendingPaste(null);
           }}
         />

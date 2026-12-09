@@ -254,7 +254,10 @@ function Manager({
   children?: React.ReactNode;
 }): React.JSX.Element {
   const { layer, addToast } = useToastLayer();
-  raise = addToast;
+  // Handed to the tests once rendered, outside the render.
+  React.useLayoutEffect(() => {
+    raise = addToast;
+  });
   return (
     <div
       className="dialog-overlay dialog-overlay-messages"

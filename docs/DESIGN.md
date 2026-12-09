@@ -556,7 +556,7 @@ The repository follows standard Tauri 2.x conventions with a clear separation of
 ShellStation enforces a zero-warning, zero-lint-error policy across the entire codebase:
 
 - **Rust:** `cargo clippy -- -D warnings` (all warnings treated as errors). No `unsafe` blocks without documented justification and a safety comment.
-- **TypeScript:** Strict mode enabled, eslint with recommended + React hooks rules (`rules-of-hooks` and `exhaustive-deps`, both as errors), prettier for formatting. Zero eslint errors or warnings. A hook that leaves a dependency out on purpose disables the rule on that line and says why.
+- **TypeScript:** Strict mode enabled, eslint with recommended + React hooks rules (the recommended set of `eslint-plugin-react-hooks`, the React Compiler's rules included, every one as an error), prettier for formatting. Zero eslint errors or warnings. A hook that leaves a dependency out on purpose disables the rule on that line and says why.
 - **SQL:** All queries compile-time verified by sqlx. No raw string SQL.
 - **Testing:** Unit tests for all backend modules (`cargo test`), component tests for React UI (vitest + testing-library), integration tests for SSH connection scenarios.
 - **CI enforcement:** All checks run on every pull request. Merge is blocked on any failure.

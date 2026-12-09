@@ -503,7 +503,8 @@ export const useSessionStore = create<SessionState>((set, get) => ({
     // has.
     callOffSearch();
     if (!query.trim()) {
-      set({ searchQuery: query, searchResults: null });
+      // The tree again, where an item has one row: the selection is at it.
+      set({ searchQuery: query, searchResults: null, selectedIn: null });
       return;
     }
     set({ searchQuery: query });
@@ -516,7 +517,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
   clearSearch: () => {
     endSearchPause();
     callOffSearch();
-    set({ searchQuery: "", searchResults: null });
+    set({ searchQuery: "", searchResults: null, selectedIn: null });
   },
 
   // ── Bulk operations ─────────────────────────────────────────────────

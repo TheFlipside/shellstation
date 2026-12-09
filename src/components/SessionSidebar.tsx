@@ -202,12 +202,13 @@ export function SessionSidebar(): React.JSX.Element {
   const placingRef = useRef(false);
   const treeRef = useRef<HTMLDivElement>(null);
 
-  // One-shot scroll target. Set by handlers that mutate the tree (delete,
-  // create, search-clear) when the target element doesn't exist in the DOM
-  // yet. The effect below consumes it on the *next* render — by then the
-  // store has flushed and the new tree is committed, so scrollIntoView
-  // resolves correctly. Replaces a less reliable `requestAnimationFrame`
-  // pattern that could fire before React's render finished.
+  // Scroll target. Set by handlers that mutate the tree (delete, create,
+  // search-clear) when the target element doesn't exist in the DOM yet. The
+  // effect below scrolls to it after the *next* render — by then the store
+  // has flushed and the new tree is committed, so scrollIntoView resolves
+  // correctly. Each request is a new object, so it is scrolled to once.
+  // Replaces a less reliable `requestAnimationFrame` pattern that could
+  // fire before React's render finished.
   // A row: in the search results an item can be listed twice (`selectedIn`).
   const [pendingScroll, setPendingScroll] = useState<{ id: string; of: string | null } | null>(
     null,
@@ -233,16 +234,13 @@ export function SessionSidebar(): React.JSX.Element {
       return next;
     });
   }, []);
-  // The next search starts with every folder it finds open again, and with
-  // the selection at the item's row of its own, as the tree has it.
-  useEffect(() => {
-    if (searchResults === null) {
-      setClosedResultFolders((closed) => (closed.size === 0 ? closed : new Set<string>()));
-      if (useSessionStore.getState().selectedIn !== null) {
-        useSessionStore.setState({ selectedIn: null });
-      }
-    }
-  }, [searchResults]);
+  // The next search starts with every folder it finds open again. Set during
+  // the render, as React has state that follows a prop, so that no render
+  // shows the next search with folders closed. (The selection goes back to
+  // the item's row of its own in the store, where the search is cleared.)
+  if (searchResults === null && closedResultFolders.size > 0) {
+    setClosedResultFolders(new Set<string>());
+  }
 
   // An item is picked up with the pointer alone. The library's keyboard
   // sensor picks one up on Enter and Space, which are the tree's own keys:
@@ -341,10 +339,11 @@ export function SessionSidebar(): React.JSX.Element {
   // mutation it pairs with, so the underlying data is already committed by
   // the time this effect runs. Adding those deps would cause spurious
   // re-fires (cheap no-ops, but noise).
+  // Each request is an object of its own, so the effect runs once for each,
+  // also for the same row twice, without the state being put back.
   useEffect(() => {
     if (!pendingScroll) return;
     scrollRowIntoView(pendingScroll.id, pendingScroll.of);
-    setPendingScroll(null);
   }, [pendingScroll]);
 
   // When the search input is cleared, the tree (which had been replaced by
@@ -1343,9 +1342,8 @@ export function SessionSidebar(): React.JSX.Element {
   const [sharedExpanded, setSharedExpanded] = useState(false);
   // Collapse the shared folder whenever it disappears so that re-appearance
   // starts in the collapsed state rather than reusing stale expansion.
-  useEffect(() => {
-    if (!showSharedFolder) setSharedExpanded(false);
-  }, [showSharedFolder]);
+  // During the render, as state that follows another value.
+  if (!showSharedFolder && sharedExpanded) setSharedExpanded(false);
 
   return (
     <div className="session-sidebar">
@@ -1568,6 +1566,9 @@ export function SessionSidebar(): React.JSX.Element {
         <ContextMenu
           x={ctx.x}
           y={ctx.y}
+          // The items' handlers read refs when they are clicked; building them
+          // reads none, which the rule cannot tell from inside the callback.
+          // eslint-disable-next-line react-hooks/refs
           items={getContextItems()}
           onClose={() => {
             setCtx(null);
