@@ -884,8 +884,8 @@ pub async fn folder_sort_alphabetically(
         .as_deref()
         .map(|s| Uuid::parse_str(s).map_err(|e| format!("Invalid parent_id: {e}")))
         .transpose()?;
-    sort_children_alphabetically(
-        &state.0,
+    sort_by_name(
+        &*state.0,
         kept_orders(&tree_order, &pg_user),
         parent_uuid,
         recursive.unwrap_or(false),
@@ -929,62 +929,24 @@ pub async fn session_sort_by_hostname(
     .await
 }
 
-/// Sort the immediate children (folders + sessions) of a parent folder
-/// alphabetically.  When `recursive` is true, descend into every subfolder
-/// and do the same. Where orders are kept (`kept`, see [`kept_orders`]),
-/// each place's new order is kept as well, so that other users' rows are
-/// sorted in among the user's own. A place whose order could not be kept
-/// does not stop the walk: what was sorted stays sorted, and the first such
-/// error is returned at the end, unless a sort fails later, which ends the
-/// walk with its own error.
-///
-/// A folder is gone into once: folders that name each other as their
-/// parent, as a database may have from statements of someone's own, would
-/// otherwise keep this going down without end. The folders are read once
-/// for the same walk, after the first sort as before; sorting changes the
-/// order of folders, not what they are in.
-async fn sort_children_alphabetically(
-    db: &std::sync::Arc<dyn super::super::db::DatabaseProvider>,
+/// Sort the folders and sessions in a folder, or at the top level, by name,
+/// and with `recursive` what is in the folders below it as well, in
+/// `PostgreSQL` mode the user's own and through the user's own only
+/// ([`DatabaseProvider::sort_by_name`]). Where orders are kept (`kept`, see
+/// [`kept_orders`]), each place's new order is kept as well, so that other
+/// users' rows are sorted in among the user's own; those are the orders the
+/// sort read, and not read again.
+async fn sort_by_name(
+    db: &dyn DatabaseProvider,
     kept: Option<(&TreeOrder, &str)>,
-    parent_id: Option<Uuid>,
+    parent: Option<Uuid>,
     recursive: bool,
 ) -> Result<(), String> {
-    let mut all_folders = None;
-    let mut not_kept = None;
-    let mut seen = HashSet::new();
-    let mut to_sort = vec![parent_id];
-    while let Some(parent) = to_sort.pop() {
-        if let Some(pid) = parent {
-            if !seen.insert(pid) {
-                continue;
-            }
-        }
-        let folder_order = db.sort_folders_alphabetically(parent).await?;
-        let kept_folders = keep_folder_order(&**db, kept, parent, &folder_order).await;
-        let kept_sessions = match parent {
-            Some(pid) => {
-                let session_order = db.sort_sessions_alphabetically(pid).await?;
-                keep_session_order(&**db, kept, pid, &session_order).await
-            }
-            None => Ok(()),
-        };
-        if let Err(e) = kept_folders.and(kept_sessions) {
-            not_kept.get_or_insert(e);
-        }
-        if recursive {
-            let folders = match &all_folders {
-                Some(folders) => folders,
-                None => all_folders.insert(db.list_folders().await?),
-            };
-            to_sort.extend(
-                folders
-                    .iter()
-                    .filter(|f| f.parent_id == parent)
-                    .map(|f| Some(f.id)),
-            );
-        }
+    let orders = db.sort_by_name(parent, recursive).await?;
+    match kept {
+        Some((local, _)) => local.record_all(&orders).await.map_err(order_not_kept),
+        None => Ok(()),
     }
-    not_kept.map_or(Ok(()), Err)
 }
 
 // ── Connect a saved session ──────────────────────────────────────────
@@ -1805,7 +1767,7 @@ mod tests {
                 .unwrap();
             tokio::time::timeout(
                 std::time::Duration::from_secs(10),
-                sort_children_alphabetically(&db, None, Some(start), true),
+                sort_by_name(&*db, None, Some(start), true),
             )
             .await
             .expect("the sort did not end")
@@ -1818,9 +1780,7 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
-        sort_children_alphabetically(&db, None, Some(ring_b), false)
-            .await
-            .unwrap();
+        sort_by_name(&*db, None, Some(ring_b), false).await.unwrap();
         assert_eq!(names_in(ring_b).await, ["alpha", "ring a", "zeta"]);
         assert_eq!(names_in(zeta).await, ["in zeta, second", "in zeta, first"]);
 
@@ -1834,7 +1794,7 @@ mod tests {
             .unwrap();
         tokio::time::timeout(
             std::time::Duration::from_secs(10),
-            sort_children_alphabetically(&db, None, Some(own), true),
+            sort_by_name(&*db, None, Some(own), true),
         )
         .await
         .expect("the sort did not end")

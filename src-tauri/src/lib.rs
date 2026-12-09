@@ -3641,7 +3641,7 @@ mod tests {
         alice: String,
         bob: String,
     ) {
-        use db::tree_order::{Kind, TreeOrder};
+        use db::tree_order::{Kind, PlaceOrder, TreeOrder};
         use db::DatabaseProvider;
 
         // One connection, so each SET ROLE holds for the statements after
@@ -3672,6 +3672,14 @@ mod tests {
         let [one, two, three] = [(); 3].map(|()| uuid::Uuid::new_v4());
         for sql in [
             "RESET ROLE".to_string(),
+            // A function that would stand in for the built-in `unnest` where
+            // that is not named with its schema, and numbers nothing.
+            "CREATE FUNCTION public.unnest(text[]) RETURNS SETOF text \
+             LANGUAGE sql AS $$ SELECT 'none'::text $$"
+                .to_string(),
+            "CREATE FUNCTION public.unnest(int4[]) RETURNS SETOF int4 \
+             LANGUAGE sql AS $$ SELECT -1 $$"
+                .to_string(),
             format!(
                 "INSERT INTO folders (id, name, parent_id, sort_order, owner, visibility) VALUES \
                  ('{delta}', 'delta', NULL, 0, '{alice}', 'personal'), \
@@ -3738,9 +3746,16 @@ mod tests {
 
         // A sort returns every folder there, bob's as well, in the order it
         // sorted them into.
-        let sorted = app.sort_folders_alphabetically(None).await.unwrap();
-        assert_eq!(sorted, [alpha, bravo, charlie, delta]);
-        local.record(Kind::Folder, None, &sorted).await.unwrap();
+        let sorted = app.sort_by_name(None, false).await.unwrap();
+        assert_eq!(
+            sorted,
+            [PlaceOrder {
+                kind: Kind::Folder,
+                place: None,
+                ids: vec![alpha, bravo, charlie, delta]
+            }]
+        );
+        local.record_all(&sorted).await.unwrap();
         assert_eq!(
             names(top_level().await),
             ["alpha", "bravo", "charlie", "delta"]
@@ -3818,6 +3833,315 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(two_sort, 0);
+    }
+
+    /// A recursive sort by name against a real server: it goes through the
+    /// role's own folders only, numbers the role's own rows only, waits for
+    /// no lock a foreign key holds, and changes nothing where it fails. Same
+    /// server as for `shared_rows_keep_their_owner`; run with
+    /// `--ignored sort_goes_through`.
+    #[tokio::test]
+    #[ignore = "needs a throwaway PostgreSQL server in SHELLSTATION_TEST_PG_URL"]
+    async fn a_sort_goes_through_the_roles_own_folders() {
+        with_rls_test_database(check_a_sort_goes_through_the_roles_own_folders).await;
+    }
+
+    async fn check_a_sort_goes_through_the_roles_own_folders(
+        opts: sqlx::postgres::PgConnectOptions,
+        admin: String,
+        alice: String,
+        bob: String,
+    ) {
+        use db::tree_order::{Kind, PlaceOrder};
+        use db::DatabaseProvider;
+
+        let server = PgPoolOptions::new()
+            .max_connections(1)
+            .connect_with(opts.clone())
+            .await
+            .unwrap();
+        prepare_rls_test_database(&server, &admin, &alice, &bob).await;
+
+        // Alice's `lab` with two folders of hers, one of them with a folder
+        // below it, and one that bob shares, as from before
+        // `shellstation_own_folder`, with a folder of hers in it. Two
+        // sessions of hers in each, and one of bob's in `west`. Everything
+        // is numbered against its name. Made by a superuser, who may write
+        // any owner and put a row in any folder.
+        let [lab, west, east, deep, bobs, in_bobs] = [(); 6].map(|()| uuid::Uuid::new_v4());
+        let bobs_session = uuid::Uuid::new_v4();
+        // And two functions that would stand in for the built-in `unnest`
+        // where the search path decides which one is called.
+        for sql in [
+            "RESET ROLE",
+            "CREATE FUNCTION public.unnest(text[]) RETURNS SETOF text \
+             LANGUAGE sql AS $$ SELECT 'none'::text $$",
+            "CREATE FUNCTION public.unnest(int4[]) RETURNS SETOF int4 \
+             LANGUAGE sql AS $$ SELECT -1 $$",
+        ] {
+            pg_exec(&server, sql).await.unwrap();
+        }
+        pg_exec(
+            &server,
+            &format!(
+                "INSERT INTO folders (id, name, parent_id, sort_order, owner, visibility) VALUES \
+                 ('{lab}', 'lab', NULL, 7, '{alice}', 'shared'), \
+                 ('{west}', 'west', '{lab}', 0, '{alice}', 'shared'), \
+                 ('{bobs}', 'bobs', '{lab}', 1, '{bob}', 'shared'), \
+                 ('{east}', 'east', '{lab}', 2, '{alice}', 'personal'), \
+                 ('{deep}', 'deep', '{west}', 5, '{alice}', 'personal'), \
+                 ('{in_bobs}', 'in bobs', '{bobs}', 5, '{alice}', 'personal')"
+            ),
+        )
+        .await
+        .unwrap();
+        let mut alices = std::collections::HashMap::new();
+        for folder in [lab, west, east, deep, bobs, in_bobs] {
+            for (name, number) in [("b", 3), ("d", 2)] {
+                let id = uuid::Uuid::new_v4();
+                alices.insert((folder, name), id);
+                pg_exec(
+                    &server,
+                    &format!(
+                        "INSERT INTO sessions (id, folder_id, name, hostname, username, sort_order, owner, visibility) \
+                         VALUES ('{id}', '{folder}', '{name}', 'h.example', '', {number}, '{alice}', 'shared')"
+                    ),
+                )
+                .await
+                .unwrap();
+            }
+        }
+        pg_exec(
+            &server,
+            &format!(
+                "INSERT INTO sessions (id, folder_id, name, hostname, username, sort_order, owner, visibility) \
+                 VALUES ('{bobs_session}', '{west}', 'c', 'h.example', '', 9, '{bob}', 'shared')"
+            ),
+        )
+        .await
+        .unwrap();
+
+        // Every row with its number, as the table has it.
+        let numbers = || {
+            let server = &server;
+            async move {
+                let rows: Vec<(String, i32)> = sqlx::query_as(
+                    "SELECT id, sort_order FROM folders UNION ALL SELECT id, sort_order FROM sessions",
+                )
+                .fetch_all(server)
+                .await
+                .unwrap();
+                rows.into_iter()
+                    .collect::<std::collections::HashMap<String, i32>>()
+            }
+        };
+        let before = numbers().await;
+
+        let (alice_pool, _) = app_connection_as(&opts, &alice).await;
+        pg_exec(&alice_pool, "SET lock_timeout = '300ms'")
+            .await
+            .unwrap();
+        let app = PostgresProvider::new(alice_pool.clone());
+
+        // Another client of alice's holds the session that comes last, in
+        // the deepest folder: the sort gives up, and nothing is numbered.
+        let other = PgPoolOptions::new()
+            .max_connections(1)
+            .connect_with(opts.clone())
+            .await
+            .unwrap();
+        pg_exec(&other, &format!("SET ROLE {alice}")).await.unwrap();
+        let mut tx = other.begin().await.unwrap();
+        sqlx::query("SELECT 1 FROM sessions WHERE id = $1 FOR NO KEY UPDATE")
+            .bind(alices[&(deep, "b")].to_string())
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let failed = app.sort_by_name(Some(lab), true).await;
+        tx.rollback().await.unwrap();
+        let failed = failed.unwrap_err();
+        assert!(failed.contains(BY_LOCK_TIMEOUT), "{failed}");
+        assert_eq!(numbers().await, before);
+
+        // Bob holds the key share lock of a foreign key on a session of
+        // hers, with a mapping for it in a transaction he leaves open, and a
+        // lock on his own folder: the sort waits for neither.
+        pg_exec(&other, &format!("SET ROLE {bob}")).await.unwrap();
+        let mut tx = other.begin().await.unwrap();
+        sqlx::query(
+            "INSERT INTO session_credentials (session_id, owner, user_ident, credential_profile_id) \
+             VALUES ($1, current_user, 'bob', $2)",
+        )
+        .bind(alices[&(west, "d")].to_string())
+        .bind(uuid::Uuid::new_v4().to_string())
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        sqlx::query("SELECT 1 FROM folders WHERE id = $1 FOR UPDATE")
+            .bind(bobs.to_string())
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let sorted = app.sort_by_name(Some(lab), true).await;
+        tx.rollback().await.unwrap();
+        other.close().await;
+        let sorted = sorted.unwrap();
+
+        // `lab` and the folders of alice's below it through her own were
+        // sorted, bob's rows counted among hers, and bob's folder, with what
+        // of hers is in it and below it, was not gone into. `lab` itself
+        // keeps its number, and bob's rows keep theirs.
+        let mut expected = before.clone();
+        for (id, number) in [
+            (east, 1),
+            (west, 2),
+            (deep, 0),
+            (alices[&(lab, "b")], 0),
+            (alices[&(lab, "d")], 1),
+            (alices[&(west, "b")], 0),
+            (alices[&(west, "d")], 2),
+            (alices[&(east, "b")], 0),
+            (alices[&(east, "d")], 1),
+            (alices[&(deep, "b")], 0),
+            (alices[&(deep, "d")], 1),
+        ] {
+            expected.insert(id.to_string(), number);
+        }
+        assert_eq!(numbers().await, expected);
+
+        // The order of each place it sorted: the whole of it where bob has a
+        // row there, and nothing where all is alice's.
+        assert_eq!(sorted.len(), 8);
+        for order in sorted {
+            let place = order.place.unwrap();
+            assert!([lab, west, east, deep].contains(&place));
+            let PlaceOrder { kind, ids, .. } = order;
+            if (kind, place) == (Kind::Folder, lab) {
+                assert_eq!(ids, [bobs, east, west]);
+            } else if (kind, place) == (Kind::Session, west) {
+                assert_eq!(
+                    ids,
+                    [alices[&(west, "b")], bobs_session, alices[&(west, "d")]]
+                );
+            } else {
+                assert!(ids.is_empty());
+            }
+        }
+
+        // Without going down, only what is in the folder asked for; and from
+        // the top level, where `lab` is the one folder, down as well.
+        let scramble = "UPDATE folders SET sort_order = 50 - sort_order";
+        for (parent, recursive, deep_number) in [
+            (Some(west), false, 0),
+            (Some(lab), false, 50),
+            (None, false, 50),
+            (None, true, 0),
+        ] {
+            pg_exec(&server, "UPDATE folders SET sort_order = 0")
+                .await
+                .unwrap();
+            pg_exec(&server, scramble).await.unwrap();
+            app.sort_by_name(parent, recursive).await.unwrap();
+            let after = numbers().await;
+            assert_eq!(after[&deep.to_string()], deep_number, "{parent:?}");
+            assert_eq!(after[&in_bobs.to_string()], 50);
+            assert_eq!(after[&bobs.to_string()], 50);
+            let lab_number = if parent.is_none() { 0 } else { 50 };
+            assert_eq!(after[&lab.to_string()], lab_number);
+        }
+
+        // A sort and other changes of alice's at the same moment, from
+        // another client: they lock a folder before what is in it, so they
+        // wait for each other and none fails. Locks taken in another order
+        // end here at the 300 ms.
+        let (second_pool, _) = app_connection_as(&opts, &alice).await;
+        pg_exec(&second_pool, "SET lock_timeout = '300ms'")
+            .await
+            .unwrap();
+        let second = PostgresProvider::new(second_pool.clone());
+        for round in 0..100 {
+            let (from_west, from_deep) = (alices[&(west, "b")], alices[&(deep, "d")]);
+            let (to_deep, to_west) = if round % 2 == 0 {
+                (deep, west)
+            } else {
+                (west, deep)
+            };
+            let changes = async {
+                second.move_session(from_west, to_deep).await?;
+                second.move_session(from_deep, to_west).await?;
+                second
+                    .create_folder(db::models::NewFolder {
+                        name: format!("new {round}"),
+                        parent_id: Some(deep),
+                    })
+                    .await
+            };
+            let sorts = async {
+                for _ in 0..3 {
+                    app.sort_by_name(Some(lab), true).await?;
+                }
+                Ok::<_, String>(())
+            };
+            let (sorted, changed) = tokio::join!(sorts, changes);
+            sorted.unwrap();
+            changed.unwrap();
+        }
+
+        // A folder move locks the folder it moves and then the one it goes
+        // to: here `deep` and then `east`, which the sort locks first. The
+        // sort waits for `deep` and the move for `east`. The server ends the
+        // one that looks for a deadlock first, the sort, since the move is
+        // set to look later, and it is tried again once the move is through.
+        pg_exec(&alice_pool, "SET lock_timeout = '10s'")
+            .await
+            .unwrap();
+        for sql in [
+            "SET lock_timeout = '10s'".to_string(),
+            "RESET ROLE".to_string(),
+            "SET deadlock_timeout = '8s'".to_string(),
+            format!("SET ROLE {alice}"),
+        ] {
+            pg_exec(&second_pool, &sql).await.unwrap();
+        }
+        pg_exec(&server, "UPDATE folders SET sort_order = 50")
+            .await
+            .unwrap();
+        let lock = "SELECT 1 FROM folders WHERE id = $1 FOR NO KEY UPDATE";
+        let mut tx = second_pool.begin().await.unwrap();
+        sqlx::query(lock)
+            .bind(deep.to_string())
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let moves = async {
+            for _ in 0..500 {
+                let waiting = pg_count(
+                    &server,
+                    "SELECT count(*) FROM pg_stat_activity \
+                     WHERE datname = current_database() AND wait_event_type = 'Lock'",
+                )
+                .await;
+                if waiting > 0 {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            sqlx::query(lock)
+                .bind(east.to_string())
+                .execute(&mut *tx)
+                .await?;
+            tx.commit().await
+        };
+        let (sorted, moved) = tokio::join!(app.sort_by_name(Some(lab), true), moves);
+        moved.unwrap();
+        sorted.unwrap();
+        let after = numbers().await;
+        assert_eq!(after[&east.to_string()], 1);
+        assert_eq!(after[&west.to_string()], 2);
+
+        second_pool.close().await;
+        alice_pool.close().await;
+        server.close().await;
     }
 
     /// `check_postgres_rls` against a real server: it finds nothing missing
@@ -6244,6 +6568,20 @@ mod tests {
                     shared
                 );
             }
+            // The sort by name, which goes into each folder of the ring and
+            // the one below it once, and not into the one apart.
+            let mut sorted: Vec<_> = app
+                .sort_by_name(Some(start), true)
+                .await
+                .unwrap()
+                .into_iter()
+                .filter(|order| order.kind == db::tree_order::Kind::Folder)
+                .map(|order| order.place.unwrap())
+                .collect();
+            sorted.sort();
+            let mut places = [ring_a, ring_b, below];
+            places.sort();
+            assert_eq!(sorted, places);
             // The per-user mappings, set and cleared.
             let (start, profile) = (start.to_string(), profile.to_string());
             for to in [Some(profile.as_str()), None] {

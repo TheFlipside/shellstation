@@ -27,7 +27,7 @@
 use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 
-use sqlx::{Row, SqlitePool};
+use sqlx::{Row, SqliteConnection, SqlitePool};
 use uuid::Uuid;
 
 use super::models::{Folder, Session};
@@ -48,6 +48,18 @@ impl Kind {
             Kind::Session => "session",
         }
     }
+}
+
+/// The order of what a place lists of one kind, as a sort left it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlaceOrder {
+    pub kind: Kind,
+    /// The folder, or `None` for the top level.
+    pub place: Option<Uuid>,
+    /// The items in their order, or nothing where all of them are the
+    /// user's own: their numbers say it all then, and an order kept before
+    /// is to be forgotten.
+    pub ids: Vec<Uuid>,
 }
 
 /// Tauri managed state: the user's own orders in `PostgreSQL` mode, `None` in
@@ -87,28 +99,30 @@ impl TreeOrder {
     /// Keep `order` as the order of what `place` lists of `kind`, in place of
     /// the one kept before. An empty order forgets it.
     pub async fn record(&self, kind: Kind, place: Option<Uuid>, order: &[Uuid]) -> DbResult<()> {
-        let query = if order.is_empty() {
-            sqlx::query("DELETE FROM local_tree_order WHERE kind = ? AND place = ?")
-                .bind(kind.as_str())
-                .bind(place_key(place))
-        } else {
-            let ids = order
-                .iter()
-                .map(Uuid::to_string)
-                .collect::<Vec<_>>()
-                .join(",");
-            sqlx::query(
-                "INSERT INTO local_tree_order (kind, place, ids) VALUES (?, ?, ?) \
-                 ON CONFLICT (kind, place) DO UPDATE SET ids = excluded.ids",
-            )
-            .bind(kind.as_str())
-            .bind(place_key(place))
-            .bind(ids)
-        };
-        query
-            .execute(&self.pool)
+        let mut conn = self
+            .pool
+            .acquire()
             .await
             .map_err(|e| format!("Failed to save the order of a place in the tree: {e}"))?;
+        write_order(&mut conn, kind, place, order).await
+    }
+
+    /// As [`Self::record`], for all of `orders` or, if one fails, for none.
+    pub async fn record_all(&self, orders: &[PlaceOrder]) -> DbResult<()> {
+        if orders.is_empty() {
+            return Ok(());
+        }
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| format!("Failed to begin transaction: {e}"))?;
+        for order in orders {
+            write_order(&mut tx, order.kind, order.place, &order.ids).await?;
+        }
+        tx.commit()
+            .await
+            .map_err(|e| format!("Failed to commit: {e}"))?;
         Ok(())
     }
 
@@ -194,6 +208,38 @@ impl TreeOrder {
             Err(e) => tracing::warn!("Sessions are shown in the order of their numbers: {e:?}"),
         }
     }
+}
+
+/// The statement of [`TreeOrder::record`].
+async fn write_order(
+    conn: &mut SqliteConnection,
+    kind: Kind,
+    place: Option<Uuid>,
+    order: &[Uuid],
+) -> DbResult<()> {
+    let query = if order.is_empty() {
+        sqlx::query("DELETE FROM local_tree_order WHERE kind = ? AND place = ?")
+            .bind(kind.as_str())
+            .bind(place_key(place))
+    } else {
+        let ids = order
+            .iter()
+            .map(Uuid::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        sqlx::query(
+            "INSERT INTO local_tree_order (kind, place, ids) VALUES (?, ?, ?) \
+             ON CONFLICT (kind, place) DO UPDATE SET ids = excluded.ids",
+        )
+        .bind(kind.as_str())
+        .bind(place_key(place))
+        .bind(ids)
+    };
+    query
+        .execute(conn)
+        .await
+        .map_err(|e| format!("Failed to save the order of a place in the tree: {e}"))?;
+    Ok(())
 }
 
 /// Lay `items` out by `orders`, the order kept for each place. `items` are
@@ -464,6 +510,52 @@ mod tests {
 
         order.record(Kind::Folder, None, &[]).await.unwrap();
         assert!(order.all(Kind::Folder).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_orders_of_a_sort_are_kept_together_or_not_at_all() {
+        let order = local().await;
+        let parent = Uuid::new_v4();
+        let (a, x) = (Uuid::new_v4(), Uuid::new_v4());
+        let sorted = |place, ids: &[Uuid]| PlaceOrder {
+            kind: Kind::Folder,
+            place,
+            ids: ids.to_vec(),
+        };
+        order
+            .record_all(&[sorted(None, &[a, x]), sorted(Some(parent), &[x, a])])
+            .await
+            .unwrap();
+        let both = HashMap::from([(None, vec![a, x]), (Some(parent), vec![x, a])]);
+        assert_eq!(order.all(Kind::Folder).await.unwrap(), both);
+
+        // The second cannot be written, so the first is not either.
+        sqlx::query(
+            "CREATE TRIGGER no_delete BEFORE DELETE ON local_tree_order \
+             BEGIN SELECT RAISE(ABORT, 'no'); END",
+        )
+        .execute(&order.pool)
+        .await
+        .unwrap();
+        order
+            .record_all(&[sorted(None, &[x, a]), sorted(Some(parent), &[])])
+            .await
+            .unwrap_err();
+        assert_eq!(order.all(Kind::Folder).await.unwrap(), both);
+
+        // An empty order is of a place whose order is forgotten.
+        sqlx::query("DROP TRIGGER no_delete")
+            .execute(&order.pool)
+            .await
+            .unwrap();
+        order
+            .record_all(&[sorted(None, &[x, a]), sorted(Some(parent), &[])])
+            .await
+            .unwrap();
+        assert_eq!(
+            order.all(Kind::Folder).await.unwrap(),
+            HashMap::from([(None, vec![x, a])])
+        );
     }
 
     fn session(id: Uuid, folder_id: Uuid, owner: &str) -> Session {

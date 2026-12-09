@@ -151,19 +151,30 @@ pub trait DatabaseProvider: Send + Sync {
     /// Persist a custom order for sessions inside the given folder.
     async fn reorder_sessions(&self, folder_id: Uuid, ordered_ids: Vec<Uuid>) -> DbResult<()>;
 
-    /// Reset `sort_order` for sibling folders so they appear alphabetically.
-    /// Returns the folders there in that order, as a reorder takes them:
-    /// in `PostgreSQL` mode other users' as well, which are not numbered.
-    async fn sort_folders_alphabetically(&self, parent_id: Option<Uuid>) -> DbResult<Vec<Uuid>>;
+    /// Reset `sort_order` so that the folders and sessions in `parent`
+    /// (`None`: the top level, which has no sessions) appear by name, and
+    /// with `recursive` those in the folders below it as well. All of it is
+    /// one transaction: a sort that fails has changed nothing.
+    ///
+    /// In `PostgreSQL` mode it goes down through the user's own folders
+    /// only, as Bulk Edit does, and numbers the user's own rows only.
+    /// Returned is the order of each place it sorted, for the local database
+    /// to keep (`tree_order`). In `SQLite` mode every row is the user's own,
+    /// no order is kept, and none is returned.
+    async fn sort_by_name(
+        &self,
+        parent: Option<Uuid>,
+        recursive: bool,
+    ) -> DbResult<Vec<tree_order::PlaceOrder>>;
 
     /// Reset `sort_order` for sessions inside a folder so they appear
-    /// alphabetically. Returns them in that order, as
-    /// [`Self::sort_folders_alphabetically`] does.
+    /// alphabetically. Returns them in that order, as a reorder takes them:
+    /// in `PostgreSQL` mode other users' as well, which are not numbered.
     async fn sort_sessions_alphabetically(&self, folder_id: Uuid) -> DbResult<Vec<Uuid>>;
 
     /// Reset `sort_order` for sessions inside a folder so they appear sorted by
     /// hostname, with proper numeric ordering for IP addresses. Returns them
-    /// in that order, as [`Self::sort_folders_alphabetically`] does.
+    /// in that order, as [`Self::sort_sessions_alphabetically`] does.
     async fn sort_sessions_by_hostname(&self, folder_id: Uuid) -> DbResult<Vec<Uuid>>;
 
     // ── Credentials (metadata — secrets live in OS keychain) ─────────────

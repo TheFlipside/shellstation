@@ -12,6 +12,7 @@ use super::models::{
     NewSession, Session, UpdateCredentialProfile, UpdateHighlightProfile, UpdateLoginSequence,
     UpdateSession,
 };
+use super::tree_order::PlaceOrder;
 use super::update_builder::{BindVal, Dialect, SessionColumn, UpdateBuilder};
 use super::{
     cmp_hostname, first_of_each, BulkSessionEdit, DatabaseProvider, DbResult, INTO_ITSELF,
@@ -69,6 +70,40 @@ const MOVE_FOLDER: &str = "WITH RECURSIVE above(id) AS ( \
          sort_order = (SELECT COALESCE(MAX(sort_order), -1) + 1 FROM folders \
                        WHERE parent_id IS ?2) \
      WHERE id = ?1 AND NOT EXISTS (SELECT 1 FROM above WHERE above.id = ?1)";
+
+/// The places a sort by name goes into, as `place`: `?1` (`NULL`: the top
+/// level) and, where `?2` is not 0, the folders below it. `UNION` ends the
+/// walk on folders that name each other as their parent, which statements
+/// past the app can leave.
+macro_rules! sorted_places {
+    () => {
+        "WITH RECURSIVE place(id) AS ( \
+             SELECT ?1 \
+             UNION \
+             SELECT f.id FROM folders f JOIN place ON f.parent_id IS place.id \
+             WHERE ?2 <> 0) "
+    };
+}
+
+/// Number the folders of each of the [`sorted_places!`] by name.
+const SORT_FOLDERS_BY_NAME: &str = concat!(
+    sorted_places!(),
+    "UPDATE folders SET sort_order = o.n \
+     FROM (SELECT f.id, \
+               ROW_NUMBER() OVER (PARTITION BY f.parent_id ORDER BY f.name, f.id) - 1 AS n \
+           FROM folders f JOIN place ON f.parent_id IS place.id) AS o \
+     WHERE folders.id = o.id"
+);
+
+/// As [`SORT_FOLDERS_BY_NAME`], for the sessions of those places.
+const SORT_SESSIONS_BY_NAME: &str = concat!(
+    sorted_places!(),
+    "UPDATE sessions SET sort_order = o.n \
+     FROM (SELECT s.id, \
+               ROW_NUMBER() OVER (PARTITION BY s.folder_id ORDER BY s.name, s.id) - 1 AS n \
+           FROM sessions s JOIN place ON s.folder_id = place.id) AS o \
+     WHERE sessions.id = o.id"
+);
 
 /// `ids`, each where it comes first, as the JSON array that
 /// [`NUMBER_FOLDERS`] and [`NUMBER_SESSIONS`] take.
@@ -531,8 +566,14 @@ impl DatabaseProvider for SqliteProvider {
         Ok(())
     }
 
-    async fn sort_folders_alphabetically(&self, parent_id: Option<Uuid>) -> DbResult<Vec<Uuid>> {
-        let parent_str = parent_id.map(|u| u.to_string());
+    // The first statement writes, so the transaction has the database's
+    // write lock from its start and reads nothing that is changed under it.
+    async fn sort_by_name(
+        &self,
+        parent: Option<Uuid>,
+        recursive: bool,
+    ) -> DbResult<Vec<PlaceOrder>> {
+        let parent_str = parent.map(|u| u.to_string());
 
         let mut tx = self
             .pool
@@ -540,20 +581,22 @@ impl DatabaseProvider for SqliteProvider {
             .await
             .map_err(|e| format!("Failed to begin transaction: {e}"))?;
 
-        let rows =
-            sqlx::query("SELECT id FROM folders WHERE parent_id IS ? ORDER BY name ASC, id ASC")
+        for (statement, what) in [
+            (SORT_FOLDERS_BY_NAME, "folders"),
+            (SORT_SESSIONS_BY_NAME, "sessions"),
+        ] {
+            sqlx::query(statement)
                 .bind(&parent_str)
-                .fetch_all(&mut *tx)
+                .bind(i32::from(recursive))
+                .execute(&mut *tx)
                 .await
-                .map_err(|e| format!("Failed to sort folders: {e}"))?;
-
-        let ids: Vec<String> = rows.iter().map(|row| row.get("id")).collect();
-        number_folders(&mut tx, parent_str.as_deref(), &ids).await?;
+                .map_err(|e| format!("Failed to sort {what}: {e}"))?;
+        }
 
         tx.commit()
             .await
             .map_err(|e| format!("Failed to commit: {e}"))?;
-        Ok(ids_of(&rows))
+        Ok(Vec::new())
     }
 
     async fn sort_sessions_alphabetically(&self, folder_id: Uuid) -> DbResult<Vec<Uuid>> {
@@ -1547,8 +1590,8 @@ mod tests {
             .await
             .unwrap();
         }
-        let sorted = db.sort_folders_alphabetically(None).await.unwrap();
-        assert_eq!(sorted.len(), 3);
+        db.reorder_sessions(lab, vec![c, a, b]).await.unwrap();
+        assert_eq!(db.sort_by_name(None, false).await, Ok(Vec::new()));
         assert_eq!(
             folders_in(&db, None).await,
             [
@@ -1558,7 +1601,14 @@ mod tests {
             ]
         );
 
-        // Below a folder, and the other places keep their numbers.
+        // Not recursive, so what is in the folders is as it was.
+        assert_eq!(named(&sessions_in(&db, lab).await), ["c", "a", "b"]);
+        let mut sorted = db.list_folders().await.unwrap();
+        sorted.sort_by_key(|f| f.sort_order);
+        let sorted: Vec<Uuid> = sorted.into_iter().map(|f| f.id).collect();
+
+        // Below a folder, with its sessions, and the other places keep
+        // their numbers.
         let mut inner = Vec::new();
         for name in ["y", "x"] {
             inner.push(
@@ -1574,10 +1624,8 @@ mod tests {
         db.reorder_folders(None, vec![sorted[2], sorted[0], sorted[1]])
             .await
             .unwrap();
-        assert_eq!(
-            db.sort_folders_alphabetically(Some(lab)).await.unwrap(),
-            [inner[1], inner[0]]
-        );
+        db.sort_by_name(Some(lab), false).await.unwrap();
+        assert_eq!(named(&sessions_in(&db, lab).await), ["a", "b", "c"]);
         assert_eq!(
             folders_in(&db, Some(lab)).await,
             [("x".to_string(), 0), ("y".to_string(), 1)]
@@ -1598,6 +1646,42 @@ mod tests {
             sessions_in(&db, other).await,
             [("p".to_string(), 0), ("q".to_string(), 1)]
         );
+    }
+
+    /// A recursive sort is one transaction: one that fails at the sessions
+    /// leaves the folders as they were as well.
+    #[tokio::test]
+    async fn a_sort_that_fails_changes_nothing() {
+        let db = database_with(&[]).await;
+        let lab = db.list_folders().await.unwrap()[0].id;
+        let inner = folder_in(&db, "inner", Some(lab)).await;
+        folder_in(&db, "before inner", Some(lab)).await;
+        for name in ["b", "a"] {
+            add_session(&db, inner, name, "h.example").await;
+        }
+        sqlx::query(
+            "CREATE TRIGGER no_order BEFORE UPDATE OF sort_order ON sessions \
+             BEGIN SELECT RAISE(ABORT, 'no'); END",
+        )
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        db.sort_by_name(Some(lab), true).await.unwrap_err();
+        assert_eq!(
+            named(&folders_in(&db, Some(lab)).await),
+            ["inner", "before inner"]
+        );
+
+        sqlx::query("DROP TRIGGER no_order")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        db.sort_by_name(Some(lab), true).await.unwrap();
+        assert_eq!(
+            named(&folders_in(&db, Some(lab)).await),
+            ["before inner", "inner"]
+        );
+        assert_eq!(named(&sessions_in(&db, inner).await), ["a", "b"]);
     }
 
     /// The parent of `folder`, as the table has it.

@@ -361,6 +361,23 @@ function runSearch(): void {
   });
 }
 
+/**
+ * Has the backend sort, and reads the tree again, also where the sort
+ * failed: the user's own items can be in their new order although where
+ * other users' are shown among them could not be kept. The failure told is
+ * the sort's, and the refresh's only where the sort went through.
+ */
+async function sortAndReload(command: string, args: Record<string, unknown>): Promise<void> {
+  const reload = (): Promise<void> => useSessionStore.getState().loadAll();
+  try {
+    await invoke(command, args);
+  } catch (failure) {
+    await reload().catch(() => undefined);
+    throw failure;
+  }
+  await reload();
+}
+
 export const useSessionStore = create<SessionState>((set, get) => ({
   folders: [],
   sessions: [],
@@ -617,23 +634,16 @@ export const useSessionStore = create<SessionState>((set, get) => ({
     }
   },
 
-  sortFolderAlphabetically: async (parentId, recursive) => {
-    await invoke("folder_sort_alphabetically", {
+  sortFolderAlphabetically: (parentId, recursive) =>
+    sortAndReload("folder_sort_alphabetically", {
       parentId,
       recursive: recursive ?? false,
-    });
-    await get().loadAll();
-  },
+    }),
 
-  sortSessionsAlphabetically: async (folderId) => {
-    await invoke("session_sort_alphabetically", { folderId });
-    await get().loadAll();
-  },
+  sortSessionsAlphabetically: (folderId) =>
+    sortAndReload("session_sort_alphabetically", { folderId }),
 
-  sortSessionsByHostname: async (folderId) => {
-    await invoke("session_sort_by_hostname", { folderId });
-    await get().loadAll();
-  },
+  sortSessionsByHostname: (folderId) => sortAndReload("session_sort_by_hostname", { folderId }),
 
   // ── UI ─────────────────────────────────────────────────────────────
 

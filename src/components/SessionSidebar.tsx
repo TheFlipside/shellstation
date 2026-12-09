@@ -77,10 +77,11 @@ const OPEN_ALL_FAILURES_TOLD = 5;
 const MAX_ERROR_CHARS = 300;
 
 /**
- * Show why the backend refused to save a folder or session, which it does
- * for a name or host it does not take. The dialog has closed by then.
+ * Show why the backend did not do what was asked: refused to save a folder
+ * or session, which it does for a name or host it does not take and whose
+ * dialog has closed by then, or could not sort.
  */
-const toastSaveError = (err: unknown): void => {
+const toastFailure = (err: unknown): void => {
   const msg = err instanceof Error ? err.message : String(err);
   useToastStore.getState().addToast(msg);
 };
@@ -893,7 +894,7 @@ export function SessionSidebar(): React.JSX.Element {
   );
 
   const handleSortRootAlphabetically = useCallback((): void => {
-    store.sortFolderAlphabetically(null).catch(noop);
+    store.sortFolderAlphabetically(null).catch(toastFailure);
   }, [store]);
 
   const getActiveItemData = useCallback((): { folder?: Folder; session?: Session } => {
@@ -977,13 +978,13 @@ export function SessionSidebar(): React.JSX.Element {
               {
                 label: t("contextMenu.sortAlphabetically"),
                 onClick: () => {
-                  store.sortFolderAlphabetically(ctx.id, true).catch(noop);
+                  store.sortFolderAlphabetically(ctx.id, true).catch(toastFailure);
                 },
               },
               {
                 label: t("contextMenu.sortByHostname"),
                 onClick: () => {
-                  store.sortSessionsByHostname(ctx.id).catch(noop);
+                  store.sortSessionsByHostname(ctx.id).catch(toastFailure);
                 },
               },
               {
@@ -1239,9 +1240,9 @@ export function SessionSidebar(): React.JSX.Element {
               setPendingScrollId(parentId);
             }
           })
-          .catch(toastSaveError);
+          .catch(toastFailure);
       } else if (folderDialog.folderId) {
-        renameFolder(folderDialog.folderId, name).catch(toastSaveError);
+        renameFolder(folderDialog.folderId, name).catch(toastFailure);
       }
       setFolderDialog(null);
       treeRef.current?.focus();
@@ -1281,7 +1282,7 @@ export function SessionSidebar(): React.JSX.Element {
             selectItem(data.folderId, "folder");
             setPendingScrollId(data.folderId);
           })
-          .catch(toastSaveError);
+          .catch(toastFailure);
       } else if (sessionDialog.sessionId) {
         const sid = sessionDialog.sessionId;
         const originalFolderId = sessionDialog.folderId;
@@ -1304,7 +1305,7 @@ export function SessionSidebar(): React.JSX.Element {
             await moveSession(sid, data.folderId);
           }
         };
-        doUpdate().catch(toastSaveError);
+        doUpdate().catch(toastFailure);
       }
       setSessionDialog(null);
       treeRef.current?.focus();

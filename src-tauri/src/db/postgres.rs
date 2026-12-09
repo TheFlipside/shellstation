@@ -4,6 +4,7 @@ use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
 use std::collections::hash_map::DefaultHasher;
+use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicI64, Ordering};
 
@@ -13,6 +14,7 @@ use super::models::{
     NewSession, Session, UpdateCredentialProfile, UpdateHighlightProfile, UpdateLoginSequence,
     UpdateSession,
 };
+use super::tree_order::{Kind, PlaceOrder};
 use super::update_builder::{BindVal, Dialect, SessionColumn, UpdateBuilder};
 use super::{
     cmp_hostname, first_of_each, BulkSessionEdit, DatabaseProvider, DbResult, INTO_ITSELF,
@@ -577,13 +579,24 @@ const SESSION_OWNERS_IN: &str = concat!(
     " AND folder_id = $1"
 );
 
-/// The folders the tree lists in the folder `$1`, or at the top level for
-/// a null, by name: what a sort orders.
-const FOLDER_IDS_BY_NAME: &str = concat!(
+/// The folders the tree lists in the folders `$1` and, where `$2`, at the
+/// top level, by name, each with the place it is in and whether it is the
+/// role's own: what a sort by name orders.
+const FOLDERS_BY_NAME: &str = concat!(
     readable_folders!(),
-    "SELECT id FROM readable WHERE ",
+    "SELECT id, parent_id AS place, own FROM readable WHERE ",
     within_folder_budget!(),
-    " AND parent_id IS NOT DISTINCT FROM $1 ORDER BY name ASC, id ASC"
+    " AND (parent_id = ANY($1::text[]) OR ($2::bool AND parent_id IS NULL)) \
+     ORDER BY name ASC, id ASC"
+);
+
+/// The sessions the tree lists in the folders `$1`, as [`FOLDERS_BY_NAME`]
+/// has the folders.
+const SESSIONS_BY_NAME: &str = concat!(
+    readable_sessions!(),
+    "SELECT id, folder_id AS place, own FROM readable WHERE ",
+    within_session_budget!(),
+    " AND folder_id = ANY($1::text[]) ORDER BY name ASC, id ASC"
 );
 
 /// The sessions the tree lists in the folder `$1`, by name.
@@ -712,15 +725,21 @@ async fn lock_own_folders(conn: &mut sqlx::PgConnection, parent: Option<&str>) -
 /// lists whatever other users share there, and a statement for each ID
 /// would let them make the user's sort as many round trips long, with the
 /// user's own rows locked.
+///
+/// `unnest` of one array is named with its schema: `pg_catalog` has it for
+/// any array, and a function of the name in `public` that takes a `text[]`
+/// would be preferred to it and run as the user (§4.5.1). With several
+/// arrays, as in [`NUMBER_FOLDERS_OF`], it is syntax of `PostgreSQL`'s own
+/// and always the built-in one, which a name with a schema is not.
 const NUMBER_OWN_FOLDERS: &str = "UPDATE folders SET sort_order = (o.place - 1)::int \
-     FROM unnest($1::text[]) WITH ORDINALITY AS o(id, place) \
+     FROM pg_catalog.unnest($1::text[]) WITH ORDINALITY AS o(id, place) \
      WHERE folders.id = o.id \
      AND folders.parent_id IS NOT DISTINCT FROM $2 \
      AND folders.owner = current_user";
 
 /// As [`NUMBER_OWN_FOLDERS`], for sessions.
 const NUMBER_OWN_SESSIONS: &str = "UPDATE sessions SET sort_order = (o.place - 1)::int \
-     FROM unnest($1::text[]) WITH ORDINALITY AS o(id, place) \
+     FROM pg_catalog.unnest($1::text[]) WITH ORDINALITY AS o(id, place) \
      WHERE sessions.id = o.id \
      AND sessions.folder_id = $2 \
      AND sessions.owner = current_user";
@@ -758,9 +777,147 @@ async fn number_own_sessions(
     Ok(())
 }
 
-/// How often a folder move is tried that meets another move of the same
-/// moment (see [`try_move_folder`]).
-const MOVE_ATTEMPTS: u32 = 3;
+/// Of `own`, the role's own folders with their parents, the ones below
+/// `start` (`None`: the top level), each with how many levels below it is,
+/// the nearest first; only those in `start` itself unless `deep`. It goes
+/// down through the folders of `own` alone, and into none twice, so it ends
+/// on folders that name each other as their parent. `start` is not among
+/// them.
+fn own_folders_below(
+    start: Option<&str>,
+    own: &[(String, Option<String>)],
+    deep: bool,
+) -> Vec<(String, i32)> {
+    let mut children: HashMap<Option<&str>, Vec<&str>> = HashMap::new();
+    for (id, parent) in own {
+        children.entry(parent.as_deref()).or_default().push(id);
+    }
+    let mut seen: HashSet<&str> = start.into_iter().collect();
+    let mut below: Vec<(String, i32)> = Vec::new();
+    let mut level = vec![start];
+    for depth in 1.. {
+        let mut next = Vec::new();
+        for parent in level {
+            for &child in children.get(&parent).into_iter().flatten() {
+                if seen.insert(child) {
+                    below.push((child.to_string(), depth));
+                    next.push(Some(child));
+                }
+            }
+        }
+        if next.is_empty() || !deep {
+            break;
+        }
+        level = next;
+    }
+    below
+}
+
+/// Lock the role's own folders `$1`, the ones at the lowest of the levels
+/// `$2` first. A place's folder is thus locked before what is in it, as
+/// creating or moving something there locks them, so that a sort and such a
+/// change wait for each other at the folder and do not deadlock below it.
+const LOCK_FOLDERS_FROM_THE_TOP: &str = "SELECT f.id FROM folders f \
+     JOIN unnest($1::text[], $2::int4[]) AS p(id, level) ON f.id = p.id \
+     WHERE f.owner = current_user \
+     ORDER BY p.level, f.id FOR NO KEY UPDATE OF f";
+
+/// Lock the role's own sessions in the folders `$1`, as
+/// [`lock_own_sessions`] does those of one.
+const LOCK_SESSIONS_OF: &str = "SELECT id FROM sessions \
+     WHERE folder_id = ANY($1::text[]) AND owner = current_user \
+     ORDER BY id FOR NO KEY UPDATE";
+
+/// As [`NUMBER_OWN_FOLDERS`], for several places at once: the number `$3`
+/// for the folder `$1` in `$2`.
+const NUMBER_FOLDERS_OF: &str = "UPDATE folders SET sort_order = o.n \
+     FROM unnest($1::text[], $2::text[], $3::int4[]) AS o(id, place, n) \
+     WHERE folders.id = o.id \
+     AND folders.parent_id IS NOT DISTINCT FROM o.place \
+     AND folders.owner = current_user";
+
+/// As [`NUMBER_FOLDERS_OF`], for sessions.
+const NUMBER_SESSIONS_OF: &str = "UPDATE sessions SET sort_order = o.n \
+     FROM unnest($1::text[], $2::text[], $3::int4[]) AS o(id, place, n) \
+     WHERE sessions.id = o.id \
+     AND sessions.folder_id = o.place \
+     AND sessions.owner = current_user";
+
+/// What a sort by name read, taken apart by place.
+#[derive(Default)]
+struct SortedRows {
+    /// The role's own rows, each with its place and its number there, which
+    /// counts other users' rows as well: the columns of
+    /// [`NUMBER_FOLDERS_OF`].
+    ids: Vec<String>,
+    places: Vec<Option<String>>,
+    numbers: Vec<i32>,
+    /// What each place lists, and whether another user's row is among it.
+    listed: HashMap<Option<String>, (Vec<String>, bool)>,
+}
+
+impl SortedRows {
+    /// Take `rows` of [`FOLDERS_BY_NAME`] or [`SESSIONS_BY_NAME`] apart.
+    fn of(rows: &[PgRow]) -> DbResult<Self> {
+        let unread = |e: sqlx::Error| format!("Failed to read a row to sort: {e}");
+        let mut sorted = Self::default();
+        for row in rows {
+            let id: String = row.try_get("id").map_err(unread)?;
+            let place: Option<String> = row.try_get("place").map_err(unread)?;
+            let own: bool = row.try_get("own").map_err(unread)?;
+            sorted.add(id, place, own)?;
+        }
+        Ok(sorted)
+    }
+
+    /// Add a row, the next in the order of its place.
+    fn add(&mut self, id: String, place: Option<String>, own: bool) -> DbResult<()> {
+        let (listed, mixed) = self.listed.entry(place.clone()).or_default();
+        if own {
+            let number = i32::try_from(listed.len())
+                .map_err(|_| "There are too many items to sort.".to_string())?;
+            self.ids.push(id.clone());
+            self.places.push(place);
+            self.numbers.push(number);
+        } else {
+            *mixed = true;
+        }
+        listed.push(id);
+        Ok(())
+    }
+
+    /// The order of `place` as the local database is to keep it.
+    fn order_of(&mut self, kind: Kind, place: Option<&str>) -> DbResult<PlaceOrder> {
+        let listed = self.listed.remove(&place.map(str::to_string));
+        Ok(PlaceOrder {
+            kind,
+            place: parse_optional_uuid(place)?,
+            ids: match listed {
+                Some((ids, true)) => parse_ids(&ids),
+                _ => Vec::new(),
+            },
+        })
+    }
+
+    /// Number the rows with `statement`.
+    async fn number(
+        &self,
+        conn: &mut sqlx::PgConnection,
+        statement: &'static str,
+    ) -> Result<(), sqlx::Error> {
+        sqlx::query(statement)
+            .bind(&self.ids)
+            .bind(&self.places)
+            .bind(&self.numbers)
+            .execute(conn)
+            .await?;
+        Ok(())
+    }
+}
+
+/// How often a folder move or a sort by name is tried that meets another
+/// change of the same moment (see [`try_move_folder`], [`try_sort_by_name`]).
+const ATTEMPTS: u32 = 3;
 
 /// The answer to a folder move that met other changes at every attempt. The
 /// server's text, which is in the application log, says nothing more to the
@@ -768,24 +925,29 @@ const MOVE_ATTEMPTS: u32 = 3;
 pub(crate) const MOVE_GIVEN_UP: &str =
     "The folders changed at the same moment as this move. Please try again.";
 
-/// Why a folder move did not happen.
-enum MoveFailure {
+/// The answer to a sort that met other changes at every attempt, as
+/// [`MOVE_GIVEN_UP`].
+pub(crate) const SORT_GIVEN_UP: &str =
+    "The folders changed at the same moment as this sort. Please try again.";
+
+/// Why a folder move or a sort by name did not happen.
+enum TryFailure {
     /// It could not be serialized with a transaction of the same moment, as
-    /// another move of the role's that it could have made a ring with: it is
-    /// tried again.
+    /// another move of the role's that it could have made a ring with, or
+    /// the two each held a lock the other waited for: it is tried again.
     Conflict(String),
     /// Anything else, which is the answer.
     Refused(String),
 }
 
-impl From<String> for MoveFailure {
+impl From<String> for TryFailure {
     fn from(e: String) -> Self {
-        MoveFailure::Refused(e)
+        TryFailure::Refused(e)
     }
 }
 
-/// What a statement of a folder move failed with, under `what`.
-fn move_failed(what: &'static str) -> impl Fn(sqlx::Error) -> MoveFailure {
+/// What a statement of a folder move or a sort failed with, under `what`.
+fn try_failed(what: &'static str) -> impl Fn(sqlx::Error) -> TryFailure {
     move |e| {
         // A serialization failure, or a deadlock, which the server ends one
         // of the two for.
@@ -795,9 +957,40 @@ fn move_failed(what: &'static str) -> impl Fn(sqlx::Error) -> MoveFailure {
         );
         let text = format!("{what}: {e}");
         if conflict {
-            MoveFailure::Conflict(text)
+            TryFailure::Conflict(text)
         } else {
-            MoveFailure::Refused(text)
+            TryFailure::Refused(text)
+        }
+    }
+}
+
+/// Carry out `run`, a whole transaction, up to [`ATTEMPTS`] times while it
+/// meets other changes of the same moment, and answer `given_up` when the
+/// last attempt does too. `what` is its name in the application log.
+async fn in_attempts<T, F, R>(what: &str, given_up: &str, run: R) -> DbResult<T>
+where
+    F: std::future::Future<Output = Result<T, TryFailure>>,
+    R: Fn() -> F,
+{
+    let mut attempt = 1;
+    loop {
+        match run().await {
+            Ok(done) => return Ok(done),
+            Err(TryFailure::Conflict(e)) if attempt < ATTEMPTS => {
+                tracing::debug!(
+                    attempt,
+                    "A {what} met another change and is tried again: {e}"
+                );
+                // A little later each time, so that two that met do not meet
+                // again in step.
+                tokio::time::sleep(std::time::Duration::from_millis(20 * u64::from(attempt))).await;
+                attempt += 1;
+            }
+            Err(TryFailure::Conflict(e)) => {
+                tracing::warn!("A {what} met other changes {ATTEMPTS} times and was given up: {e}");
+                return Err(given_up.to_string());
+            }
+            Err(TryFailure::Refused(e)) => return Err(e),
         }
     }
 }
@@ -834,20 +1027,20 @@ async fn try_move_folder(
     pool: &PgPool,
     id: Uuid,
     new_parent_id: Option<Uuid>,
-) -> Result<(), MoveFailure> {
+) -> Result<(), TryFailure> {
     let id_str = id.to_string();
     let parent_str = new_parent_id.map(|u| u.to_string());
 
     let mut tx = pool
         .begin_with("BEGIN ISOLATION LEVEL SERIALIZABLE")
         .await
-        .map_err(move_failed("Failed to begin transaction"))?;
+        .map_err(try_failed("Failed to begin transaction"))?;
 
     if sqlx::query("SELECT 1 FROM folders WHERE id = $1 AND owner = current_user FOR NO KEY UPDATE")
         .bind(&id_str)
         .fetch_optional(&mut *tx)
         .await
-        .map_err(move_failed("Failed to check folder ownership"))?
+        .map_err(try_failed("Failed to check folder ownership"))?
         .is_none()
     {
         return Err("You can only move folders you own".to_string().into());
@@ -860,7 +1053,7 @@ async fn try_move_folder(
         .bind(target)
         .fetch_optional(&mut *tx)
         .await
-        .map_err(move_failed("Failed to check target folder ownership"))?
+        .map_err(try_failed("Failed to check target folder ownership"))?
         .is_none()
         {
             return Err("You can only move items into your own folders"
@@ -879,7 +1072,7 @@ async fn try_move_folder(
             .bind(&id_str)
             .fetch_one(&mut *tx)
             .await
-            .map_err(move_failed("Failed to check the folders above the target"))?;
+            .map_err(try_failed("Failed to check the folders above the target"))?;
         if ring {
             return Err(INTO_ITSELF.to_string().into());
         }
@@ -895,7 +1088,7 @@ async fn try_move_folder(
     .bind(&parent_str)
     .fetch_all(&mut *tx)
     .await
-    .map_err(move_failed("Failed to lock sibling folders"))?;
+    .map_err(try_failed("Failed to lock sibling folders"))?;
 
     let sort_order: i32 = sqlx::query_scalar(concat!(
         "SELECT ",
@@ -906,7 +1099,7 @@ async fn try_move_folder(
     .bind(&parent_str)
     .fetch_one(&mut *tx)
     .await
-    .map_err(move_failed("Failed to compute sort_order"))?;
+    .map_err(try_failed("Failed to compute sort_order"))?;
 
     let result = sqlx::query("UPDATE folders SET parent_id = $1, sort_order = $2 WHERE id = $3")
         .bind(&parent_str)
@@ -914,14 +1107,108 @@ async fn try_move_folder(
         .bind(&id_str)
         .execute(&mut *tx)
         .await
-        .map_err(move_failed("Failed to move folder"))?;
+        .map_err(try_failed("Failed to move folder"))?;
 
     if result.rows_affected() == 0 {
         return Err(format!("Folder {id} not found").into());
     }
 
-    tx.commit().await.map_err(move_failed("Failed to commit"))?;
+    tx.commit().await.map_err(try_failed("Failed to commit"))?;
     Ok(())
+}
+
+/// Sort by name what is in `parent`, and with `recursive` what is in the
+/// role's own folders below it, once ([`DatabaseProvider::sort_by_name`]).
+///
+/// It reads, locks and numbers what is in all of those folders together: the
+/// statements are as many however many folders there are, and other users'
+/// folders are not gone into, however many of them another user put below
+/// one of the role's own.
+///
+/// A folder move locks the folder it moves and then the one it goes to,
+/// wherever the two are, so a sort can hold the second and wait for the
+/// first. The server then ends one of the two, which is tried again.
+///
+/// The folders are read before they are locked, since where they are says in
+/// which order to lock them. One that another client of the role's moves in
+/// between is numbered where it is by then, if the sort goes there, and
+/// what is in it can be left as it was.
+async fn try_sort_by_name(
+    pool: &PgPool,
+    parent: Option<Uuid>,
+    recursive: bool,
+) -> Result<Vec<PlaceOrder>, TryFailure> {
+    let start = parent.map(|u| u.to_string());
+
+    let mut tx = pool
+        .begin()
+        .await
+        .map_err(try_failed("Failed to begin transaction"))?;
+
+    let own: Vec<(String, Option<String>)> =
+        sqlx::query_as("SELECT id, parent_id FROM folders WHERE owner = current_user")
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(try_failed("Failed to list folders to sort"))?;
+    let below = own_folders_below(start.as_deref(), &own, recursive);
+
+    // The folder asked for, and then the ones below it: what is locked
+    // also without `recursive`, where the ones in it are sorted and not
+    // gone into.
+    let (mut folders, mut levels): (Vec<String>, Vec<i32>) =
+        start.iter().map(|id| (id.clone(), 0)).unzip();
+    for (id, level) in below {
+        folders.push(id);
+        levels.push(level);
+    }
+    sqlx::query(LOCK_FOLDERS_FROM_THE_TOP)
+        .bind(&folders)
+        .bind(&levels)
+        .execute(&mut *tx)
+        .await
+        .map_err(try_failed("Failed to lock folders to sort"))?;
+    if !recursive {
+        folders.truncate(usize::from(start.is_some()));
+    }
+    sqlx::query(LOCK_SESSIONS_OF)
+        .bind(&folders)
+        .execute(&mut *tx)
+        .await
+        .map_err(try_failed("Failed to lock sessions to sort"))?;
+
+    let rows = sqlx::query(FOLDERS_BY_NAME)
+        .bind(&folders)
+        .bind(start.is_none())
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(try_failed("Failed to sort folders"))?;
+    let mut sorted_folders = SortedRows::of(&rows)?;
+    let rows = sqlx::query(SESSIONS_BY_NAME)
+        .bind(&folders)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(try_failed("Failed to sort sessions"))?;
+    let mut sorted_sessions = SortedRows::of(&rows)?;
+
+    sorted_folders
+        .number(&mut tx, NUMBER_FOLDERS_OF)
+        .await
+        .map_err(try_failed("Failed to sort folders"))?;
+    sorted_sessions
+        .number(&mut tx, NUMBER_SESSIONS_OF)
+        .await
+        .map_err(try_failed("Failed to sort sessions"))?;
+
+    let mut orders = Vec::new();
+    if start.is_none() {
+        orders.push(sorted_folders.order_of(Kind::Folder, None)?);
+    }
+    for folder in &folders {
+        orders.push(sorted_folders.order_of(Kind::Folder, Some(folder))?);
+        orders.push(sorted_sessions.order_of(Kind::Session, Some(folder))?);
+    }
+    tx.commit().await.map_err(try_failed("Failed to commit"))?;
+    Ok(orders)
 }
 
 #[async_trait]
@@ -1068,30 +1355,10 @@ impl DatabaseProvider for PostgresProvider {
     }
 
     async fn move_folder(&self, id: Uuid, new_parent_id: Option<Uuid>) -> DbResult<()> {
-        let mut attempt = 1;
-        loop {
-            match try_move_folder(&self.pool, id, new_parent_id).await {
-                Ok(()) => return Ok(()),
-                Err(MoveFailure::Conflict(e)) if attempt < MOVE_ATTEMPTS => {
-                    tracing::debug!(
-                        attempt,
-                        "A folder move met another one and is tried again: {e}"
-                    );
-                    // A little later each time, so that two moves that met
-                    // do not meet again in step.
-                    tokio::time::sleep(std::time::Duration::from_millis(20 * u64::from(attempt)))
-                        .await;
-                    attempt += 1;
-                }
-                Err(MoveFailure::Conflict(e)) => {
-                    tracing::warn!(
-                        "A folder move met other changes {MOVE_ATTEMPTS} times and was given up: {e}"
-                    );
-                    return Err(MOVE_GIVEN_UP.to_string());
-                }
-                Err(MoveFailure::Refused(e)) => return Err(e),
-            }
-        }
+        in_attempts("folder move", MOVE_GIVEN_UP, || {
+            try_move_folder(&self.pool, id, new_parent_id)
+        })
+        .await
     }
 
     // RLS enforces access: owner_all + shared_delete (owner only).
@@ -1320,18 +1587,9 @@ impl DatabaseProvider for PostgresProvider {
             .await
             .map_err(|e| format!("Failed to begin transaction: {e}"))?;
 
-        if sqlx::query(
-            "SELECT 1 FROM sessions WHERE id = $1 AND owner = current_user FOR NO KEY UPDATE",
-        )
-        .bind(&id_str)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(|e| format!("Failed to check session ownership: {e}"))?
-        .is_none()
-        {
-            return Err("You can only move sessions you own".to_string());
-        }
-
+        // The folder first and then the session, the order in which a sort
+        // (`sort_by_name`) and the creation of a session lock them, so that
+        // two of the user's own changes do not deadlock.
         if sqlx::query(
             "SELECT 1 FROM folders WHERE id = $1 AND owner = current_user FOR NO KEY UPDATE",
         )
@@ -1342,6 +1600,18 @@ impl DatabaseProvider for PostgresProvider {
         .is_none()
         {
             return Err("You can only move items into your own folders".to_string());
+        }
+
+        if sqlx::query(
+            "SELECT 1 FROM sessions WHERE id = $1 AND owner = current_user FOR NO KEY UPDATE",
+        )
+        .bind(&id_str)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| format!("Failed to check session ownership: {e}"))?
+        .is_none()
+        {
+            return Err("You can only move sessions you own".to_string());
         }
 
         // Lock the user's own sibling sessions in the target folder to
@@ -1446,28 +1716,15 @@ impl DatabaseProvider for PostgresProvider {
     // that the role can see: its own rows are numbered by their place in it,
     // as `reorder_folders` numbers them, and the list goes back so that
     // where other users' rows come among them is kept as well (`tree_order`).
-    async fn sort_folders_alphabetically(&self, parent_id: Option<Uuid>) -> DbResult<Vec<Uuid>> {
-        let parent_str = parent_id.map(|u| u.to_string());
-
-        let mut tx = self
-            .pool
-            .begin()
-            .await
-            .map_err(|e| format!("Failed to begin transaction: {e}"))?;
-
-        lock_own_folders(&mut tx, parent_str.as_deref()).await?;
-        let rows = sqlx::query(FOLDER_IDS_BY_NAME)
-            .bind(&parent_str)
-            .fetch_all(&mut *tx)
-            .await
-            .map_err(|e| format!("Failed to sort folders: {e}"))?;
-        let ids: Vec<String> = rows.iter().map(|row| row.get("id")).collect();
-
-        number_own_folders(&mut tx, parent_str.as_deref(), &ids).await?;
-        tx.commit()
-            .await
-            .map_err(|e| format!("Failed to commit: {e}"))?;
-        Ok(parse_ids(&ids))
+    async fn sort_by_name(
+        &self,
+        parent: Option<Uuid>,
+        recursive: bool,
+    ) -> DbResult<Vec<PlaceOrder>> {
+        in_attempts("sort", SORT_GIVEN_UP, || {
+            try_sort_by_name(&self.pool, parent, recursive)
+        })
+        .await
     }
 
     async fn sort_sessions_alphabetically(&self, folder_id: Uuid) -> DbResult<Vec<Uuid>> {
@@ -2204,6 +2461,81 @@ impl DatabaseProvider for PostgresProvider {
 mod tests {
     use super::*;
 
+    /// `own_folders_below` for folders written as `child<parent`, with `-`
+    /// for the top level, as `level:folder`.
+    fn below(start: Option<&str>, own: &[&str], deep: bool) -> Vec<String> {
+        let own: Vec<(String, Option<String>)> = own
+            .iter()
+            .map(|folder| {
+                let (id, parent) = folder.split_once('<').unwrap();
+                let parent = (parent != "-").then(|| parent.to_string());
+                (id.to_string(), parent)
+            })
+            .collect();
+        own_folders_below(start, &own, deep)
+            .into_iter()
+            .map(|(id, level)| format!("{level}:{id}"))
+            .collect()
+    }
+
+    #[test]
+    fn a_sort_goes_down_the_own_folders_from_the_top() {
+        // `far` is in a folder that is not among the role's own.
+        let own = ["deep<b", "a<top", "b<top", "top<-", "other<-", "far<theirs"];
+        assert_eq!(below(Some("top"), &own, true), ["1:a", "1:b", "2:deep"]);
+        assert_eq!(below(Some("top"), &own, false), ["1:a", "1:b"]);
+        assert_eq!(
+            below(None, &own, true),
+            ["1:top", "1:other", "2:a", "2:b", "3:deep"]
+        );
+        assert_eq!(below(None, &own, false), ["1:top", "1:other"]);
+        assert_eq!(below(Some("theirs"), &own, true), ["1:far"]);
+        assert!(below(Some("deep"), &own, true).is_empty());
+        // Folders that name each other, and one that names itself.
+        let ring = ["a<b", "b<a", "in<b", "self<self"];
+        assert_eq!(below(Some("a"), &ring, true), ["1:b", "2:in"]);
+        assert_eq!(below(Some("b"), &ring, true), ["1:a", "1:in"]);
+        assert!(below(Some("self"), &ring, true).is_empty());
+        assert!(below(None, &ring, true).is_empty());
+    }
+
+    #[test]
+    fn a_sort_numbers_each_place_by_itself_and_keeps_the_mixed_ones() {
+        let [a, b, c, x, lab] = [(); 5].map(|()| Uuid::new_v4().to_string());
+        let mut sorted = SortedRows::default();
+        for (id, place, own) in [
+            (&a, Some(&lab), true),
+            (&x, None, false),
+            (&b, Some(&lab), true),
+            (&c, None, true),
+        ] {
+            sorted.add(id.clone(), place.cloned(), own).unwrap();
+        }
+        assert_eq!(sorted.ids, [a, b, c.clone()]);
+        assert_eq!(
+            sorted.places,
+            [Some(lab.clone()), Some(lab.clone()), None::<String>]
+        );
+        // Another user's row counts, and is not numbered.
+        assert_eq!(sorted.numbers, [0, 1, 1]);
+        assert_eq!(
+            sorted.order_of(Kind::Folder, None).unwrap().ids,
+            parse_ids(&[x, c])
+        );
+        assert!(sorted
+            .order_of(Kind::Folder, Some(&lab))
+            .unwrap()
+            .ids
+            .is_empty());
+        // A place that lists nothing has no order to keep either.
+        let empty = Uuid::new_v4().to_string();
+        assert!(sorted
+            .order_of(Kind::Folder, Some(&empty))
+            .unwrap()
+            .ids
+            .is_empty());
+    }
+
     #[test]
     fn every_read_of_the_tree_keeps_to_the_budgets() {
         let folders = format!("read_up_to <= {FOLDER_TEXT_BUDGET}::pg_catalog.int8");
@@ -2211,7 +2543,7 @@ mod tests {
         for statement in [
             LIST_FOLDERS,
             FOLDER_OWNERS_IN,
-            FOLDER_IDS_BY_NAME,
+            FOLDERS_BY_NAME,
             FINGERPRINT_FOLDERS,
         ] {
             assert!(statement.contains(&folders), "{statement}");
@@ -2220,6 +2552,7 @@ mod tests {
         for statement in [
             LIST_SESSIONS,
             SESSION_OWNERS_IN,
+            SESSIONS_BY_NAME,
             SESSION_IDS_BY_NAME,
             SESSION_HOSTS_BY_NAME,
             FINGERPRINT_SESSIONS,
