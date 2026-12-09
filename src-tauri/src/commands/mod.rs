@@ -40,7 +40,7 @@ use tauri::{Emitter, Manager};
 
 use crate::pty::{PtyHandle, PtyState};
 use crate::session_logger::SessionLogState;
-use crate::ssh::{SshSession, SshState, DISCONNECT_TIMEOUT};
+use crate::ssh::{InFlight, InFlightGuard, SshSession, SshState, DISCONNECT_TIMEOUT};
 use crate::telnet::{TelnetSession, TelnetState};
 
 /// Senders for the "terminal ready" signal. Each protocol's reader task/thread
@@ -66,6 +66,14 @@ pub struct TerminalReadyState {
     /// [`RESTART_SETTLED`], or [`RUNNING`]. Never back to that; see
     /// [`quit_app`].
     ending: AtomicU8,
+    /// Connects under way, and closes of sessions that a quit does not take
+    /// itself: those of an update, and of another quit. A quit waits for
+    /// them (see [`wait_for_work_elsewhere`]).
+    in_flight: InFlight,
+    /// When the app began to quit. A quit that comes after it, at the end
+    /// of the process, has what is left of its [`QUIT_TIMEOUT`] and no more
+    /// (see [`close_sessions_at_exit`]).
+    quit_began: std::sync::OnceLock<std::time::Instant>,
 }
 
 /// [`TerminalReadyState::ending`] while the app has not begun to quit.
@@ -325,28 +333,41 @@ struct ConnectSetup<'a> {
     /// The token of the page that asked for the session.
     page: String,
     armed: bool,
+    /// Counts the connect as under way until the setup is dropped, after
+    /// the session it refused, should it refuse one: see
+    /// [`TerminalReadyState::in_flight`].
+    _in_flight: InFlightGuard<'a>,
 }
 
 impl<'a> ConnectSetup<'a> {
     /// Open the session log, so output from the start is captured. `page`
     /// is the token the frontend passed with the connect.
+    ///
+    /// Fails, as [`TerminalReadyState::check_page`] does, where the page is
+    /// no longer the announced one or the app is quitting. The connect is
+    /// counted as under way first and checked after: a quit marks itself
+    /// before it looks at the count, so either the quit sees this connect
+    /// and waits for it, or this connect sees the quit and goes no further.
     fn begin(
         id: &str,
         log_name: &str,
         page: String,
         ready: &'a TerminalReadyState,
         logger: &'a SessionLogState,
-    ) -> Self {
+    ) -> Result<Self, String> {
+        let in_flight = ready.in_flight.begin();
+        ready.check_page(&page)?;
         if let Err(e) = lock_or_recover(&logger.0).open_log(id, log_name) {
             tracing::warn!("Failed to open session log: {e}");
         }
-        Self {
+        Ok(Self {
             id: id.to_string(),
             ready,
             logger,
             page,
             armed: true,
-        }
+            _in_flight: in_flight,
+        })
     }
 
     /// Store the signal `terminal_ready` fires once the tab is listening.
@@ -680,11 +701,12 @@ pub fn app_quit(app: tauri::AppHandle) {
 /// works even when the webview does not.
 ///
 /// Returns at once; the closing runs on a task of its own, and the app exits
-/// within [`QUIT_TIMEOUT`], whatever is still closing then. A session still
-/// closing at that point gets only what its `Drop` can send before the
-/// process ends. A second call while this runs does nothing, unless the
-/// app was closing its sessions for a restart: it then exits instead (see
-/// [`restart_app`]).
+/// within [`QUIT_TIMEOUT`], whatever is still closing then. It waits as
+/// well for connects and closes under way elsewhere (see
+/// [`close_sessions_for_quit`]). A session still closing at that point gets
+/// only what its `Drop` can send before the process ends. A second call
+/// while this runs does nothing, unless the app was closing its sessions for
+/// a restart: it then exits instead (see [`restart_app`]).
 pub fn quit_app(app: &tauri::AppHandle) {
     end_app(app, AppEnd::Exit);
 }
@@ -741,8 +763,23 @@ fn end_app(app: &tauri::AppHandle, end: AppEnd) {
             .try_state::<TerminalReadyState>()
             .map_or(end, |ready| settle_end(&ready));
         finish_app(&app, end);
+        if end == AppEnd::Exit {
+            // `exit` asks the event loop to end the process. Should that loop
+            // be hung, nothing else would: not this quit, and not a signal,
+            // which is a quit as well.
+            tokio::time::sleep(EXIT_BACKSTOP).await;
+            tracing::warn!(backstop = ?EXIT_BACKSTOP, "The app did not exit when asked to; ending the process");
+            std::process::exit(0);
+        }
     });
 }
+
+/// How long after asking the event loop to exit a quit ends the process
+/// itself: see [`end_app`]. The end of the process waits for nothing more
+/// than what is left of the quit's [`QUIT_TIMEOUT`] by then (see
+/// [`close_sessions_at_exit`]), so this is reached only by a loop that does
+/// not act on the request.
+const EXIT_BACKSTOP: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Settle how the app ends, now that its sessions are closed, and return
 /// it. A restart is final from here on: a quit asked for later finds it
@@ -781,6 +818,10 @@ fn finish_app(app: &tauri::AppHandle, end: AppEnd) {
 /// since whoever quits wants the app gone. That holds until the restart is
 /// settled ([`settle_end`]), when the sessions are closed.
 fn begin_quit(ready: &TerminalReadyState, end: AppEnd) -> bool {
+    // Noted before the app is marked as quitting, so that whoever sees the
+    // mark finds the time as well. Only the first quit's time is kept, and
+    // the first to note one is the first to try the mark.
+    let _ = ready.quit_began.set(std::time::Instant::now());
     let began = ready
         .ending
         .compare_exchange(RUNNING, end as u8, Ordering::SeqCst, Ordering::SeqCst)
@@ -801,6 +842,12 @@ fn begin_quit(ready: &TerminalReadyState, end: AppEnd) -> bool {
 /// takes as long as the slowest close rather than all of them in turn.
 /// Returns how many there were. When some are SSH or Telnet sessions, the
 /// frontend is told first.
+///
+/// Then wait for what is under way elsewhere ([`wait_for_work_elsewhere`]):
+/// connects, which are refused at registration from now on and close what
+/// they set up, the closes of sessions dropped without being waited for,
+/// and the closes of an update or of another quit, which took their
+/// sessions before this one could. Last, wait for the session logs.
 async fn close_sessions_for_quit(app: &tauri::AppHandle) -> usize {
     let (Some(ready), Some(logger), Some(ssh), Some(telnet), Some(pty)) = (
         app.try_state::<TerminalReadyState>(),
@@ -813,15 +860,25 @@ async fn close_sessions_for_quit(app: &tauri::AppHandle) -> usize {
         return 0;
     };
 
+    // Counted, so that another quit, at the end of the process, waits for
+    // this one's closes.
+    let in_flight = ready.in_flight.begin();
     // Without a change of page, the sessions are always taken.
     let (ssh_sessions, telnet_sessions) = take_remote_sessions(&ready, &ssh, &telnet, None)
         .await
         .unwrap_or_default();
     let remote = ssh_sessions.len() + telnet_sessions.len();
     if remote > 0 {
-        if let Err(e) = app.emit(QUITTING_EVENT, ()) {
-            tracing::warn!(error = %e, "Failed to tell the frontend that the app is quitting");
-        }
+        // On a thread of its own: at the end of the process this runs while
+        // the main thread waits for it, and an emit that waited for the main
+        // thread, as it does with some of Tauri's features, would hold up
+        // every close until the time is up.
+        let app = app.clone();
+        std::thread::spawn(move || {
+            if let Err(e) = app.emit(QUITTING_EVENT, ()) {
+                tracing::warn!(error = %e, "Failed to tell the frontend that the app is quitting");
+            }
+        });
     }
 
     let close_local = async {
@@ -832,8 +889,110 @@ async fn close_sessions_for_quit(app: &tauri::AppHandle) -> usize {
         close_remote_sessions(&ready, &logger, (ssh_sessions, telnet_sessions)),
         close_local
     );
-    wait_for_session_logs(&logger).await;
+    drop(in_flight);
+    // Side by side: a connect can take as long as its timeout, and must not
+    // keep the logs of the sessions that have closed from being written.
+    tokio::join!(
+        wait_for_work_elsewhere(&ready.in_flight, &crate::ssh::BACKGROUND_CLOSES),
+        wait_for_session_logs(&logger)
+    );
     remote + shells
+}
+
+/// How often [`wait_for_work_elsewhere`] looks again.
+const WORK_ELSEWHERE_POLL: std::time::Duration = std::time::Duration::from_millis(20);
+
+/// Wait until nothing is under way in `ready` (connects, and the closes of
+/// an update or another quit) or in `background` (closes of SSH sessions
+/// dropped without being waited for). A connect counts until it has dropped
+/// what it set up, which starts such a close, so the two are never both
+/// none in between. The caller bounds the wait: a connect can take as long
+/// as its timeout.
+async fn wait_for_work_elsewhere(ready: &InFlight, background: &InFlight) {
+    while ready.count() > 0 || background.count() > 0 {
+        tokio::time::sleep(WORK_ELSEWHERE_POLL).await;
+    }
+}
+
+/// Close the sessions as the process ends, when it ends without the app's
+/// own quit: Tauri's [`tauri::RunEvent::Exit`], which a quit from outside
+/// the app brings, as from the macOS Dock or at logout, and a Windows
+/// shutdown or logoff. The process ends once this returns, so it blocks,
+/// for [`QUIT_TIMEOUT`] at most, closing the sessions as [`quit_app`] does.
+///
+/// It comes at the end of the app's own quit and restart as well, and after
+/// a quit that a signal began. This then has what is left of that quit's
+/// [`QUIT_TIMEOUT`], counted from when it began, and nothing once that is
+/// up: the two together take no longer than one. A quit to exit may end the
+/// process sooner, [`EXIT_BACKSTOP`] after it asked the event loop to. Should the process end
+/// while that quit, or the closing for an update, is closing, this waits
+/// for it within that time.
+///
+/// Blocks the thread it is called on, Tauri's main thread: the closing runs
+/// on a task of the async runtime, so nothing it does waits for that
+/// thread, and the timeout bounds the block whatever it does.
+pub fn close_sessions_at_exit(app: &tauri::AppHandle) {
+    let Some(ready) = app.try_state::<TerminalReadyState>() else {
+        return;
+    };
+    // From here on every connect is refused, as in a quit.
+    let _ = begin_quit(&ready, AppEnd::Exit);
+    let started = std::time::Instant::now();
+    let left = ready.quit_began.get().map_or(QUIT_TIMEOUT, |began| {
+        QUIT_TIMEOUT.saturating_sub(began.elapsed())
+    });
+    if left.is_zero() {
+        return;
+    }
+    let closing_app = app.clone();
+    let closed = tauri::async_runtime::block_on(async move {
+        let closing =
+            tauri::async_runtime::spawn(async move { close_sessions_for_quit(&closing_app).await });
+        tokio::time::timeout(left, closing).await
+    });
+    match closed {
+        Ok(Ok(0)) => {}
+        Ok(Ok(count)) => {
+            tracing::info!(count, elapsed = ?started.elapsed(), "Closed the sessions as the app ended");
+        }
+        Ok(Err(e)) => {
+            tracing::warn!(error = %e, "Closing the sessions as the app ended failed");
+        }
+        Err(_) => {
+            tracing::warn!(timeout = ?left, "Sessions still closing as the app ended");
+        }
+    }
+}
+
+/// Quit as the app's own quit does at `SIGTERM`, `SIGHUP` and `SIGINT`:
+/// how a Linux desktop ends the app at logout and shutdown, a terminal that
+/// started it when it closes, and `kill`. Without a handler each ends the
+/// process at once, with every connection left to the operating system.
+/// A second signal changes nothing; the quit ends the process within
+/// [`QUIT_TIMEOUT`] and [`EXIT_BACKSTOP`], whatever the event loop does.
+#[cfg(unix)]
+pub fn quit_on_signals(app: &tauri::AppHandle) {
+    use tokio::signal::unix::{signal, SignalKind};
+    for (kind, name) in [
+        (SignalKind::terminate(), "SIGTERM"),
+        (SignalKind::hangup(), "SIGHUP"),
+        (SignalKind::interrupt(), "SIGINT"),
+    ] {
+        let app = app.clone();
+        tauri::async_runtime::spawn(async move {
+            let mut signals = match signal(kind) {
+                Ok(signals) => signals,
+                Err(e) => {
+                    tracing::warn!(signal = name, error = %e, "Cannot quit cleanly at this signal");
+                    return;
+                }
+            };
+            while signals.recv().await.is_some() {
+                tracing::info!(signal = name, "Quitting at a signal");
+                quit_app(&app);
+            }
+        });
+    }
 }
 
 /// Close the SSH and Telnet sessions taken out of their managers, all at the
@@ -909,11 +1068,12 @@ async fn wait_for_session_logs(logger: &SessionLogState) {
 /// the announced one, is installing an update already, or the app is
 /// quitting, which closes the sessions itself.
 ///
-/// Two things can still leave a connection to the operating system. A page
-/// load takes the refusal with it, since the page that comes knows nothing
-/// of the update and would never take it back, so that page can connect
-/// while the installer runs. And a quit that begins while this is closing
-/// finds no session left to wait for, and exits whatever is still closing.
+/// A page load can still leave a connection to the operating system: it
+/// takes the refusal with it, since the page that comes knows nothing of the
+/// update and would never take it back, so that page can connect while the
+/// installer runs. A quit that begins while this is closing waits for it,
+/// within its own [`QUIT_TIMEOUT`]: the closing counts as work under way
+/// ([`TerminalReadyState::in_flight`]).
 #[tauri::command]
 pub async fn update_install_begin(app: tauri::AppHandle, page: String) -> Result<(), String> {
     if !is_page_token(&page) {
@@ -931,7 +1091,10 @@ pub async fn update_install_begin(app: tauri::AppHandle, page: String) -> Result
         ) else {
             return Err("Terminal state not set up yet".to_string());
         };
-        let closed = close_sessions_for_update(&ready, &logger, &ssh, &telnet, &pty, &page).await?;
+        let in_flight = ready.in_flight.begin();
+        let closed = close_sessions_for_update(&ready, &logger, &ssh, &telnet, &pty, &page).await;
+        drop(in_flight);
+        let closed = closed?;
         // A session closed from here has its reader stopped, which is what
         // tells its tab that the session has ended. Should the install
         // fail, the tabs are still there and have to show it. Before the
@@ -1171,6 +1334,7 @@ mod tests {
         /// Set up a connect that the page [`PAGE`] sent.
         fn begin(&self, id: &str) -> ConnectSetup<'_> {
             ConnectSetup::begin(id, "host", PAGE.to_string(), &self.ready, &self.logger)
+                .expect("connect refused")
         }
 
         /// A page load starts and the task it spawns runs, with nothing in
@@ -1351,11 +1515,19 @@ mod tests {
         fx.load_page();
         assert!(setup.check_page_unchanged().is_err());
 
-        // Nor may the new page connect before it has announced itself.
+        // Nor may the new page connect before it has announced itself: it
+        // is refused at the setup already.
         let early = ConnectSetup::begin("d", "host", "page-b".to_string(), &fx.ready, &fx.logger);
-        assert!(early.check_page_unchanged().is_err());
+        assert!(early.is_err());
+        assert_eq!(
+            fx.ready.in_flight.count(),
+            1,
+            "only the first setup is counted"
+        );
         assert!(fx.ready.enter_page("page-b"));
-        assert!(early.check_page_unchanged().is_ok());
+        let announced =
+            ConnectSetup::begin("d", "host", "page-b".to_string(), &fx.ready, &fx.logger).unwrap();
+        assert!(announced.check_page_unchanged().is_ok());
         assert!(setup.check_page_unchanged().is_err());
     }
 
@@ -1524,6 +1696,76 @@ mod tests {
         assert!(fx.ready.check_page("page-b").is_ok());
     }
 
+    #[test]
+    fn a_quit_notes_when_it_began_once() {
+        let ready = TerminalReadyState::default();
+        assert!(ready.quit_began.get().is_none());
+        assert!(begin_quit(&ready, AppEnd::Restart));
+        let began = *ready.quit_began.get().unwrap();
+        // A quit that comes later, as at the end of the process, has what is
+        // left of the first one's time, not a time of its own.
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        assert!(!begin_quit(&ready, AppEnd::Exit));
+        assert_eq!(*ready.quit_began.get().unwrap(), began);
+    }
+
+    #[test]
+    fn a_connect_counts_as_under_way_until_its_setup_is_dropped() {
+        let fx = Fixture::new();
+        assert_eq!(fx.ready.in_flight.count(), 0);
+        let refused = fx.begin("a");
+        let kept = fx.begin("b");
+        assert_eq!(fx.ready.in_flight.count(), 2);
+        // Refused: the setup is dropped as the connect returns.
+        drop(refused);
+        assert_eq!(fx.ready.in_flight.count(), 1);
+        // Registered: the session owns the setup, and the connect is done.
+        kept.disarm();
+        assert_eq!(fx.ready.in_flight.count(), 0);
+
+        // Once the app is quitting, a connect that comes to its setup goes
+        // no further, and leaves nothing counted.
+        assert!(begin_quit(&fx.ready, AppEnd::Exit));
+        let refused =
+            ConnectSetup::begin("c", "host", PAGE.to_string(), &fx.ready, &fx.logger).err();
+        assert_eq!(refused.as_deref(), Some("The app is quitting"));
+        assert_eq!(fx.ready.in_flight.count(), 0);
+    }
+
+    #[tokio::test]
+    async fn quit_waits_for_work_under_way_elsewhere() {
+        // What the quit itself did not take: a connect that has not yet
+        // dropped what it set up, and a close started by a session dropped
+        // without being waited for.
+        let ready = InFlight::new();
+        let background = InFlight::new();
+        let connect = ready.begin();
+        let close = background.begin();
+
+        let mut waiting = std::pin::pin!(wait_for_work_elsewhere(&ready, &background));
+        let wait = tokio::time::timeout(4 * WORK_ELSEWHERE_POLL, &mut waiting).await;
+        assert!(
+            wait.is_err(),
+            "returned with a connect and a close under way"
+        );
+        // The refused connect starts its close before its own count ends.
+        drop(connect);
+        let wait = tokio::time::timeout(4 * WORK_ELSEWHERE_POLL, &mut waiting).await;
+        assert!(wait.is_err(), "returned with a close under way");
+        drop(close);
+        tokio::time::timeout(std::time::Duration::from_secs(2), &mut waiting)
+            .await
+            .expect("still waiting with nothing under way");
+
+        // With nothing under way, it does not wait at all.
+        tokio::time::timeout(
+            std::time::Duration::from_millis(1),
+            wait_for_work_elsewhere(&ready, &background),
+        )
+        .await
+        .expect("waited with nothing under way");
+    }
+
     #[tokio::test]
     async fn page_does_not_change_once_the_app_is_quitting() {
         // Quitting closes the sessions itself, waiting for each to end. A
@@ -1603,7 +1845,8 @@ mod tests {
 
         assert!(begin_quit(&fx.ready, AppEnd::Exit));
         assert!(setup.check_page_unchanged().is_err());
-        assert!(fx.begin("d").check_page_unchanged().is_err());
+        // One that comes to its setup only now goes no further.
+        assert!(ConnectSetup::begin("d", "host", PAGE.to_string(), &fx.ready, &fx.logger).is_err());
     }
 
     #[test]
@@ -1617,7 +1860,7 @@ mod tests {
 
         assert!(PageChange::InstallUpdate(PAGE.to_string()).apply(&fx.ready));
         assert!(setup.check_page_unchanged().is_err());
-        assert!(fx.begin("d").check_page_unchanged().is_err());
+        assert!(ConnectSetup::begin("d", "host", PAGE.to_string(), &fx.ready, &fx.logger).is_err());
         // Announcing the page again, as every connect does first, changes
         // nothing about that.
         assert!(!PageChange::Announce(PAGE.to_string()).apply(&fx.ready));

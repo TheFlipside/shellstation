@@ -1109,7 +1109,8 @@ pub async fn session_connect(
         }
 
         let logger = Some(std::sync::Arc::clone(&logger_state.0));
-        let setup = ConnectSetup::begin(&conn_id, &session.name, page, &ready_state, &logger_state);
+        let setup =
+            ConnectSetup::begin(&conn_id, &session.name, page, &ready_state, &logger_state)?;
 
         // Create ready signal so the reader task waits for the frontend listener.
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
@@ -1234,7 +1235,7 @@ pub async fn session_connect(
     }
 
     let logger = Some(std::sync::Arc::clone(&logger_state.0));
-    let setup = ConnectSetup::begin(&conn_id, &session.name, page, &ready_state, &logger_state);
+    let setup = ConnectSetup::begin(&conn_id, &session.name, page, &ready_state, &logger_state)?;
 
     // Create ready signal so the reader task waits for the frontend listener.
     let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();

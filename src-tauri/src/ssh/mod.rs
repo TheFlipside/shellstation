@@ -275,12 +275,59 @@ impl Drop for SshSession {
 }
 
 /// Close a connection on a task of its own, unless it is closed already.
+/// The close is counted in [`BACKGROUND_CLOSES`] until it is done, so that a
+/// quit waits for it.
 fn close_in_background<H: client::Handler + 'static>(connection: &Arc<SshConnection<H>>) {
     if !connection.is_closed() {
         let connection = Arc::clone(connection);
-        tauri::async_runtime::spawn(async move { connection.close().await });
+        let counted = BACKGROUND_CLOSES.begin();
+        tauri::async_runtime::spawn(async move {
+            let _counted = counted;
+            connection.close().await;
+        });
     }
 }
+
+/// Counts work under way that a quit waits for: closes, and connects that
+/// may yet leave one behind.
+#[derive(Default)]
+pub struct InFlight(std::sync::atomic::AtomicUsize);
+
+impl InFlight {
+    /// A count of none.
+    pub const fn new() -> Self {
+        Self(std::sync::atomic::AtomicUsize::new(0))
+    }
+
+    /// Count one until the returned guard is dropped: when the work is done,
+    /// or its task is dropped without having run.
+    #[must_use = "the work counts as under way only while the guard lives"]
+    pub fn begin(&self) -> InFlightGuard<'_> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        InFlightGuard(self)
+    }
+
+    /// How many are under way.
+    pub fn count(&self) -> usize {
+        self.0.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+/// One counted in an [`InFlight`], until it is dropped.
+pub struct InFlightGuard<'a>(&'a InFlight);
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        (self.0).0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// The connections [`close_in_background`] is closing: those of sessions
+/// dropped without [`SshSession::close`], as a connect refused at
+/// registration, a page load or a new page's announcement drops them. A
+/// quit finds no session of theirs left to take, and waits for these
+/// instead, so that each still gets its `SSH_MSG_DISCONNECT`.
+pub static BACKGROUND_CLOSES: InFlight = InFlight::new();
 
 /// The reader task's share of its connection. Should the task stop before
 /// closing the connection itself, by panicking for one, dropping this closes

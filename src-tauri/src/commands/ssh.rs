@@ -80,7 +80,7 @@ pub async fn ssh_connect(
         page,
         &ready_state,
         &logger_state,
-    );
+    )?;
 
     // Create ready signal so the reader task waits for the frontend listener.
     let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();

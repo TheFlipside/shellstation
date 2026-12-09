@@ -2237,6 +2237,11 @@ pub fn run() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
         .setup(move |app| {
+            // A quit from outside the app, on Linux at logout and shutdown,
+            // closes the sessions as the app's own does.
+            #[cfg(unix)]
+            commands::quit_on_signals(app.handle());
+
             // Build custom menu: replicate Tauri defaults but with a
             // functional Help submenu that links to our project pages.
             let app_handle = app.handle();
@@ -2779,8 +2784,15 @@ pub fn run() {
             commands::connection_save_config,
             commands::connection_set_restrict_private_ips,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(|app, event| {
+            // The process ends once this returns: close the sessions first,
+            // where the app's own quit has not (see the function).
+            if let tauri::RunEvent::Exit = event {
+                commands::close_sessions_at_exit(app);
+            }
+        });
 }
 
 #[cfg(test)]
