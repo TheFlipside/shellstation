@@ -55,8 +55,9 @@ jobs:
         # bump would publish normally and be one no installed app updates
         # to. A throwaway tag pushed to try the pipeline ends in "-test",
         # or in "-test" and a number (docs/DEVELOPMENT.md), and is let
-        # through: no app takes its release either, and it is deleted
-        # again.
+        # through: its release is published on Forgejo only, as a
+        # pre-release, and never on GitHub, whose latest release is what
+        # the installed apps read; it is deleted again.
         run: |
           set -euo pipefail
           tag_version="${GITHUB_REF_NAME#v}"
@@ -67,7 +68,7 @@ jobs:
             exit 1
           fi
           if [[ "$tag_version" =~ -test[0-9]*$ ]]; then
-            echo "Throwaway tag: not compared with the app's version ${app_version}. No installed app will take this release as an update."
+            echo "Throwaway tag: not compared with the app's version ${app_version}. Its release is published on Forgejo only, where no installed app looks for updates."
             exit 0
           fi
           if [ "$tag_version" != "$app_version" ]; then
@@ -768,7 +769,12 @@ jobs:
             echo "Reusing existing release $TAG (id=$release_id)"
           elif [ "$lookup_status" = "404" ]; then
             echo "Creating release $TAG"
-            payload=$(python3 -I -c 'import json, sys; print(json.dumps({"tag_name": sys.argv[1], "name": sys.argv[1]}))' "$TAG")
+            # A throwaway tag (see preflight) is a pre-release.
+            prerelease=false
+            if [[ "${TAG#v}" =~ -test[0-9]*$ ]]; then
+              prerelease=true
+            fi
+            payload=$(python3 -I -c 'import json, sys; print(json.dumps({"tag_name": sys.argv[1], "name": sys.argv[1], "prerelease": sys.argv[2] == "true"}))' "$TAG" "$prerelease")
             create=$(api_call POST "$api/releases" \
               -H "Content-Type: application/json" \
               --data-raw "$payload")
@@ -848,6 +854,15 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
+          # A throwaway tag (see preflight) is not published here: GitHub
+          # marks a new release as the latest one, and the installed apps
+          # read the latest release's latest.json for their updates. A
+          # throwaway release there would offer them its version, which the
+          # build did not sign for, in place of the real release.
+          if [[ "${TAG#v}" =~ -test[0-9]*$ ]]; then
+            echo "Throwaway tag ${TAG}: not published on GitHub."
+            exit 0
+          fi
           if gh release view "$TAG" >/dev/null 2>&1; then
             echo "GitHub release $TAG already exists; uploading assets with --clobber"
             gh release upload "$TAG" release-files/* --clobber

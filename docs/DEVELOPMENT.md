@@ -1330,13 +1330,15 @@ In the Forgejo workflow log:
 
 This shows that the artifacts are signed, not that an app would install them: the manifest of a throwaway tag announces the tag's version, while the build signs for the version in `tauri.conf.json`, and the app refuses an update whose two versions differ ([DESIGN.md §4.7.1](DESIGN.md#471-trust-model)).
 
-Delete the throwaway release and tag afterwards, and do not leave them: while GitHub serves the throwaway release as the latest one, its manifest is the one the installed apps fetch, and they find no update in it.
+A throwaway tag's release is published on Forgejo only, as a pre-release: the `Publish GitHub release` step prints that it skips it. The installed apps read their updates from GitHub's latest release, which a release there would become, so they never see a throwaway one. Delete the release and the tag afterwards all the same:
 
 ```bash
 git tag -d v0.0.0-test
 git push origin :refs/tags/v0.0.0-test
-# also delete the Forgejo + GitHub releases through the web UI
+# also delete the Forgejo release through the web UI
 ```
+
+A throwaway release that a version of the workflow before this rule published on GitHub is still there, and is GitHub's latest release if nothing was published after it: delete it on GitHub as well.
 
 #### Rotation
 
