@@ -34,7 +34,7 @@ interface Assigned {
  * its credential profile and, of the session the dialog is for, its login
  * sequence.
  */
-interface Before {
+export interface Before {
   protocol: string | null;
   hostname: string;
   port: number;
@@ -46,7 +46,7 @@ interface Before {
 }
 
 /** What of a session the dialog shows, and the backend holds a session to. */
-type Shown = "protocol" | "hostname" | "port" | "username" | "legacy" | "jumpHost";
+export type Shown = "protocol" | "hostname" | "port" | "username" | "legacy" | "jumpHost";
 
 /**
  * What the dialog shows of a session as it is now, with what is assigned to
@@ -92,7 +92,7 @@ function assignedChangedSince(
  * host it goes on to. The switch for legacy algorithms and the jump host
  * count for SSH only: a Telnet session has no use for either.
  */
-function changedSince(before: Before, session: Session, asJumpHost: boolean): Set<Shown> {
+export function changedSince(before: Before, session: Session, asJumpHost: boolean): Set<Shown> {
   const changed = new Set<Shown>();
   const telnet = !asJumpHost && before.protocol === "telnet" && session.protocol === "telnet";
   if (before.hostname !== session.hostname) changed.add("hostname");

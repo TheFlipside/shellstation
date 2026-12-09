@@ -902,6 +902,25 @@ body,
   max-width: 520px;
 }
 
+/* The sessions of another user's folder that the user assigns a login of
+   their own to: each with what the backend confirms of it, in a list that
+   scrolls as a whole, so that no host in it is cut. */
+.folder-login-list {
+  list-style: none;
+  margin: 0 0 12px;
+  padding: 0;
+  max-height: 40vh;
+  overflow-y: auto;
+}
+
+.folder-login-session {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px 0;
+  border-bottom: 1px solid var(--color-surface1);
+}
+
 .dialog-row {
   display: flex;
   gap: 12px;

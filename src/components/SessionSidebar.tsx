@@ -51,6 +51,7 @@ import { FolderCredentialDialog } from "./FolderCredentialDialog";
 import { BulkEditDialog } from "./BulkEditDialog";
 import { SessionDialog, type SessionFormData } from "./SessionDialog";
 import { SessionLoginDialog } from "./SessionLoginDialog";
+import { FolderLoginDialog } from "./FolderLoginDialog";
 import { SessionHighlightDialog } from "./SessionHighlightDialog";
 import { FolderIcon, SessionIconComponent } from "./SessionIcons";
 import { SettingsDialog } from "./SettingsDialog";
@@ -188,6 +189,9 @@ export function SessionSidebar(): React.JSX.Element {
   } | null>(null);
   // Another user's shared session whose login the user is assigning.
   const [loginSession, setLoginSession] = useState<Session | null>(null);
+  // Another user's shared folder whose sessions the user assigns a login of
+  // their own to.
+  const [loginFolder, setLoginFolder] = useState<Folder | null>(null);
   // Another user's shared session whose highlight profile the user is choosing.
   const [highlightSession, setHighlightSession] = useState<Session | null>(null);
   const [bulkEditFolder, setBulkEditFolder] = useState<{
@@ -548,6 +552,7 @@ export function SessionSidebar(): React.JSX.Element {
         folderDialog ||
         sessionDialog ||
         loginSession ||
+        loginFolder ||
         highlightSession ||
         dialogOpen()
       )
@@ -761,6 +766,7 @@ export function SessionSidebar(): React.JSX.Element {
       folderDialog,
       sessionDialog,
       loginSession,
+      loginFolder,
       highlightSession,
       deleteFolder,
       deleteSession,
@@ -932,6 +938,20 @@ export function SessionSidebar(): React.JSX.Element {
                 },
               },
               ...stepItems({ type: "folder", id: ctx.id }),
+            ]
+          : []),
+        // Another user's shared folder is not the user's to change, but the
+        // login the user connects to its sessions with is: each of them is
+        // listed and confirmed, as in My Login. Not while the role is not
+        // known.
+        ...(isPg && pgUser !== null && !isOwner && folder
+          ? [
+              {
+                label: t("contextMenu.myLoginFolder"),
+                onClick: () => {
+                  setLoginFolder(folder);
+                },
+              },
             ]
           : []),
         ...(ownerFolder
@@ -1649,6 +1669,25 @@ export function SessionSidebar(): React.JSX.Element {
           sessions={sessions}
           onClose={() => {
             setLoginSession(null);
+            treeRef.current?.focus();
+          }}
+          onManageCredentials={() => {
+            setShowCredentialManager(true);
+          }}
+          onManageLoginSequences={() => {
+            setShowLoginSequenceManager(true);
+          }}
+        />
+      )}
+
+      {loginFolder && pgUser !== null && (
+        <FolderLoginDialog
+          folder={loginFolder}
+          folders={folders}
+          sessions={sessions}
+          pgUser={pgUser}
+          onClose={() => {
+            setLoginFolder(null);
             treeRef.current?.focus();
           }}
           onManageCredentials={() => {
