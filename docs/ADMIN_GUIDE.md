@@ -26,8 +26,9 @@ This guide is intended for system administrators deploying ShellStation with a s
 Connect to PostgreSQL as a superuser (e.g., `postgres`) and create the database and admin role:
 
 ```sql
--- Create the database
-CREATE DATABASE shellstation;
+-- Create the database, in UTF-8 (ShellStation refuses a database of the
+-- encoding SQL_ASCII, which takes any bytes as text without checking them)
+CREATE DATABASE shellstation ENCODING 'UTF8' TEMPLATE template0;
 
 -- Create the admin role (owns the schema, runs migrations)
 CREATE ROLE shellstation_admin WITH LOGIN PASSWORD 'strong-random-password';
@@ -572,9 +573,19 @@ ShellStation never writes there from this release on, so nothing it does needs t
 pg_dump -h localhost -U postgres -d shellstation -F c -f shellstation_backup.dump
 
 # Restore to a new database
-createdb -h localhost -U postgres shellstation_restored
+createdb -h localhost -U postgres -E UTF8 -T template0 shellstation_restored
 pg_restore -h localhost -U postgres -d shellstation_restored shellstation_backup.dump
 ```
+
+**A database of the encoding `SQL_ASCII`.** ShellStation does not start with one: it goes on without the database and says so in a banner. `SHOW server_encoding;` in the database says which it has. To move it to UTF-8, back it up with the encoding named, and restore that into a new database:
+
+```bash
+pg_dump -h localhost -U postgres -d shellstation --encoding=UTF8 -F c -f shellstation_utf8.dump
+createdb -h localhost -U postgres -E UTF8 -T template0 shellstation_utf8
+pg_restore -h localhost -U postgres -d shellstation_utf8 shellstation_utf8.dump
+```
+
+Then point ShellStation at the new database, or rename the two. Name the encoding: a backup made without it says that its text is `SQL_ASCII`, and PostgreSQL then restores it into the UTF-8 database without checking it, text that is not valid UTF-8 included, which is what the move is to be rid of. With `--encoding=UTF8` the backup stops at such text instead, and names the table it is in; correct or delete those rows in the old database, as a superuser, and make the backup again. If the text was written in another encoding, such as Latin-1, `--encoding=LATIN1` takes all of it as that, and the restore converts it. That takes every byte for a character of that encoding, valid or not, so text written in any other encoding comes over as other characters, without an error: look at a few rows of the new database before pointing ShellStation at it.
 
 RLS policies, constraints, and the migration tracking table are included in the dump. After restoring, the admin should connect once to verify the schema is intact.
 

@@ -93,6 +93,40 @@ pub fn pool_options() -> sqlx::postgres::PgPoolOptions {
         })
 }
 
+/// What a start, and the connection test in Settings, say of a database of
+/// the encoding `SQL_ASCII`, which the app does not use.
+pub(crate) const SQL_ASCII_REFUSED: &str = "The database has the encoding SQL_ASCII, which \
+     ShellStation does not use: it keeps text as bytes without checking them, so that one user \
+     could keep every other from loading the session tree or searching. Create the database with \
+     ENCODING 'UTF8' and move the data into it (ADMIN_GUIDE.md §1 and §6).";
+
+/// Refuse a database of the encoding `SQL_ASCII` ([`SQL_ASCII_REFUSED`]).
+///
+/// Every other encoding of `PostgreSQL` checks the text it takes, and the
+/// server converts it to the UTF-8 the app asks for. `SQL_ASCII` does
+/// neither: it takes any bytes and hands them on as they are, and it has
+/// no characters, so what the app's statements count in characters, such
+/// as the beginnings of the texts a search looks at, it counts in bytes. A
+/// role could then write a text that is no UTF-8, or one that a search
+/// cuts inside a character, and the app can read neither: every user who
+/// can see that row would have no tree and no search. `server_encoding`
+/// is the database's encoding, which no session can set.
+pub(crate) async fn refuse_sql_ascii<'e, E>(executor: E) -> Result<(), String>
+where
+    E: sqlx::PgExecutor<'e>,
+{
+    let encoding: String =
+        sqlx::query_scalar("SELECT pg_catalog.current_setting('server_encoding')")
+            .fetch_one(executor)
+            .await
+            .map_err(|e| format!("Failed to read the database's encoding: {e}"))?;
+    if encoding.eq_ignore_ascii_case("SQL_ASCII") {
+        Err(SQL_ASCII_REFUSED.to_string())
+    } else {
+        Ok(())
+    }
+}
+
 pub struct PostgresProvider {
     pool: PgPool,
 }
@@ -673,11 +707,8 @@ async fn seen_rows(pool: &PgPool, rows: &[PgRow], count: &'static str) -> DbResu
 /// read of the tree.
 ///
 /// `left` and `length` count characters, in the encoding of the database.
-/// A database of the encoding `SQL_ASCII` has none, and they count bytes
-/// there: a text beyond ASCII is then looked into less far than in
-/// `SQLite` mode, and one that is cut inside a character is no text the
-/// app can read, which fails the search as a text that is no UTF-8 fails
-/// a read of the tree.
+/// `SQL_ASCII`, which has none and would have them count bytes, is an
+/// encoding the app refuses ([`refuse_sql_ascii`]).
 ///
 /// The collation `"C"` makes `lower` change the letters of ASCII and no
 /// others, whatever the locale of the database, and `strpos` takes its

@@ -353,6 +353,10 @@ async fn take_over_central_highlights(highlights: &SessionHighlights, pool: &sql
 /// Strip connection `URLs` and credentials from `PostgreSQL` error messages
 /// so they are safe to display in the frontend.
 fn sanitize_pg_error(raw: &str) -> String {
+    // The app's own words, and nothing of the server's.
+    if raw == db::postgres::SQL_ASCII_REFUSED {
+        return raw.to_string();
+    }
     if raw.contains("password authentication failed") {
         return "Authentication failed — check username and password.".to_string();
     }
@@ -2504,6 +2508,9 @@ pub fn run() {
                         let pool = db::postgres::pool_options()
                             .connect_with(pg_opts)
                             .await?;
+                        // Before the migrations, so that a database the
+                        // app does not use is left as it is.
+                        db::postgres::refuse_sql_ascii(&pool).await?;
                         apply_postgres_migrations(&pool).await?;
                         Ok::<sqlx::PgPool, Box<dyn std::error::Error>>(pool)
                     }) {
@@ -2616,7 +2623,8 @@ pub fn run() {
                             let raw = e.to_string();
                             let gave_up =
                                 raw.contains("lock timeout") || raw.contains("statement timeout");
-                            let safe_msg = if password_configured || gave_up {
+                            let refused = raw == db::postgres::SQL_ASCII_REFUSED;
+                            let safe_msg = if password_configured || gave_up || refused {
                                 sanitize_pg_error(&raw)
                             } else {
                                 "PostgreSQL connection failed. Check your database \
@@ -3049,6 +3057,17 @@ mod tests {
     fn open_app_log_file_rejects_a_relative_directory() {
         let cfg = log_config(std::path::Path::new("relative/logs"));
         assert!(open_app_log_file(&std::env::temp_dir(), &cfg).is_none());
+    }
+
+    #[test]
+    fn a_refused_encoding_is_shown_in_the_apps_words() {
+        let refused = db::postgres::SQL_ASCII_REFUSED;
+        assert_eq!(sanitize_pg_error(refused), refused);
+        // Not for text that merely quotes it, which gets the generic message.
+        assert_eq!(
+            sanitize_pg_error(&format!("server says: {refused}")),
+            "PostgreSQL initialization failed. See application logs for details."
+        );
     }
 
     // sanitize_pg_error converts sqlx / libpq error text into a UX-safe
@@ -4489,6 +4508,125 @@ mod tests {
         if let Err(e) = checks {
             std::panic::resume_unwind(e.into_panic());
         }
+    }
+
+    /// A database of the encoding `SQL_ASCII` against a real server: a start
+    /// refuses it before anything is done to it, the connection test says
+    /// why, and the database the app creates has the encoding UTF8 whatever
+    /// the cluster's default is. Same server as for
+    /// `shared_rows_keep_their_owner`; run with `--ignored sql_ascii`.
+    #[tokio::test]
+    #[ignore = "needs a throwaway PostgreSQL server in SHELLSTATION_TEST_PG_URL"]
+    async fn sql_ascii_databases_are_refused() {
+        let url = std::env::var("SHELLSTATION_TEST_PG_URL")
+            .expect("SHELLSTATION_TEST_PG_URL must name a throwaway PostgreSQL server");
+        // The commands of Settings take the parts of the URL one by one.
+        // sqlx reads host, port and user; it gives no password back, which
+        // is read from the URL as written.
+        let parsed: sqlx::postgres::PgConnectOptions = url.parse().unwrap();
+        let (host, port, user) = (
+            parsed.get_host().to_string(),
+            parsed.get_port(),
+            parsed.get_username().to_string(),
+        );
+        let login = url
+            .split_once("://")
+            .and_then(|(_, rest)| rest.rsplit_once('@'))
+            .map(|(login, _)| login)
+            .expect("user and password in the URL");
+        let (_, password) = login.split_once(':').expect("a password in the URL");
+        assert!(
+            !password.contains('%'),
+            "this test takes a password that is not percent-encoded"
+        );
+
+        let server = PgPoolOptions::new()
+            .max_connections(1)
+            .connect(&url)
+            .await
+            .unwrap();
+        // The server's own database is UTF8, and passes.
+        db::postgres::refuse_sql_ascii(&server).await.unwrap();
+
+        let suffix = &uuid::Uuid::new_v4().simple().to_string()[..8];
+        let (ascii, created) = (format!("ss_ascii_{suffix}"), format!("ss_utf8_{suffix}"));
+        pg_exec(
+            &server,
+            &format!(
+                "CREATE DATABASE {ascii} ENCODING 'SQL_ASCII' LC_COLLATE 'C' LC_CTYPE 'C' \
+                 TEMPLATE template0"
+            ),
+        )
+        .await
+        .unwrap();
+        let checks = tokio::spawn({
+            let (url, ascii, created) = (url.clone(), ascii.clone(), created.clone());
+            let (user, password, host) = (user.clone(), password.to_string(), host.clone());
+            async move {
+                let opts: sqlx::postgres::PgConnectOptions = url.parse().unwrap();
+                let pool = PgPoolOptions::new()
+                    .max_connections(1)
+                    .connect_with(opts.database(&ascii))
+                    .await
+                    .unwrap();
+                let refused = db::postgres::refuse_sql_ascii(&pool).await.unwrap_err();
+                assert_eq!(refused, db::postgres::SQL_ASCII_REFUSED);
+                // Shown as it is, where the server's words are not.
+                assert_eq!(sanitize_pg_error(&refused), refused);
+                pool.close().await;
+
+                let tested = commands::db_test_connection(
+                    host.clone(),
+                    port,
+                    ascii.clone(),
+                    user.clone(),
+                    password.clone(),
+                    Some("disable".to_string()),
+                )
+                .await;
+                assert_eq!(tested, Err(db::postgres::SQL_ASCII_REFUSED.to_string()));
+
+                commands::db_create_database(
+                    host.clone(),
+                    port,
+                    created.clone(),
+                    user.clone(),
+                    password.clone(),
+                    Some("disable".to_string()),
+                )
+                .await
+                .unwrap();
+                let tested = commands::db_test_connection(
+                    host,
+                    port,
+                    created,
+                    user,
+                    password,
+                    Some("disable".to_string()),
+                )
+                .await;
+                assert_eq!(tested, Ok("ok".to_string()));
+            }
+        })
+        .await;
+        let encoding: Option<String> = sqlx::query_scalar(
+            "SELECT pg_catalog.pg_encoding_to_char(encoding)::text FROM pg_catalog.pg_database \
+             WHERE datname = $1",
+        )
+        .bind(&created)
+        .fetch_optional(&server)
+        .await
+        .unwrap();
+        for sql in [
+            format!("DROP DATABASE IF EXISTS {ascii} WITH (FORCE)"),
+            format!("DROP DATABASE IF EXISTS {created} WITH (FORCE)"),
+        ] {
+            pg_exec(&server, &sql).await.unwrap();
+        }
+        if let Err(e) = checks {
+            std::panic::resume_unwind(e.into_panic());
+        }
+        assert_eq!(encoding.as_deref(), Some("UTF8"));
     }
 
     /// `pg_migrations_up_to_date` against a real server: it must want every

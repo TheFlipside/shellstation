@@ -182,8 +182,17 @@ pub async fn db_test_connection(
             .execute(&pool)
             .await
             .map_err(|_| "Connection succeeded but test query failed".to_string())?;
+        // A start would refuse the database, so the test says so before the
+        // settings are switched to it.
+        let encoding = crate::db::postgres::refuse_sql_ascii(&pool).await;
         pool.close().await;
-        Ok("ok".to_string())
+        match encoding {
+            Ok(()) => Ok("ok".to_string()),
+            Err(e) if e == crate::db::postgres::SQL_ASCII_REFUSED => Err(e),
+            Err(_) => Err(
+                "Connection succeeded but the database's encoding could not be read".to_string(),
+            ),
+        }
     } else {
         // The target database may not exist yet.  Try well-known
         // maintenance databases with the same credentials to distinguish
@@ -292,7 +301,12 @@ pub async fn db_create_database(
     // escaping — it is already here, unconditionally, and the cost is
     // negligible.
     let quoted = format!("\"{}\"", database.replace('"', "\"\""));
-    let sql = format!("CREATE DATABASE {quoted}");
+    // In UTF-8 whatever the cluster's default is: the app refuses a database
+    // of the encoding SQL_ASCII (`db::postgres::refuse_sql_ascii`). From
+    // template0, since a database made from template1 must have its
+    // encoding. A cluster whose locale is of another encoding refuses this,
+    // and says why; the admin then creates the database by hand.
+    let sql = format!("CREATE DATABASE {quoted} ENCODING 'UTF8' TEMPLATE template0");
 
     sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
         .execute(&pool)

@@ -268,7 +268,7 @@ sudo systemctl enable postgresql
 
 # Create a development user and database
 sudo -u postgres createuser --interactive --pwprompt shellstation
-sudo -u postgres createdb --owner=shellstation shellstation_dev
+sudo -u postgres createdb --owner=shellstation --encoding=UTF8 --template=template0 shellstation_dev
 ```
 
 Set the database URL as an environment variable (add this to your `~/.bashrc` or `~/.zshrc`):
@@ -709,7 +709,7 @@ Create the development database:
 
 ```bash
 createuser --interactive --pwprompt shellstation
-createdb --owner=shellstation shellstation_dev
+createdb --owner=shellstation --encoding=UTF8 --template=template0 shellstation_dev
 ```
 
 Set the database URL (add to your `~/.zshrc`):
@@ -1044,7 +1044,7 @@ Follow the installer prompts to set a superuser password and create the default 
 
 ```powershell
 createuser --interactive --pwprompt shellstation
-createdb --owner=shellstation shellstation_dev
+createdb --owner=shellstation --encoding=UTF8 --template=template0 shellstation_dev
 ```
 
 Set the environment variable (add to your PowerShell profile or system environment variables):
