@@ -7,7 +7,8 @@
  * keystroke there (vim's mode switch, `less`, readline vi-mode), and it has
  * no visible symptom in the UI, so these tests guard the invariant directly.
  */
-import { describe, expect, it, vi } from "vitest";
+import { StrictMode } from "react";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { fireEvent, render, screen } from "@testing-library/react";
 import ReactDOM from "react-dom";
 import { DialogKeys, dialogOpen } from "./DialogKeys";
@@ -394,8 +395,9 @@ describe("UpdateDialog key ownership", () => {
 const watched = new WeakSet<HTMLElement>();
 
 /**
- * A window with a terminal, a field and a tab in it, and a dialog over it
- * that did not take the focus from any of them.
+ * A window with a terminal, a field and a tab in it, and a dialog over it.
+ * The events are sent to what is behind it as they would reach it where it
+ * still has the focus, as where a dialog has no box to take it to.
  */
 function Window({
   dialog,
@@ -645,5 +647,324 @@ describe("the window behind a dialog", () => {
     expect(dialogOpen()).toBe(true);
     rerender(<Window dialog={false} seen={vi.fn()} />);
     expect(dialogOpen()).toBe(false);
+  });
+});
+
+/** A terminal, and a dialog over it whose field may take the focus itself. */
+function Prompt({
+  open,
+  second = false,
+  fieldFocus = false,
+  onEnter,
+  onSecondEnter,
+}: {
+  open: boolean;
+  second?: boolean;
+  fieldFocus?: boolean;
+  onEnter?: () => void;
+  onSecondEnter?: () => void;
+}): React.JSX.Element {
+  return (
+    <>
+      <textarea data-testid="terminal" className="xterm-helper-textarea" />
+      {open && (
+        <div className="dialog-overlay">
+          <DialogKeys onEscape={vi.fn()} onEnter={onEnter} />
+          <div className="dialog" data-testid="box">
+            <p data-testid="fingerprint">SHA256:…</p>
+            <input data-testid="field" autoFocus={fieldFocus} />
+          </div>
+          {second && (
+            <div className="dialog-overlay">
+              <DialogKeys onEnter={onSecondEnter} />
+              <div className="dialog" data-testid="second-box">
+                <button type="button" />
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+    </>
+  );
+}
+
+/** Let the microtask run that gives the focus back as a dialog closes. */
+async function closed(): Promise<void> {
+  await Promise.resolve();
+}
+
+describe("the focus of a dialog", () => {
+  // A key that an earlier test left down would hold the focus back.
+  beforeEach(() => {
+    fireEvent.blur(window);
+  });
+
+  it("is taken from what is behind it and given back when it closes", async () => {
+    const { rerender } = render(<Prompt open={false} />);
+    const terminal = screen.getByTestId("terminal");
+    terminal.focus();
+
+    rerender(<Prompt open={true} />);
+    // The terminal no longer shows as focused, and Tab starts in the dialog.
+    expect(screen.getByTestId("box")).toHaveFocus();
+    expect(fireEvent.keyDown(screen.getByTestId("box"), { key: "Tab" })).toBe(false);
+    fireEvent.keyUp(screen.getByTestId("field"), { key: "Tab" });
+    expect(screen.getByTestId("field")).toHaveFocus();
+
+    rerender(<Prompt open={false} />);
+    await closed();
+    expect(terminal).toHaveFocus();
+  });
+
+  it("does not take the Enter of a line typed into the terminal for an answer", () => {
+    const onEnter = vi.fn();
+    const { rerender } = render(<Prompt open={false} onEnter={onEnter} />);
+    screen.getByTestId("terminal").focus();
+    rerender(<Prompt open={true} onEnter={onEnter} />);
+    const box = screen.getByTestId("box");
+
+    // The Enter that ends the line being typed there, as the prompt appears.
+    fireEvent.keyDown(box, { key: "Enter" });
+    expect(onEnter).not.toHaveBeenCalled();
+    // Nor where the dialog has taken the focus off its box since.
+    box.blur();
+    fireEvent.keyDown(document.body, { key: "Enter" });
+    expect(onEnter).not.toHaveBeenCalled();
+    // A control the user has gone to with Tab takes it.
+    fireEvent.keyDown(document.body, { key: "Tab" });
+    fireEvent.keyDown(screen.getByTestId("field"), { key: "Enter" });
+    expect(onEnter).toHaveBeenCalledTimes(1);
+    onEnter.mockClear();
+    // Once the user has clicked into the dialog, Enter answers it.
+    fireEvent.pointerDown(screen.getByTestId("fingerprint"));
+    fireEvent.keyDown(box, { key: "Enter" });
+    expect(onEnter).toHaveBeenCalledTimes(1);
+  });
+
+  it("answers Enter at once where the focus was not in a terminal", () => {
+    const onEnter = vi.fn();
+    render(<Prompt open={true} onEnter={onEnter} />);
+    // The focus was on nothing, as after a click on the window's background.
+    fireEvent.keyDown(screen.getByTestId("box"), { key: "Enter" });
+    expect(onEnter).toHaveBeenCalledTimes(1);
+  });
+
+  it("takes what an input method was composing out of the terminal's field", () => {
+    const { rerender } = render(<Prompt open={false} />);
+    const terminal = screen.getByTestId<HTMLTextAreaElement>("terminal");
+    terminal.focus();
+    terminal.value = "かな";
+
+    rerender(<Prompt open={true} />);
+    expect(terminal.value).toBe("");
+  });
+
+  it("stays in a field that the dialog puts it into itself", async () => {
+    const { rerender } = render(<Prompt open={false} fieldFocus={true} />);
+    const terminal = screen.getByTestId("terminal");
+    terminal.focus();
+
+    rerender(<Prompt open={true} fieldFocus={true} />);
+    expect(screen.getByTestId("field")).toHaveFocus();
+    rerender(<Prompt open={false} fieldFocus={true} />);
+    await closed();
+    expect(terminal).toHaveFocus();
+  });
+
+  it("goes back into the dialog that is still open, and not behind it", async () => {
+    const { rerender } = render(<Prompt open={false} />);
+    screen.getByTestId("terminal").focus();
+    rerender(<Prompt open={true} />);
+    screen.getByTestId("field").focus();
+
+    rerender(<Prompt open={true} second={true} />);
+    expect(screen.getByTestId("second-box")).toHaveFocus();
+    rerender(<Prompt open={true} />);
+    await closed();
+    expect(screen.getByTestId("field")).toHaveFocus();
+  });
+
+  it("goes back to the terminal after a dialog that took another's place", async () => {
+    const onEnter = vi.fn();
+    const dialog = (name: string): React.JSX.Element => (
+      <div className="dialog-overlay" key={name}>
+        <DialogKeys onEscape={vi.fn()} onEnter={onEnter} />
+        <div className="dialog" data-testid={name} />
+      </div>
+    );
+    const { rerender } = render(<textarea data-testid="terminal" />);
+    const terminal = screen.getByTestId("terminal");
+    terminal.focus();
+    rerender(
+      <>
+        <textarea data-testid="terminal" />
+        {dialog("host-key")}
+      </>,
+    );
+    // One prompt after another, in the same render.
+    rerender(
+      <>
+        <textarea data-testid="terminal" />
+        {dialog("login")}
+      </>,
+    );
+    const box = screen.getByTestId("login");
+    expect(box).toHaveFocus();
+    // It came from the terminal as much as the first one's did.
+    fireEvent.keyDown(box, { key: "Enter" });
+    fireEvent.keyUp(box, { key: "Enter" });
+    expect(onEnter).not.toHaveBeenCalled();
+
+    rerender(<textarea data-testid="terminal" />);
+    await closed();
+    expect(terminal).toHaveFocus();
+  });
+
+  it("is taken and given back once under StrictMode", async () => {
+    const onEnter = vi.fn();
+    const strict = (open: boolean): React.JSX.Element => (
+      <StrictMode>
+        <Prompt open={open} onEnter={onEnter} />
+      </StrictMode>
+    );
+    const { rerender } = render(strict(false));
+    const terminal = screen.getByTestId("terminal");
+    terminal.focus();
+
+    rerender(strict(true));
+    const box = screen.getByTestId("box");
+    expect(box).toHaveFocus();
+    fireEvent.keyDown(box, { key: "Enter" });
+    fireEvent.keyUp(box, { key: "Enter" });
+    expect(onEnter).not.toHaveBeenCalled();
+    await closed();
+    expect(box).toHaveFocus();
+
+    rerender(strict(false));
+    await closed();
+    expect(terminal).toHaveFocus();
+  });
+
+  it("goes back only once the key that closed the dialog has come up", async () => {
+    const { rerender } = render(<Prompt open={false} />);
+    const terminal = screen.getByTestId("terminal");
+    terminal.focus();
+    rerender(<Prompt open={true} />);
+
+    // The Enter of the dialog's field went down and closed it, and is held.
+    fireEvent.keyDown(screen.getByTestId("field"), { key: "Enter", code: "Enter" });
+    rerender(<Prompt open={false} />);
+    await closed();
+    expect(terminal).not.toHaveFocus();
+    fireEvent.keyUp(document.body, { key: "Enter", code: "Enter" });
+    expect(terminal).toHaveFocus();
+  });
+
+  it("takes Cmd coming up for the keys that went down with it", async () => {
+    const { rerender } = render(<Prompt open={false} />);
+    const terminal = screen.getByTestId("terminal");
+    terminal.focus();
+    rerender(<Prompt open={true} />);
+
+    // Cmd+Enter on macOS: the Enter does not come up.
+    const field = screen.getByTestId("field");
+    fireEvent.keyDown(field, { key: "Meta", code: "MetaLeft", metaKey: true });
+    fireEvent.keyDown(field, { key: "Enter", code: "Enter", metaKey: true });
+    rerender(<Prompt open={false} />);
+    await closed();
+    expect(terminal).not.toHaveFocus();
+    fireEvent.keyUp(document.body, { key: "Meta", code: "MetaLeft" });
+    expect(terminal).toHaveFocus();
+  });
+
+  it("waits for the key that closed the dialog, and not for another", async () => {
+    const { rerender } = render(<Prompt open={false} />);
+    const terminal = screen.getByTestId("terminal");
+    terminal.focus();
+    rerender(<Prompt open={true} />);
+
+    const field = screen.getByTestId("field");
+    fireEvent.keyDown(field, { key: "Shift", code: "ShiftLeft" });
+    fireEvent.keyDown(field, { key: "Enter", code: "Enter" });
+    rerender(<Prompt open={false} />);
+    await closed();
+    // Shift comes up while Enter is still held.
+    fireEvent.keyUp(document.body, { key: "Shift", code: "ShiftLeft" });
+    expect(terminal).not.toHaveFocus();
+    fireEvent.keyUp(document.body, { key: "Enter", code: "Enter" });
+    expect(terminal).toHaveFocus();
+  });
+
+  it("goes back when the window is left with the key still held", async () => {
+    const { rerender } = render(<Prompt open={false} />);
+    const terminal = screen.getByTestId("terminal");
+    terminal.focus();
+    rerender(<Prompt open={true} />);
+
+    fireEvent.keyDown(screen.getByTestId("field"), { key: "Enter", code: "Enter" });
+    rerender(<Prompt open={false} />);
+    await closed();
+    expect(terminal).not.toHaveFocus();
+    fireEvent.blur(window);
+    expect(terminal).toHaveFocus();
+  });
+
+  it("guards a dialog that opens over one that took the focus from a terminal", () => {
+    const onEnter = vi.fn();
+    const { rerender } = render(<Prompt open={false} onSecondEnter={onEnter} />);
+    screen.getByTestId("terminal").focus();
+    rerender(<Prompt open={true} onSecondEnter={onEnter} />);
+    // The first takes the focus off its box, as the host key prompt does.
+    screen.getByTestId("box").blur();
+
+    rerender(<Prompt open={true} second={true} onSecondEnter={onEnter} />);
+    const second = screen.getByTestId("second-box");
+    fireEvent.keyDown(document.body, { key: "Enter" });
+    fireEvent.keyDown(second, { key: "Enter" });
+    fireEvent.keyUp(document.body, { key: "Enter" });
+    expect(onEnter).not.toHaveBeenCalled();
+  });
+
+  it("guards a dialog that opens while the focus waits to go back", async () => {
+    const onEnter = vi.fn();
+    const { rerender } = render(<Prompt open={false} onEnter={onEnter} />);
+    const terminal = screen.getByTestId("terminal");
+    terminal.focus();
+    rerender(<Prompt open={true} onEnter={onEnter} />);
+    // Closed by a key that is still held.
+    fireEvent.keyDown(screen.getByTestId("field"), { key: "Escape", code: "Escape" });
+    rerender(<Prompt open={false} onEnter={onEnter} />);
+    await closed();
+
+    rerender(<Prompt open={true} onEnter={onEnter} />);
+    const box = screen.getByTestId("box");
+    expect(box).toHaveFocus();
+    fireEvent.keyDown(box, { key: "Enter", code: "Enter" });
+    expect(onEnter).not.toHaveBeenCalled();
+    // The wait that the first left ends without taking the focus from it.
+    fireEvent.keyUp(document.body, { key: "Escape", code: "Escape" });
+    fireEvent.keyUp(document.body, { key: "Enter", code: "Enter" });
+    expect(box).toHaveFocus();
+    rerender(<Prompt open={false} onEnter={onEnter} />);
+    await closed();
+    expect(terminal).toHaveFocus();
+  });
+
+  it("is not taken back from what took it while the dialog was open", async () => {
+    const { rerender } = render(
+      <>
+        <Prompt open={true} />
+        <button type="button" data-testid="elsewhere" />
+      </>,
+    );
+    screen.getByTestId("elsewhere").focus();
+    rerender(
+      <>
+        <Prompt open={false} />
+        <button type="button" data-testid="elsewhere" />
+      </>,
+    );
+    await closed();
+    expect(screen.getByTestId("elsewhere")).toHaveFocus();
   });
 });

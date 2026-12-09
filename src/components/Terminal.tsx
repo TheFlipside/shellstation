@@ -15,6 +15,7 @@ import { useHighlightStore } from "../stores/highlightStore";
 import { HighlightEngine } from "../highlightEngine";
 import { useTheme } from "../hooks/useTheme";
 import { PasteConfirmDialog } from "./PasteConfirmDialog";
+import { dialogOpen } from "./DialogKeys";
 import { isSessionClosedError, registerTerminal, unregisterTerminal } from "../terminalRegistry";
 import { resolveTerminalTheme } from "../terminalTheme";
 import { sessionNotLoggedEvent, showSessionNotLoggedNotice } from "../sessionLogNotice";
@@ -465,8 +466,10 @@ export function Terminal({
   // above (`useLatest`), so every effect below sees the value of the render
   // it was scheduled by.
   const visibleRef = useLatest(visible);
+  // Not under a dialog, which has taken the focus (`DialogKeys`): the
+  // terminal would show as focused again, and the dialog would not.
   const focusIfVisible = useCallback((): void => {
-    if (visibleRef.current) {
+    if (visibleRef.current && !dialogOpen()) {
       termRef.current?.focus();
     }
   }, [visibleRef]);

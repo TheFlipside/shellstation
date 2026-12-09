@@ -571,6 +571,12 @@ body,
   zoom: var(--ui-zoom, 1);
 }
 
+/* A dialog takes the focus to its box when it opens, only to take it from
+   what is behind it (DialogKeys): the box is no control to show it on. */
+.dialog:focus {
+  outline: none;
+}
+
 .dialog-title {
   font-size: 16px;
   font-weight: 600;
@@ -851,11 +857,6 @@ body,
    else can be used any more. */
 .dialog-overlay-quitting {
   z-index: 10000;
-}
-
-/* It holds the focus only to keep it from the terminals. */
-.dialog-overlay-quitting .dialog:focus {
-  outline: none;
 }
 
 /* A progress bar with no known end: a segment sweeping across the track. */

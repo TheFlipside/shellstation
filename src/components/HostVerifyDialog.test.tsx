@@ -40,6 +40,29 @@ const WARNINGS = [
 ] as const;
 
 describe("HostVerifyDialog", () => {
+  it("takes no Enter of a line typed into a terminal for an answer", () => {
+    // The prompt appears while a line is typed into a terminal. It takes the
+    // focus from the terminal, and then off whatever of its own has it.
+    const onRespond = vi.fn();
+    const terminal = document.createElement("textarea");
+    terminal.className = "xterm-helper-textarea";
+    document.body.append(terminal);
+    terminal.focus();
+    const { unmount } = render(<HostVerifyDialog request={request()} onRespond={onRespond} />);
+
+    const target = document.activeElement ?? document.body;
+    fireEvent.keyDown(target, { key: "Enter" });
+    fireEvent.keyUp(target, { key: "Enter" });
+    expect(onRespond).not.toHaveBeenCalled();
+    // A click into the prompt, and Enter answers it.
+    fireEvent.pointerDown(screen.getByRole("dialog"));
+    fireEvent.keyDown(document.activeElement ?? document.body, { key: "Enter" });
+    fireEvent.keyUp(document.body, { key: "Enter" });
+    expect(onRespond).toHaveBeenCalledWith("s1", true);
+    unmount();
+    terminal.remove();
+  });
+
   it("accepts a first connection's key with Enter", () => {
     const onRespond = vi.fn();
     render(<HostVerifyDialog request={request()} onRespond={onRespond} />);

@@ -369,14 +369,15 @@ describe("CommandBar drag", () => {
     render(<ConfirmDialog message="prompt" onConfirm={vi.fn()} onCancel={vi.fn()} />);
     expect(marks()).toEqual([]);
     expect(preview()).toBeNull();
-    // The focus is not moved under a dialog, at its opening or at the
-    // release.
-    expect(document.activeElement).toBe(button("one"));
+    // The dialog takes the focus to its box, and the release does not move
+    // it behind the dialog, to the terminal.
+    const box = screen.getByRole("dialog");
+    expect(box).toHaveFocus();
 
     release("one");
     expect(order()).toEqual(["one", "two", "three"]);
     expect(invoke).not.toHaveBeenCalled();
-    expect(document.activeElement).toBe(button("one"));
+    expect(box).toHaveFocus();
   });
 
   it("picks nothing up under a dialog", () => {

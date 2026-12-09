@@ -53,16 +53,26 @@ import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
  * lies over takes no input and lets no toast's time run.
  *
  * A dialog is modal for the keyboard as it is for the pointer. It covers the
- * window, so no click gets past it, but it does not take the focus: what had
- * it when the dialog appeared still has it, a terminal for one. While a
- * dialog is open, what is typed at something outside the dialog on top
- * therefore reaches nothing: not the terminal and its remote host, not a
- * shortcut of the window behind. Escape and Enter typed there still go to
- * the dialog's claims, as before, so that a prompt can be answered without a
- * click into it, except an Enter typed into a terminal, which is no answer
- * to a prompt that appeared meanwhile. Tab goes into the dialog and stays in
- * it. The focus itself is left where it is: a prompt that took it from a
- * terminal would get the Enter that ends the line being typed there.
+ * window, so no click gets past it, and it takes the focus to its box when it
+ * opens, unless it has put it into one of its fields itself: what is behind
+ * it does not show as focused, and the first Tab goes to the dialog's first
+ * stop. When it closes, the focus goes back to what had it, if nothing else
+ * has taken it meanwhile. Escape and Enter typed at the box go to the
+ * dialog's claims, so that a prompt can be answered without a click into
+ * it, except an Enter in a dialog that took the focus from a terminal, at
+ * its box or at nothing, where the dialog may have put the focus since: that
+ * ends the line being typed there, and is no answer to a prompt that
+ * appeared meanwhile. A click into the dialog's box ends that, and an Enter
+ * at a control the user has gone to with Tab is an answer. The focus goes
+ * back once the key that closed the dialog has come up. What an input
+ * method was composing in the terminal is taken out of the terminal's input
+ * field as the focus leaves it.
+ *
+ * What is typed at something outside the dialog on top, which can still
+ * have the focus where the dialog has no box, reaches nothing: not the
+ * terminal and its remote host, not a shortcut of the window behind. Escape
+ * and Enter typed there go to the dialog's claims as well, except an Enter
+ * typed into a terminal. Tab goes into the dialog and stays in it.
  */
 
 /** One dialog's claim on a key: the handler plus where it sits in the DOM. */
@@ -160,9 +170,10 @@ export function dialogOpen(): boolean {
 
 /**
  * The pointer does not get past a dialog, which covers the window. The
- * keyboard does: what had the focus when a dialog appeared still has it, and
- * the menu key or Shift+F10 there asks for its context menu, which would
- * open above the dialog. Taken at the document, before the app sees it.
+ * keyboard can: something behind it can still have the focus, where the
+ * dialog has no box to take it to, and the menu key or Shift+F10 there asks
+ * for its context menu, which would open above the dialog. Taken at the
+ * document, before the app sees it.
  *
  * Refused as well as stopped: the listener that suppresses the webview's own
  * menu for the whole window (`main.tsx`) is on the document for the bubble
@@ -279,9 +290,11 @@ function takeEscape(event: KeyboardEvent): boolean {
 function takeEnter(event: KeyboardEvent): boolean {
   // Let an IME candidate selection through, and let multi-line inputs insert
   // their newline. In a terminal behind the dialog, Enter ends a line that
-  // was being typed there, and is no answer to the dialog either.
+  // was being typed there, and is no answer to the dialog either; nor is it
+  // in a dialog that has just taken the focus from a terminal.
   if (event.isComposing) return false;
   if (event.target instanceof HTMLTextAreaElement) return false;
+  if (enterIsNoAnswer(event)) return false;
   const claim = topClaim(enterChannel);
   if (claim === undefined) return false;
   event.preventDefault();
@@ -292,6 +305,145 @@ function takeEnter(event: KeyboardEvent): boolean {
   if (event.repeat) return true;
   claim();
   return true;
+}
+
+/**
+ * The overlays of the dialogs that took the focus from a terminal, or
+ * another field that takes lines, until a click into the dialog's box.
+ */
+const tookFromTerminal = new WeakSet<HTMLElement>();
+
+/**
+ * Whether an Enter is the end of a line typed into a terminal as the dialog
+ * on top appeared, and no answer to it: while that dialog has not been
+ * clicked into since it took the focus from the terminal, and the Enter is
+ * at nothing the user has gone to in it. That is the box, and also nothing
+ * at all, where the dialog has taken the focus off the box, as the host key
+ * prompt takes it off whatever of its own has it; and anything behind the
+ * dialog. One of the dialog's controls, which the user has gone to with
+ * Tab, or a field the dialog focuses itself, is no such place.
+ */
+function enterIsNoAnswer(event: KeyboardEvent): boolean {
+  const top = topDialog();
+  if (top === null || !tookFromTerminal.has(top)) return false;
+  const target = event.target;
+  if (!(target instanceof HTMLElement) || !top.contains(target)) return true;
+  return target === top || (target.classList.contains("dialog") && target.parentElement === top);
+}
+
+/**
+ * The keys that went down while a dialog was open and have not come up
+ * since, by `code`. The focus is given back to what is behind a dialog only
+ * once they have: the Enter that closes a dialog, held down, would otherwise
+ * go on in the terminal it is given back to, and to its remote host.
+ */
+const keysHeld = new Set<string>();
+/** What waits for the keys to come up. */
+let afterKeysUp: (() => void)[] = [];
+
+function releaseWaiting(): void {
+  const waiting = afterKeysUp;
+  afterKeysUp = [];
+  for (const run of waiting) run();
+}
+
+function keyCameUp(event: KeyboardEvent): void {
+  // On macOS a key that goes down with Cmd held does not come up: Cmd
+  // coming up stands for all of them.
+  if (event.key === "Meta") keysHeld.clear();
+  keysHeld.delete(event.code);
+  if (keysHeld.size === 0) releaseWaiting();
+}
+
+/** A key let go in another window comes up nowhere here. */
+function windowLeft(): void {
+  keysHeld.clear();
+  releaseWaiting();
+}
+
+// For good, and before any other listener of the document's: one for what
+// is behind a dialog stops the key coming up from going further. Not while
+// the quitting notice is up, which takes every key at the window, and the
+// focus is not given back then; nor is it needed. Not without a document,
+// as where the module is loaded for a test that has none.
+if (typeof document !== "undefined") {
+  document.addEventListener("keyup", keyCameUp, true);
+  window.addEventListener("blur", windowLeft);
+  // A module loaded again in development is no second one.
+  import.meta.hot?.dispose(() => {
+    document.removeEventListener("keyup", keyCameUp, true);
+    window.removeEventListener("blur", windowLeft);
+  });
+}
+
+/** The box of the dialog whose overlay this is, if it has one that takes input. */
+function dialogBox(overlay: HTMLElement): HTMLElement | null {
+  for (const child of overlay.children) {
+    if (
+      child instanceof HTMLElement &&
+      child.classList.contains("dialog") &&
+      !child.hasAttribute("inert")
+    ) {
+      return child;
+    }
+  }
+  return null;
+}
+
+/**
+ * Give the focus to a dialog's box, from `from`, which had it. The box is no
+ * stop of Tab's: the first Tab from it goes to its first stop.
+ */
+function focusBox(box: HTMLElement, from: Element | null, overTerminal = false): void {
+  if (!box.hasAttribute("tabindex")) box.tabIndex = -1;
+  box.focus({ preventScroll: true });
+  const overlay = box.parentElement;
+  const fromTerminal = from instanceof HTMLTextAreaElement;
+  if (overlay === null || !(fromTerminal || overTerminal)) return;
+  tookFromTerminal.add(overlay);
+  box.addEventListener(
+    "pointerdown",
+    () => {
+      tookFromTerminal.delete(overlay);
+    },
+    { once: true },
+  );
+  // What an input method was composing there is kept from the terminal's
+  // remote host while the dialog is open; it must not wait in the
+  // terminal's input field to be sent once it is closed.
+  if (fromTerminal && from.classList.contains("xterm-helper-textarea")) from.value = "";
+}
+
+/**
+ * What a dialog that has closed is to give the focus back to, until it has:
+ * until its microtask runs, or until the keys have come up that it waits
+ * for. A dialog that opens meanwhile, as one that takes its place in the
+ * same commit, finds the focus already gone with the one before, as the
+ * document lost it with that one's box, and takes this over: where the
+ * focus is to go back to, and whether it came from a terminal.
+ */
+let released: { marker: HTMLElement; to: HTMLElement } | null = null;
+
+/**
+ * Give the focus back to `to` as a dialog has closed, unless something else
+ * has taken it meanwhile. With another dialog still open, the focus stays in
+ * that one: `to` is given it if it is in that dialog, and the dialog's box
+ * otherwise.
+ */
+function giveFocusBack(to: HTMLElement | null): void {
+  const active = document.activeElement;
+  if (active !== null && active !== document.body && active.isConnected) return;
+  const top = topDialog();
+  if (
+    to?.isConnected === true &&
+    (top === null || top.contains(to)) &&
+    to.closest("[inert]") === null
+  ) {
+    to.focus({ preventScroll: true });
+    if (document.activeElement === to) return;
+  }
+  const box = top === null ? null : dialogBox(top);
+  if (box !== null) focusBox(box, null);
 }
 
 const FOCUSABLE =
@@ -373,6 +525,10 @@ function keepTab(event: KeyboardEvent, dialog: HTMLElement): boolean {
 function handleKeyDown(event: KeyboardEvent): void {
   const dialog = topDialog();
   if (dialog === null) return;
+  // By the key on the keyboard, which goes up as it went down. A key without
+  // one, from an input method or a keyboard on the screen, cannot be told
+  // to have come up, and is not waited for.
+  if (event.code !== "") keysHeld.add(event.code);
   if (event.key === "Escape") {
     if (takeEscape(event)) return;
   } else if (event.key === "Enter") {
@@ -455,30 +611,75 @@ interface DialogKeysProps {
  */
 export function DialogKeys({ onEscape, onEnter }: DialogKeysProps): React.JSX.Element {
   const anchor = useRef<HTMLSpanElement | null>(null);
+  /** What had the focus when the dialog opened, to give it back on close. */
+  const returnTo = useRef<HTMLElement | null>(null);
   useKeyClaim(escapeChannel, onEscape, anchor);
   useKeyClaim(enterChannel, onEnter, anchor);
   useLayoutEffect(() => {
     const marker = anchor.current;
     if (marker === null) return undefined;
+    // A dialog over one that has the focus it took from a terminal, and has
+    // not been clicked into, is in the same moment: an Enter typed into the
+    // terminal as the first appeared is no answer to this one either.
+    const below = topDialog();
+    const overTerminal = below !== null && tookFromTerminal.has(below);
     markers.add(marker);
     watchBehind();
     markersChanged();
     opened += 1;
     for (const listener of [...openListeners]) listener();
+    // Before the dialog's own fields are rendered into: one that takes the
+    // focus itself, as on mount, takes it from the box afterwards. Not again
+    // where it is in the dialog already, as when StrictMode runs this twice.
+    const overlay = marker.parentElement;
+    const active = document.activeElement;
+    // This dialog's own, back at once under StrictMode, takes nothing over.
+    if (released?.marker === marker) released = null;
+    if (overlay !== null && !(active !== null && overlay.contains(active))) {
+      const box = dialogBox(overlay);
+      if (box !== null) {
+        let from: Element | null = active;
+        if (active instanceof HTMLElement && active !== document.body) {
+          returnTo.current = active;
+        } else if (released !== null) {
+          returnTo.current = released.to;
+          from = released.to;
+          released = null;
+        }
+        focusBox(box, from, overTerminal);
+      }
+    }
     return () => {
       markers.delete(marker);
       watchBehind();
       markersChanged();
+      const to = returnTo.current;
+      if (to !== null) released = { marker, to };
+      // Once the dialog is gone from the document, which takes the focus
+      // with it; not where it is back at once, as under StrictMode.
+      queueMicrotask(() => {
+        if (markers.has(marker)) return;
+        const back = (): void => {
+          if (released?.marker === marker) released = null;
+          giveFocusBack(to);
+        };
+        if (keysHeld.size > 0) {
+          afterKeysUp.push(back);
+        } else {
+          back();
+        }
+      });
     };
   }, []);
 
-  // A dialog that another lies over takes no input: its box is inert. No
-  // dialog keeps the focus to itself, so a button of this one can still have
-  // it when another dialog appears on top, and Enter or Space typed there,
-  // which no claim is asked about, would press it unseen: Accept, of a host
-  // key prompt. The box is the `.dialog` beside the marker. What else the
-  // overlay holds stays as it is: a dialog opened inside it, which is the
-  // one on top, and the dialog's own toasts, which see to themselves.
+  // A dialog that another lies over takes no input: its box is inert. One
+  // that appears on top takes the focus only where it has a box to take it
+  // to, so a button of this one can still have it then, and Enter or Space
+  // typed there, which no claim is asked about, would press it unseen:
+  // Accept, of a host key prompt. The box is the `.dialog` beside the
+  // marker. What else the overlay holds stays as it is: a dialog opened
+  // inside it, which is the one on top, and the dialog's own toasts, which
+  // see to themselves.
   //
   // After every render, since the dialog may have rendered another box.
   const covered = useDialogOver(anchor);
