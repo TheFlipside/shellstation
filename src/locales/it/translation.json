@@ -221,7 +221,9 @@
     "credentialProfileNone": "(Nessuno — fallback tastiera interattiva)",
     "loginSequenceLabel": "Sequenza di login",
     "loginSequenceNone": "Nessuna",
-    "usernameHintKbd": "Necessario per l'autenticazione keyboard-interactive quando non è assegnato un profilo credenziali."
+    "usernameHintKbd": "Necessario per l'autenticazione keyboard-interactive quando non è assegnato un profilo credenziali.",
+    "loginNotRead": "Non è stato possibile leggere il profilo credenziali e la sequenza di login assegnati a questa sessione, quindi per ora non si possono modificare qui. Tutto il resto può essere salvato. {{error}}",
+    "createdWithoutLogin": "La sessione è stata creata, ma non è stato possibile assegnarle il profilo credenziali e la sequenza di login scelti. Controllali in «Modifica». {{error}}"
   },
   "dialog": {
     "cancel": "Annulla",

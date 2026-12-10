@@ -1264,21 +1264,28 @@ export function SessionSidebar(): React.JSX.Element {
         : "[]";
 
       if (sessionDialog.mode === "create") {
-        createSession({
-          folderId: data.folderId,
-          name: data.name,
-          hostname: data.hostname,
-          port: data.port,
-          protocol: data.protocol,
-          username: data.username,
-          tags: tagsJson,
-          icon: data.icon,
-          jumpHostId: data.jumpHostId ?? undefined,
-          highlightProfileId: data.highlightProfileId ?? undefined,
-          credentialProfileId: data.credentialProfileId ?? undefined,
-          loginSequenceId: data.loginSequenceId ?? undefined,
-          legacyAlgorithms: data.legacyAlgorithms,
-        })
+        createSession(
+          {
+            folderId: data.folderId,
+            name: data.name,
+            hostname: data.hostname,
+            port: data.port,
+            protocol: data.protocol,
+            username: data.username,
+            tags: tagsJson,
+            icon: data.icon,
+            jumpHostId: data.jumpHostId ?? undefined,
+            highlightProfileId: data.highlightProfileId ?? undefined,
+            credentialProfileId: data.credentialProfileId ?? undefined,
+            loginSequenceId: data.loginSequenceId ?? undefined,
+            legacyAlgorithms: data.legacyAlgorithms,
+            ownLogin: data.ownLogin,
+          },
+          (err) => {
+            const error = err instanceof Error ? err.message : String(err);
+            useToastStore.getState().addToast(t("session.createdWithoutLogin", { error }));
+          },
+        )
           .then(() => {
             selectItem(data.folderId, "folder");
             setPendingScrollId(data.folderId);
@@ -1311,7 +1318,7 @@ export function SessionSidebar(): React.JSX.Element {
       setSessionDialog(null);
       treeRef.current?.focus();
     },
-    [sessionDialog, createSession, updateSession, moveSession, selectItem, setPendingScrollId],
+    [sessionDialog, createSession, updateSession, moveSession, selectItem, setPendingScrollId, t],
   );
 
   const handleMoveSubmit = (targetFolderId: string): void => {

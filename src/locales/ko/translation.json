@@ -221,7 +221,9 @@
     "credentialProfileNone": "(없음 — 키보드 대화형 폴백)",
     "loginSequenceLabel": "로그인 시퀀스",
     "loginSequenceNone": "없음",
-    "usernameHintKbd": "자격 증명 프로필이 지정되지 않은 경우 키보드 대화형 인증에 필요합니다."
+    "usernameHintKbd": "자격 증명 프로필이 지정되지 않은 경우 키보드 대화형 인증에 필요합니다.",
+    "loginNotRead": "이 세션에 할당한 자격 증명 프로필과 로그인 시퀀스를 읽을 수 없어 지금은 여기에서 변경할 수 없습니다. 나머지 항목은 저장할 수 있습니다. {{error}}",
+    "createdWithoutLogin": "세션은 생성되었지만 선택한 자격 증명 프로필과 로그인 시퀀스를 할당하지 못했습니다. '편집'에서 확인하세요. {{error}}"
   },
   "dialog": {
     "cancel": "취소",

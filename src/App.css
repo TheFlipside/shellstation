@@ -720,6 +720,12 @@ body,
   opacity: 0.6;
 }
 
+/* While a form waits for an answer, what it has disabled says so under the
+   pointer: it is not disabled for good. */
+.dialog form[aria-busy="true"] :disabled {
+  cursor: progress;
+}
+
 /* A heading is the label of a group of fields, which no single field
    takes. */
 .dialog-field label,

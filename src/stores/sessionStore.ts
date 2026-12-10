@@ -3,6 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { useAppStore } from "./appStore";
 import { useTerminalStore, type TabMeta } from "./terminalStore";
 import { invokeConnect } from "../page";
+import { NO_LOGIN, writeOwnLogin, type OwnLogin } from "../ownLogin";
 import type { Drop } from "../treeDrop";
 import { searchTree, type SearchResults } from "../search";
 import { OPEN_ALL_AT_ONCE, batchTabIndex } from "../openAll";
@@ -197,7 +198,15 @@ interface SessionState {
   deleteFolder: (id: string) => Promise<void>;
 
   // Sessions
-  createSession: (params: CreateSessionParams) => Promise<void>;
+  /**
+   * Create a session, and assign to it what the user picked for it
+   * (`ownLogin`). Where that fails the session is there without it, and
+   * `onLoginFailure` is told why; the tree is read again either way.
+   */
+  createSession: (
+    params: CreateSessionParams,
+    onLoginFailure: (err: unknown) => void,
+  ) => Promise<void>;
   updateSession: (id: string, params: UpdateSessionParams) => Promise<void>;
   moveSession: (id: string, newFolderId: string) => Promise<void>;
   deleteSession: (id: string) => Promise<void>;
@@ -284,6 +293,8 @@ export interface CreateSessionParams {
   credentialProfileId?: string | null;
   loginSequenceId?: string | null;
   legacyAlgorithms?: boolean;
+  /** In PostgreSQL mode, what to assign to it for the user alone. */
+  ownLogin?: OwnLogin | null;
 }
 
 export interface BulkSessionEdit {
@@ -470,8 +481,8 @@ export const useSessionStore = create<SessionState>((set, get) => ({
 
   // ── Sessions ─────────────────────────────────────────────────────────
 
-  createSession: async (params) => {
-    await invoke("session_create", {
+  createSession: async (params, onLoginFailure) => {
+    const created = await invoke<Session>("session_create", {
       folderId: params.folderId,
       name: params.name,
       hostname: params.hostname,
@@ -486,6 +497,13 @@ export const useSessionStore = create<SessionState>((set, get) => ({
       loginSequenceId: params.loginSequenceId ?? null,
       legacyAlgorithms: params.legacyAlgorithms ?? false,
     });
+    if (params.ownLogin) {
+      try {
+        await writeOwnLogin(created.id, params.ownLogin, { ...NO_LOGIN });
+      } catch (err) {
+        onLoginFailure(err);
+      }
+    }
     await get().loadAll();
   },
 

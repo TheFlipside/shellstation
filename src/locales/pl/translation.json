@@ -221,7 +221,9 @@
     "credentialProfileNone": "(Brak — powrót do klawiatury interaktywnej)",
     "loginSequenceLabel": "Sekwencja logowania",
     "loginSequenceNone": "Brak",
-    "usernameHintKbd": "Wymagane do uwierzytelniania keyboard-interactive, gdy nie przypisano profilu poświadczeń."
+    "usernameHintKbd": "Wymagane do uwierzytelniania keyboard-interactive, gdy nie przypisano profilu poświadczeń.",
+    "loginNotRead": "Nie udało się odczytać profilu poświadczeń i sekwencji logowania przypisanych do tej sesji, więc nie można ich teraz tutaj zmienić. Wszystko inne można zapisać. {{error}}",
+    "createdWithoutLogin": "Sesja została utworzona, ale nie udało się przypisać do niej wybranego profilu poświadczeń i sekwencji logowania. Sprawdź je w „Edytuj”. {{error}}"
   },
   "dialog": {
     "cancel": "Anuluj",
