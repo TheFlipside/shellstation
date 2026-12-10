@@ -47,7 +47,8 @@
     "setLoginSequence": "Définir la séquence de connexion",
     "setIcon": "Définir l'icône",
     "clearValue": "(Effacer)",
-    "success": "{{count}} session(s) mise(s) à jour"
+    "success": "{{count}} session(s) mise(s) à jour",
+    "withoutHighlight": "Le profil de surlignage des sessions n'a pas pu être modifié. {{error}}"
   },
   "folder": {
     "deleteWithSessions": "Supprimer le dossier et ses {{count}} session(s) ?",
@@ -224,6 +225,7 @@
     "usernameHintKbd": "Requis pour l'authentification keyboard-interactive lorsqu'aucun profil d'identifiants n'est attribué.",
     "loginNotRead": "Le profil d'identifiants et la séquence de connexion que vous avez attribués à cette session n'ont pas pu être lus et ne peuvent donc pas être modifiés ici pour l'instant. Tout le reste peut être enregistré. {{error}}",
     "createdWithoutHighlight": "La session a été créée, mais le profil de coloration choisi n'a pas pu être enregistré. Choisissez-le à nouveau sous « Modifier ». {{error}}",
+    "savedWithoutHighlight": "La session a été enregistrée, mais pas le profil de coloration choisi pour elle. Vérifiez-le sous « Modifier ». {{error}}",
     "createdWithoutLogin": "La session a été créée, mais le profil d'identifiants et la séquence de connexion choisis n'ont pas pu lui être attribués. Vérifiez-les sous « Modifier ». {{error}}"
   },
   "dialog": {

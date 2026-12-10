@@ -209,7 +209,18 @@ interface SessionState {
     params: CreateSessionParams,
     onNotKept: (what: "highlight" | "login", err: unknown) => void,
   ) => Promise<void>;
-  updateSession: (id: string, params: UpdateSessionParams) => Promise<void>;
+  /**
+   * Save a session, and move it to `params.folderId` where that is given.
+   * Where the highlight profile chosen for it cannot be kept in PostgreSQL
+   * mode, the rest is done all the same and `onHighlightNotKept` is told
+   * why. The tree is read again once the session is saved, also where the
+   * move fails.
+   */
+  updateSession: (
+    id: string,
+    params: UpdateSessionParams,
+    onHighlightNotKept: (error: string) => void,
+  ) => Promise<void>;
   moveSession: (id: string, newFolderId: string) => Promise<void>;
   deleteSession: (id: string) => Promise<void>;
   /**
@@ -229,7 +240,17 @@ interface SessionState {
   // Bulk operations
   folderApplyCredentialProfile: (folderId: string, profileId: string | null) => Promise<number>;
   folderApplyLoginSequence: (folderId: string, sequenceId: string | null) => Promise<number>;
-  folderBulkEditSessions: (folderId: string, edit: BulkSessionEdit) => Promise<number>;
+  /**
+   * Edit every session in a folder and below it, and say how many were
+   * changed. Where the highlight profile cannot be kept for them in
+   * PostgreSQL mode, the rest of the edit is made and `onHighlightNotKept`
+   * is told why.
+   */
+  folderBulkEditSessions: (
+    folderId: string,
+    edit: BulkSessionEdit,
+    onHighlightNotKept: (error: string) => void,
+  ) => Promise<number>;
 
   // Reordering
   /**
@@ -281,9 +302,9 @@ export class TreeRefreshError extends Error {
   }
 }
 
-/** What `session_create` answers. */
-interface CreatedSession extends Session {
-  /** Why the highlight profile picked for it could not be kept, if so. */
+/** What the commands that keep a highlight profile besides answer about it. */
+interface HighlightKept {
+  /** Why the highlight profile could not be kept, if so. */
   highlight_error: string | null;
 }
 
@@ -316,6 +337,8 @@ export interface BulkSessionEdit {
 }
 
 export interface UpdateSessionParams {
+  /** The folder to move it to. Left out, it stays in the one it is in. */
+  folderId?: string;
   name?: string;
   hostname?: string;
   port?: number;
@@ -490,7 +513,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
   // ── Sessions ─────────────────────────────────────────────────────────
 
   createSession: async (params, onNotKept) => {
-    const created = await invoke<CreatedSession>("session_create", {
+    const created = await invoke<Session & HighlightKept>("session_create", {
       folderId: params.folderId,
       name: params.name,
       hostname: params.hostname,
@@ -518,8 +541,8 @@ export const useSessionStore = create<SessionState>((set, get) => ({
     await get().loadAll();
   },
 
-  updateSession: async (id, params) => {
-    await invoke("session_update", {
+  updateSession: async (id, params, onHighlightNotKept) => {
+    const updated = await invoke<HighlightKept>("session_update", {
       id,
       name: params.name ?? null,
       hostname: params.hostname ?? null,
@@ -536,6 +559,23 @@ export const useSessionStore = create<SessionState>((set, get) => ({
       loginSequenceId: params.loginSequenceId !== undefined ? params.loginSequenceId : null,
       legacyAlgorithms: params.legacyAlgorithms ?? null,
     });
+    if (typeof updated.highlight_error === "string") {
+      onHighlightNotKept(updated.highlight_error);
+    }
+    // Before the tree is read: a read that fails must not keep the session
+    // from where the user put it.
+    if (params.folderId !== undefined) {
+      try {
+        await invoke("session_move", { id, newFolderId: params.folderId });
+      } catch (failure) {
+        // The session is saved, so the tree is read all the same; a refresh
+        // that fails as well leaves the first failure to be told.
+        await get()
+          .loadAll()
+          .catch(() => undefined);
+        throw failure;
+      }
+    }
     await get().loadAll();
   },
 
@@ -618,8 +658,8 @@ export const useSessionStore = create<SessionState>((set, get) => ({
     return count;
   },
 
-  folderBulkEditSessions: async (folderId, edit) => {
-    const count = await invoke<number>("folder_bulk_edit_sessions", {
+  folderBulkEditSessions: async (folderId, edit, onHighlightNotKept) => {
+    const edited = await invoke<HighlightKept & { sessions: number }>("folder_bulk_edit_sessions", {
       folderId,
       setJumpHost: edit.jumpHostId !== undefined,
       jumpHostId: edit.jumpHostId ?? null,
@@ -629,8 +669,11 @@ export const useSessionStore = create<SessionState>((set, get) => ({
       loginSequenceId: edit.loginSequenceId ?? null,
       icon: edit.icon ?? null,
     });
+    if (typeof edited.highlight_error === "string") {
+      onHighlightNotKept(edited.highlight_error);
+    }
     await get().loadAll();
-    return count;
+    return edited.sessions;
   },
 
   // ── Reordering ──────────────────────────────────────────────────────

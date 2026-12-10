@@ -213,6 +213,17 @@ async fn own_sessions_below(
     Ok(sessions_below(folder, &folders, &sessions))
 }
 
+/// What a Bulk Edit did.
+#[derive(Debug, serde::Serialize)]
+pub struct BulkEdited {
+    /// How many sessions were changed.
+    pub sessions: u32,
+    /// Why the highlight profile could not be kept for them, `None` where it
+    /// was or the edit names none. Not an error of the command: the rest of
+    /// the edit is made by then, for `sessions` of them.
+    pub highlight_error: Option<String>,
+}
+
 /// Bulk-edit sessions in a folder (and its descendants). Each `set_*` flag
 /// controls whether its sibling field is applied; when `true`, a `null`
 /// value clears the column. This avoids the `Option<Option<T>>` JSON
@@ -232,7 +243,7 @@ pub async fn folder_bulk_edit_sessions(
     set_login_sequence: bool,
     login_sequence_id: Option<String>,
     icon: Option<String>,
-) -> Result<u32, String> {
+) -> Result<BulkEdited, String> {
     let folder_uuid = parse_uuid(&folder_id)?;
     let jump_host = if set_jump_host {
         Some(match jump_host_id {
@@ -297,12 +308,17 @@ async fn bulk_edit_sessions(
     role: Option<&str>,
     folder: Uuid,
     mut edit: crate::db::BulkSessionEdit,
-) -> Result<u32, String> {
-    let Some(local) = local else {
-        return db.bulk_edit_sessions(folder, edit).await;
+) -> Result<BulkEdited, String> {
+    // In `SQLite` mode the profile stays in the edit, with the rest.
+    let chosen = match local {
+        Some(local) => edit.highlight_profile_id.take().map(|p| (local, p)),
+        None => None,
     };
-    let Some(profile) = edit.highlight_profile_id.take() else {
-        return db.bulk_edit_sessions(folder, edit).await;
+    let Some((local, profile)) = chosen else {
+        return Ok(BulkEdited {
+            sessions: db.bulk_edit_sessions(folder, edit).await?,
+            highlight_error: None,
+        });
     };
     if let Some(profile) = profile {
         require_highlight_profile(profiles, profile).await?;
@@ -311,13 +327,18 @@ async fn bulk_edit_sessions(
     // nothing.
     let own = own_sessions_below(db, folder, role).await?;
     let edited = db.bulk_edit_sessions(folder, edit).await?;
-    let chosen = local
-        .set(&own, profile)
-        .await
-        .map_err(|e| format!("The sessions were updated, but not their highlight profile: {e}"))?;
-    // The sessions touched, not the sum: both cover the same sessions, the
-    // jump host only those of them that are SSH.
-    Ok(edited.max(chosen))
+    Ok(match local.set(&own, profile).await {
+        // The sessions touched, not the sum: both cover the same sessions,
+        // the jump host only those of them that are SSH.
+        Ok(chosen) => BulkEdited {
+            sessions: edited.max(chosen),
+            highlight_error: None,
+        },
+        Err(e) => BulkEdited {
+            sessions: edited,
+            highlight_error: Some(e),
+        },
+    })
 }
 
 // ── Session commands ─────────────────────────────────────────────────
@@ -331,6 +352,16 @@ pub struct CreatedSession {
     /// where it was or none was picked. Not an error of the command: the
     /// session is there by then, and the window still has to assign to it
     /// what else was picked, for which it needs its ID.
+    pub highlight_error: Option<String>,
+}
+
+/// What could not be kept of an update of a session.
+#[derive(Debug, serde::Serialize)]
+pub struct UpdatedSession {
+    /// Why the highlight profile chosen for it could not be kept, `None`
+    /// where it was or the update names none. Not an error of the command:
+    /// the rest of the session is saved by then, and the window still has to
+    /// move it where the edit put it into another folder.
     pub highlight_error: Option<String>,
 }
 
@@ -496,7 +527,7 @@ pub async fn session_update(
     credential_profile_id: Option<String>,
     login_sequence_id: Option<String>,
     legacy_algorithms: Option<bool>,
-) -> Result<(), String> {
+) -> Result<UpdatedSession, String> {
     if let Some(p) = port {
         validate_port(p)?;
     }
@@ -570,16 +601,20 @@ pub async fn session_update(
 /// In `PostgreSQL` mode the highlight profile is the user's own choice: it
 /// is kept in `local`, once the row has been updated, and the row's own
 /// column is left as it is. Nothing reads that column any more; a version
-/// from before profiles were each user's own still does.
+/// from before profiles were each user's own still does. Where the choice
+/// could not be kept, `highlight_error` says why.
 async fn update_session(
     db: &dyn DatabaseProvider,
     profiles: &HighlightDbState,
     local: Option<&SessionHighlights>,
     id: Uuid,
     mut update: UpdateSession,
-) -> Result<(), String> {
+) -> Result<UpdatedSession, String> {
     let Some(local) = local else {
-        return db.update_session(id, update).await;
+        db.update_session(id, update).await?;
+        return Ok(UpdatedSession {
+            highlight_error: None,
+        });
     };
     let highlight = update.highlight_profile_id.take();
     if let Some(profile) = highlight {
@@ -594,13 +629,11 @@ async fn update_session(
         }
     }
     db.update_session(id, update).await?;
-    if let Some(profile) = highlight {
-        local
-            .set(&[id], profile)
-            .await
-            .map_err(|e| format!("The session was saved, but not its highlight profile: {e}"))?;
-    }
-    Ok(())
+    let highlight_error = match highlight {
+        Some(profile) => local.set(&[id], profile).await.err(),
+        None => None,
+    };
+    Ok(UpdatedSession { highlight_error })
 }
 
 #[tauri::command]
@@ -2314,11 +2347,7 @@ mod tests {
     async fn in_postgresql_mode_a_session_is_created_where_its_highlight_profile_cannot_be_kept() {
         let h = highlighting().await;
         let mine = profile_in(&*h.profiles.0, "mine").await;
-        // Choices kept in a database that takes none: the profile is found,
-        // and keeping it fails once the session is there.
-        let closed = memory_pool("OFF").await;
-        let local = SessionHighlights::open(closed.clone()).await.unwrap();
-        closed.close().await;
+        let local = choices_that_cannot_be_kept().await;
 
         let created = create_session(
             &h.shared,
@@ -2600,7 +2629,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(touched, 2);
+        assert_eq!((touched.sessions, touched.highlight_error), (2, None));
         for id in [a, b] {
             let session = row(&h.shared, id).await;
             assert_eq!(session.icon, "server");
@@ -2621,7 +2650,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(touched, 1);
+        assert_eq!((touched.sessions, touched.highlight_error), (1, None));
         assert_eq!(h.local.get(a).await.unwrap(), Some(mine));
         assert_eq!(h.local.get(b).await.unwrap(), None);
 
@@ -2637,7 +2666,7 @@ mod tests {
             )
             .await
             .unwrap();
-            assert_eq!(touched, 0);
+            assert_eq!((touched.sessions, touched.highlight_error), (0, None));
             assert_eq!(h.local.get(a).await.unwrap(), Some(mine));
         }
 
@@ -2654,6 +2683,86 @@ mod tests {
         .unwrap_err();
         assert_eq!(row(&h.shared, a).await.icon, "server");
         assert_eq!(h.local.get(a).await.unwrap(), Some(mine));
+    }
+
+    /// Choices in a database that is closed, where every write fails: that of
+    /// a choice and that of clearing one, each once the rest is done.
+    async fn choices_that_cannot_be_kept() -> SessionHighlights {
+        let closed = memory_pool("OFF").await;
+        let local = SessionHighlights::open(closed.clone()).await.unwrap();
+        closed.close().await;
+        local
+    }
+
+    #[tokio::test]
+    async fn in_postgresql_mode_an_edit_is_saved_where_its_highlight_profile_cannot_be_kept() {
+        let h = highlighting().await;
+        let mine = profile_in(&*h.profiles.0, "mine").await;
+        let local = choices_that_cannot_be_kept().await;
+        let id = h
+            .shared
+            .create_session(new_session(h.folder, "router", None))
+            .await
+            .unwrap()
+            .id;
+
+        // Choosing one and clearing the choice alike.
+        for (name, highlight) in [("core", Some(mine)), ("edge", None)] {
+            let updated = update_session(
+                &h.shared,
+                &h.profiles,
+                Some(&local),
+                id,
+                UpdateSession {
+                    name: Some(name.to_string()),
+                    highlight_profile_id: Some(highlight),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(row(&h.shared, id).await.name, name);
+            // The window reads the reason under this name.
+            let sent = serde_json::to_value(&updated).unwrap();
+            assert!(sent["highlight_error"].is_string());
+        }
+    }
+
+    #[tokio::test]
+    async fn in_postgresql_mode_a_bulk_edit_is_made_where_its_highlight_profile_cannot_be_kept() {
+        let h = highlighting().await;
+        let mine = profile_in(&*h.profiles.0, "mine").await;
+        let local = choices_that_cannot_be_kept().await;
+        let id = h
+            .shared
+            .create_session(new_session(h.folder, "router", None))
+            .await
+            .unwrap()
+            .id;
+        let edit = |icon: Option<&str>| crate::db::BulkSessionEdit {
+            highlight_profile_id: Some(Some(mine)),
+            icon: icon.map(str::to_string),
+            ..Default::default()
+        };
+
+        // How many the rest of the edit changed, and why the profile is not
+        // among it. Where the profile was all of it, that is none.
+        for (icon, changed) in [(Some("server"), 1), (None, 0)] {
+            let edited = bulk_edit_sessions(
+                &h.shared,
+                &h.profiles,
+                Some(&local),
+                Some("local"),
+                h.folder,
+                edit(icon),
+            )
+            .await
+            .unwrap();
+            let sent = serde_json::to_value(&edited).unwrap();
+            assert_eq!(sent["sessions"], changed);
+            assert!(sent["highlight_error"].is_string());
+            assert_eq!(row(&h.shared, id).await.icon, "server");
+        }
     }
 
     #[tokio::test]

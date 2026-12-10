@@ -47,7 +47,8 @@
     "setLoginSequence": "Ställ in inloggningssekvens",
     "setIcon": "Ställ in ikon",
     "clearValue": "(Rensa)",
-    "success": "{{count}} session(er) uppdaterade"
+    "success": "{{count}} session(er) uppdaterade",
+    "withoutHighlight": "Sessionernas highlight-profil kunde inte ändras. {{error}}"
   },
   "folder": {
     "deleteWithSessions": "Ta bort mappen och dess {{count}} session(er)?",
@@ -224,6 +225,7 @@
     "usernameHintKbd": "Krävs för keyboard-interactive-autentisering när ingen autentiseringsprofil är tilldelad.",
     "loginNotRead": "Inloggningsprofilen och inloggningssekvensen som du har tilldelat den här sessionen kunde inte läsas och kan därför inte ändras här just nu. Allt annat kan sparas. {{error}}",
     "createdWithoutHighlight": "Sessionen skapades, men den valda markeringsprofilen kunde inte sparas. Välj den igen under ”Redigera”. {{error}}",
+    "savedWithoutHighlight": "Sessionen sparades, men inte den markeringsprofil som valts för den. Kontrollera den under ”Redigera”. {{error}}",
     "createdWithoutLogin": "Sessionen skapades, men den valda inloggningsprofilen och inloggningssekvensen kunde inte tilldelas den. Kontrollera dem under ”Redigera”. {{error}}"
   },
   "dialog": {

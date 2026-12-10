@@ -47,7 +47,8 @@
     "setLoginSequence": "Oturum açma sırasını ayarla",
     "setIcon": "Simge ayarla",
     "clearValue": "(Temizle)",
-    "success": "{{count}} oturum güncellendi"
+    "success": "{{count}} oturum güncellendi",
+    "withoutHighlight": "Oturumların vurgulama profili değiştirilemedi. {{error}}"
   },
   "folder": {
     "deleteWithSessions": "Klasör ve {{count}} oturumu silinsin mi?",
@@ -224,6 +225,7 @@
     "usernameHintKbd": "Kimlik bilgisi profili atanmadığında keyboard-interactive kimlik doğrulaması için gereklidir.",
     "loginNotRead": "Bu oturuma atadığınız kimlik profili ve oturum açma sırası okunamadı, bu yüzden şu anda burada değiştirilemez. Diğer her şey kaydedilebilir. {{error}}",
     "createdWithoutHighlight": "Oturum oluşturuldu, ancak seçtiğiniz vurgulama profili kaydedilemedi. Profili “Düzenle” altında yeniden seçin. {{error}}",
+    "savedWithoutHighlight": "Oturum kaydedildi, ancak onun için seçilen vurgulama profili kaydedilemedi. Profili “Düzenle” altında denetleyin. {{error}}",
     "createdWithoutLogin": "Oturum oluşturuldu, ancak seçtiğiniz kimlik profili ve oturum açma sırası atanamadı. Bunları “Düzenle” altında denetleyin. {{error}}"
   },
   "dialog": {

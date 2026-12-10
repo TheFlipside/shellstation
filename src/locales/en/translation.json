@@ -47,7 +47,8 @@
     "setLoginSequence": "Set Login Sequence",
     "setIcon": "Set Icon",
     "clearValue": "(Clear)",
-    "success": "Updated {{count}} session(s)"
+    "success": "Updated {{count}} session(s)",
+    "withoutHighlight": "The highlight profile of the sessions could not be changed. {{error}}"
   },
   "folder": {
     "deleteWithSessions": "Delete folder and its {{count}} session(s)?",
@@ -225,6 +226,7 @@
     "usernameHintKbd": "Required for keyboard-interactive authentication when no credential profile is assigned.",
     "loginNotRead": "The credential profile and login sequence you have assigned to this session could not be read, so they cannot be changed here now. Everything else can be saved. {{error}}",
     "createdWithoutHighlight": "The session was created, but the highlight profile you picked for it could not be saved. Pick it again under Edit. {{error}}",
+    "savedWithoutHighlight": "The session was saved, but the highlight profile chosen for it could not be saved. Check it under Edit. {{error}}",
     "createdWithoutLogin": "The session was created, but the credential profile and login sequence you picked for it could not be assigned. Check them under Edit. {{error}}"
   },
   "dialog": {

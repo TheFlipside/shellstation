@@ -47,7 +47,8 @@
     "setLoginSequence": "Login-Sequenz setzen",
     "setIcon": "Symbol setzen",
     "clearValue": "(Leeren)",
-    "success": "{{count}} Sitzung(en) aktualisiert"
+    "success": "{{count}} Sitzung(en) aktualisiert",
+    "withoutHighlight": "Das Hervorhebungsprofil der Sitzungen konnte nicht geändert werden. {{error}}"
   },
   "folder": {
     "deleteWithSessions": "Ordner und seine {{count}} Sitzung(en) löschen?",
@@ -224,6 +225,7 @@
     "usernameHintKbd": "Erforderlich für Keyboard-Interactive-Authentifizierung, wenn kein Anmeldeprofil zugewiesen ist.",
     "loginNotRead": "Das Anmeldeprofil und die Login-Sequenz, die Sie dieser Sitzung zugewiesen haben, konnten nicht gelesen werden und lassen sich hier daher gerade nicht ändern. Alles andere kann gespeichert werden. {{error}}",
     "createdWithoutHighlight": "Die Sitzung wurde erstellt, aber das gewählte Hervorhebungsprofil konnte nicht gespeichert werden. Wählen Sie es unter „Bearbeiten“ erneut aus. {{error}}",
+    "savedWithoutHighlight": "Die Sitzung wurde gespeichert, das für sie gewählte Hervorhebungsprofil aber nicht. Prüfen Sie es unter „Bearbeiten“. {{error}}",
     "createdWithoutLogin": "Die Sitzung wurde erstellt, aber das gewählte Anmeldeprofil und die gewählte Login-Sequenz konnten ihr nicht zugewiesen werden. Prüfen Sie beides unter „Bearbeiten“. {{error}}"
   },
   "dialog": {

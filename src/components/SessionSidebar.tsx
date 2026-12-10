@@ -1299,9 +1299,10 @@ export function SessionSidebar(): React.JSX.Element {
           .catch(toastFailure);
       } else if (sessionDialog.sessionId) {
         const sid = sessionDialog.sessionId;
-        const originalFolderId = sessionDialog.folderId;
-        const doUpdate = async (): Promise<void> => {
-          await updateSession(sid, {
+        updateSession(
+          sid,
+          {
+            folderId: data.folderId !== sessionDialog.folderId ? data.folderId : undefined,
             name: data.name,
             hostname: data.hostname,
             port: data.port,
@@ -1314,17 +1315,16 @@ export function SessionSidebar(): React.JSX.Element {
             credentialProfileId: data.credentialProfileId,
             loginSequenceId: data.loginSequenceId,
             legacyAlgorithms: data.legacyAlgorithms,
-          });
-          if (data.folderId !== originalFolderId) {
-            await moveSession(sid, data.folderId);
-          }
-        };
-        doUpdate().catch(toastFailure);
+          },
+          (error) => {
+            useToastStore.getState().addToast(t("session.savedWithoutHighlight", { error }));
+          },
+        ).catch(toastFailure);
       }
       setSessionDialog(null);
       treeRef.current?.focus();
     },
-    [sessionDialog, createSession, updateSession, moveSession, selectItem, setPendingScrollId, t],
+    [sessionDialog, createSession, updateSession, selectItem, setPendingScrollId, t],
   );
 
   const handleMoveSubmit = (targetFolderId: string): void => {
@@ -1820,7 +1820,9 @@ export function SessionSidebar(): React.JSX.Element {
           jumpHostCandidates={sessions.filter((s) => isJumpHostCandidate(s, isPgMode, pgUser))}
           onSubmit={(edit) => {
             store
-              .folderBulkEditSessions(bulkEditFolder.id, edit)
+              .folderBulkEditSessions(bulkEditFolder.id, edit, (error) => {
+                useToastStore.getState().addToast(t("bulkEdit.withoutHighlight", { error }));
+              })
               .then((count) => {
                 useToastStore
                   .getState()

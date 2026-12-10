@@ -47,7 +47,8 @@
     "setLoginSequence": "Establecer secuencia de inicio de sesión",
     "setIcon": "Establecer icono",
     "clearValue": "(Borrar)",
-    "success": "{{count}} sesión(es) actualizada(s)"
+    "success": "{{count}} sesión(es) actualizada(s)",
+    "withoutHighlight": "No se ha podido cambiar el perfil de resaltado de las sesiones. {{error}}"
   },
   "folder": {
     "deleteWithSessions": "¿Eliminar la carpeta y sus {{count}} sesión(es)?",
@@ -224,6 +225,7 @@
     "usernameHintKbd": "Necesario para la autenticación keyboard-interactive cuando no se asigna un perfil de credenciales.",
     "loginNotRead": "No se han podido leer el perfil de credenciales y la secuencia de inicio de sesión que asignó a esta sesión, por lo que ahora no se pueden cambiar aquí. Todo lo demás se puede guardar. {{error}}",
     "createdWithoutHighlight": "La sesión se ha creado, pero no se ha podido guardar el perfil de resaltado elegido. Vuelva a elegirlo en «Editar». {{error}}",
+    "savedWithoutHighlight": "La sesión se ha guardado, pero no el perfil de resaltado elegido para ella. Compruébelo en «Editar». {{error}}",
     "createdWithoutLogin": "La sesión se ha creado, pero no se le han podido asignar el perfil de credenciales y la secuencia de inicio de sesión elegidos. Compruébelos en «Editar». {{error}}"
   },
   "dialog": {

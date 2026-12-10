@@ -25,6 +25,14 @@ All notable changes to this project are documented in this file.
 
   Nothing changes in SQLite mode, where the session's row names its profile, or in the database. Covered by new tests of the backend (`in_postgresql_mode_a_session_is_created_where_its_highlight_profile_cannot_be_kept`) and of the sidebar (`SessionSidebar.newSession.test.tsx`).
 
+- **In PostgreSQL mode, an edit whose highlight profile cannot be kept is done but for that.** Listed under **Known issues** until now. The choice of a highlight profile is kept in the user's local database, after the rest of the edit is in the shared one. Where keeping it failed, the command failed as a whole although the rest was saved. Now it answers with why the highlight profile could not be kept, as for a new session.
+  - **Editing a session.** Where the edit also put the session into another folder, it stayed in the one it was in, without a word. It is moved now. The session was also shown as it was before the edit until the tree was read again; the tree is read at once, and a toast says that the session was saved without the highlight profile chosen for it.
+  - **Bulk Edit.** The sessions were shown as before until the tree was read again, and how many were changed was not said. Both are as after any other Bulk Edit now, and a toast says that the highlight profile could not be changed.
+  - **The messages** about it are in the user's language; they were in English in every one. The reason at their end still is.
+  - **A tree that cannot be read** after a session was saved kept the session from being moved to the folder the edit gave it as well, in either database mode. The session is moved first now, and the tree read once for both.
+
+  A highlight profile that is no longer there is still refused before anything is changed. Nothing changes in the database. Covered by new tests of the backend (`in_postgresql_mode_an_edit_is_saved_where_its_highlight_profile_cannot_be_kept` and the one for a Bulk Edit) and of the sidebar (`SessionSidebar.edit.test.tsx`).
+
 ### Known issues
 
 Issues that are still to be addressed. Those that are kept as they are, by decision or because the app cannot prevent them, and are not to be fixed, are in `KNOWN_ISSUES.md`; a mention of **Known issues** in an earlier entry of this file can be to one that is there now.
@@ -60,8 +68,6 @@ Issues that are still to be addressed. Those that are kept as they are, by decis
   - **Option B.** All of this goes by a row's owner. A user who can write another owner into a row of their own, as an Option B user can, gets past it as past the other per-user rules.
 
   Found by the pre-commit audit of **My Login**, which found what the pin now closes as well.
-
-- In PostgreSQL mode, an edit of a session whose highlight profile cannot be kept in the local database has saved the rest of the session by then, and the message says so, but not all that was left undone: where the edit also put the session into another folder, it stays in the one it was in. The session is shown as it was before the edit until the tree is read again, and so are the sessions of a Bulk Edit that fails at the same point. The message is in English in every language. Pre-existing; found while fixing the same for a new session (see **Fixed**).
 
 - In PostgreSQL mode, `_sqlx_migrations`, the table by which a start decides whether it has migrations to apply, is left to its owner from the owning role's first start of the version that does so (see **Fixed** of 0.40.0), and what remains is this. What was written to it before is not undone and cannot be told from it. A row for a migration that no build carries yet is only logged as a warning, at each start and until that release comes, after which it counts as applied; a version that is behind the database logs the same, so the warning says something only in the log of the newest version's start. `docs/ADMIN_GUIDE.md` §2.3 has a query for the rows. Until that first start has got through, a user who can still write to the table can lock all of it, and the owning role's start then stops before its setup, until an admin ends that session. A table of that name that belongs to another role than the tables' owner is reported at each start and stays that role's to write, until a superuser gives it back. And the app names the table without its schema, as it does its other tables, so what it reads is the one the connection's search path finds first. Found by the pre-commit review and audit of the fix.
 

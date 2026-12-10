@@ -47,7 +47,8 @@
     "setLoginSequence": "Imposta sequenza di login",
     "setIcon": "Imposta icona",
     "clearValue": "(Cancella)",
-    "success": "{{count}} sessione(i) aggiornate"
+    "success": "{{count}} sessione(i) aggiornate",
+    "withoutHighlight": "Non è stato possibile modificare il profilo di evidenziazione delle sessioni. {{error}}"
   },
   "folder": {
     "deleteWithSessions": "Eliminare la cartella e le sue {{count}} sessione/i?",
@@ -224,6 +225,7 @@
     "usernameHintKbd": "Necessario per l'autenticazione keyboard-interactive quando non è assegnato un profilo credenziali.",
     "loginNotRead": "Non è stato possibile leggere il profilo credenziali e la sequenza di login assegnati a questa sessione, quindi per ora non si possono modificare qui. Tutto il resto può essere salvato. {{error}}",
     "createdWithoutHighlight": "La sessione è stata creata, ma non è stato possibile salvare il profilo di evidenziazione scelto. Sceglilo di nuovo in «Modifica». {{error}}",
+    "savedWithoutHighlight": "La sessione è stata salvata, ma non il profilo di evidenziazione scelto per essa. Controllalo in «Modifica». {{error}}",
     "createdWithoutLogin": "La sessione è stata creata, ma non è stato possibile assegnarle il profilo credenziali e la sequenza di login scelti. Controllali in «Modifica». {{error}}"
   },
   "dialog": {

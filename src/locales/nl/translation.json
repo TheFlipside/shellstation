@@ -47,7 +47,8 @@
     "setLoginSequence": "Inlogsequentie instellen",
     "setIcon": "Pictogram instellen",
     "clearValue": "(Wissen)",
-    "success": "{{count}} sessie(s) bijgewerkt"
+    "success": "{{count}} sessie(s) bijgewerkt",
+    "withoutHighlight": "Het highlight-profiel van de sessies kon niet worden gewijzigd. {{error}}"
   },
   "folder": {
     "deleteWithSessions": "Map en de {{count}} sessie(s) verwijderen?",
@@ -224,6 +225,7 @@
     "usernameHintKbd": "Vereist voor keyboard-interactive authenticatie wanneer geen referentieprofiel is toegewezen.",
     "loginNotRead": "Het inloggegevensprofiel en de inlogsequentie die u aan deze sessie hebt toegewezen, konden niet worden gelezen en kunnen hier daarom nu niet worden gewijzigd. Al het andere kan worden opgeslagen. {{error}}",
     "createdWithoutHighlight": "De sessie is aangemaakt, maar het gekozen markeringsprofiel kon niet worden opgeslagen. Kies het opnieuw onder ‘Bewerken’. {{error}}",
+    "savedWithoutHighlight": "De sessie is opgeslagen, maar het ervoor gekozen markeringsprofiel niet. Controleer het onder ‘Bewerken’. {{error}}",
     "createdWithoutLogin": "De sessie is aangemaakt, maar het gekozen inloggegevensprofiel en de gekozen inlogsequentie konden niet worden toegewezen. Controleer ze onder ‘Bewerken’. {{error}}"
   },
   "dialog": {
