@@ -271,6 +271,9 @@ describe("UpdateDialog Escape", () => {
   it("dismisses an update that is offered", async () => {
     render(<UpdateDialog />);
     await screen.findByRole("button", { name: "updates.installAndRestart" });
+    // The dialog claims Escape in an effect, which can run after the button
+    // is there to be found.
+    await settle();
 
     pressEscape();
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
