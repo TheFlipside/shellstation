@@ -12,6 +12,8 @@ import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from "vite
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { useHighlightStore, type HighlightProfile } from "../stores/highlightStore";
+import { useSessionStore, type Session } from "../stores/sessionStore";
 import { useSettingsStore } from "../stores/settingsStore";
 import { useTerminalStore } from "../stores/terminalStore";
 import { useToastStore } from "../stores/toastStore";
@@ -600,6 +602,123 @@ describe("Terminal output decoding", () => {
     } finally {
       warn.mockRestore();
     }
+  });
+});
+
+describe("Terminal highlighting", () => {
+  /** A worker that answers each text with the rules it was given last. */
+  class FakeWorker {
+    static texts: string[] = [];
+    static hold = false;
+    onmessage: ((event: { data: unknown }) => void) | null = null;
+    private patterns = "";
+
+    postMessage(request: { kind: string; text?: string; rules?: { pattern: string }[] }): void {
+      if (request.kind === "rules") {
+        this.patterns = (request.rules ?? []).map((r) => r.pattern).join();
+        queueMicrotask(() => this.onmessage?.({ data: { kind: "ready" } }));
+        return;
+      }
+      const text = request.text ?? "";
+      FakeWorker.texts.push(text);
+      if (FakeWorker.hold) return;
+      queueMicrotask(() =>
+        this.onmessage?.({ data: { kind: "done", text: `<${this.patterns}>${text}` } }),
+      );
+    }
+
+    // eslint-disable-next-line @typescript-eslint/no-empty-function -- nothing runs that could be ended
+    terminate(): void {}
+  }
+
+  function profile(pattern: string): HighlightProfile {
+    return {
+      id: "profile-1",
+      name: "Cisco",
+      sort_order: 0,
+      rules: [{ pattern, color: "#00ff00", case_sensitive: true, bold: false }],
+    };
+  }
+
+  function emit(event: string, payload: unknown): void {
+    const call = vi
+      .mocked(listen)
+      .mock.calls.filter(([name]) => name === event)
+      .pop();
+    if (!call) throw new Error(`Terminal did not listen for ${event}`);
+    act(() => {
+      (call[1] as unknown as (event: { payload: unknown }) => void)({ payload });
+    });
+  }
+
+  function written(): string {
+    return latestTerminal()
+      .write.mock.calls.map(([text]) => text as string)
+      .join("|");
+  }
+
+  function terminal(sessionId: string): React.JSX.Element {
+    return (
+      <Terminal sessionId={sessionId} sessionType="local" sessionDbId="saved-1" visible={true} />
+    );
+  }
+
+  beforeEach(() => {
+    vi.useRealTimers();
+    vi.stubGlobal("Worker", FakeWorker);
+    FakeWorker.texts = [];
+    FakeWorker.hold = false;
+    useHighlightStore.setState({ profiles: [profile("up")], slowRules: new Set() });
+    useSessionStore.setState({
+      sessions: [{ id: "saved-1", highlight_profile_id: "profile-1" } as Session],
+    });
+    return () => {
+      useHighlightStore.setState(useHighlightStore.getInitialState(), true);
+      useSessionStore.setState(useSessionStore.getInitialState(), true);
+      vi.unstubAllGlobals();
+    };
+  });
+
+  it("shows output by the session's profile as it is now, also after a reconnect", async () => {
+    const { rerender } = render(terminal("session-1"));
+    await settle();
+    emit("terminal-output-session-1", btoa("one"));
+    await settle();
+    expect(written()).toBe("<up>one");
+
+    act(() => {
+      useHighlightStore.setState({ profiles: [profile("down")] });
+    });
+    await settle();
+    emit("terminal-output-session-1", btoa("two"));
+    await settle();
+    expect(written()).toBe("<up>one|<down>two");
+
+    rerender(terminal("session-2"));
+    await settle();
+    emit("terminal-output-session-2", btoa("three"));
+    await settle();
+    expect(written()).toBe("<down>three");
+
+    act(() => {
+      useHighlightStore.setState({ profiles: [] });
+    });
+    emit("terminal-output-session-2", btoa("four"));
+    expect(written()).toBe("<down>three|four");
+  });
+
+  it("says that the session has ended after its last output", async () => {
+    FakeWorker.hold = true;
+    render(terminal("session-1"));
+    await settle();
+    emit("terminal-output-session-1", btoa("last"));
+    emit("terminal-exit-session-1", null);
+    expect(FakeWorker.texts).toEqual(["last"]);
+    expect(written()).toBe("");
+    act(() => {
+      useHighlightStore.setState({ profiles: [] });
+    });
+    expect(written()).toMatch(/^last\|\r\nterminal\.processExited/);
   });
 });
 

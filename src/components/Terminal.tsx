@@ -12,7 +12,7 @@ import { useSettingsStore, ALLOWED_TERMINAL_FONTS } from "../stores/settingsStor
 import { useSessionStore } from "../stores/sessionStore";
 import { useLatest } from "../hooks/useLatest";
 import { useHighlightStore } from "../stores/highlightStore";
-import { HighlightEngine } from "../highlightEngine";
+import { HighlightedOutput } from "../highlightedOutput";
 import { useTheme } from "../hooks/useTheme";
 import { PasteConfirmDialog } from "./PasteConfirmDialog";
 import { dialogOpen } from "./DialogKeys";
@@ -76,7 +76,7 @@ export function Terminal({
   const containerRef = useRef<HTMLDivElement>(null);
   const termRef = useRef<XTerm | null>(null);
   const fitAddonRef = useRef<FitAddon | null>(null);
-  const highlightRef = useRef<HighlightEngine | null>(null);
+  const outputRef = useRef<HighlightedOutput | null>(null);
   const onExitRef = useLatest(onExit);
   const exitedRef = useLatest(exited);
   const onReconnectRef = useLatest(onReconnect);
@@ -114,21 +114,14 @@ export function Terminal({
   const localZoomOffsetRef = useLatest(localZoomOffset);
   const baseFontSizeRef = useLatest(terminalFontSize);
 
-  // Build highlight engine from the session's profile assignment.
-  const session = useSessionStore((s) =>
-    sessionDbId ? s.sessions.find((sess) => sess.id === sessionDbId) : undefined,
+  // The profile the session is shown with, as it is now: an edit of the
+  // profile applies to the terminals that are open.
+  const highlightProfileId = useSessionStore((s) =>
+    sessionDbId ? s.sessions.find((sess) => sess.id === sessionDbId)?.highlight_profile_id : null,
   );
-  const highlightProfileId = session?.highlight_profile_id ?? null;
-  const getProfileById = useHighlightStore((s) => s.getProfileById);
-
-  useEffect(() => {
-    if (highlightProfileId) {
-      const profile = getProfileById(highlightProfileId);
-      highlightRef.current = profile ? new HighlightEngine(profile.rules) : null;
-    } else {
-      highlightRef.current = null;
-    }
-  }, [highlightProfileId, getProfileById]);
+  const highlightProfile = useHighlightStore((s) =>
+    highlightProfileId ? s.profiles.find((p) => p.id === highlightProfileId) : undefined,
+  );
 
   const writeCmd =
     sessionType === "ssh" ? "ssh_write" : sessionType === "telnet" ? "telnet_write" : "pty_write";
@@ -180,6 +173,14 @@ export function Terminal({
     termRef.current = term;
     fitAddonRef.current = fitAddon;
 
+    // Everything this terminal shows goes through here, so that it stays in
+    // order while output waits for the session's highlight rules. The effect
+    // below gives it the profile.
+    const output = new HighlightedOutput((text) => {
+      term.write(text);
+    });
+    outputRef.current = output;
+
     // Exit handling runs once, on whichever signal arrives first: the
     // backend's exit event, or a write rejected because the session has
     // already closed. The second path covers a late or lost event — without
@@ -190,9 +191,9 @@ export function Terminal({
     const handleExit = (): void => {
       if (sessionEnded) return;
       sessionEnded = true;
-      term.write(`\r\n${i18n.t("terminal.processExited")}\r\n`);
+      output.push(`\r\n${i18n.t("terminal.processExited")}\r\n`, true);
       if (sessionDbIdRef.current) {
-        term.write(`${i18n.t("terminal.reconnectHint")}\r\n`);
+        output.push(`${i18n.t("terminal.reconnectHint")}\r\n`, true);
       }
       onExitRef.current?.();
     };
@@ -375,9 +376,7 @@ export function Terminal({
           console.warn("terminal output event was not valid base64; dropped it");
           return;
         }
-        const text = decoder.decode(bytes, { stream: true });
-        const highlighted = highlightRef.current ? highlightRef.current.process(text) : text;
-        term.write(highlighted);
+        output.push(decoder.decode(bytes, { stream: true }));
       }),
       // handleExit needs no such check: cleanup sets sessionEnded.
       listen(`terminal-exit-${sessionId}`, handleExit),
@@ -425,6 +424,8 @@ export function Terminal({
       pendingPasteRef.current = null;
       setPendingPaste(null);
       unregisterTerminal(sessionId, term);
+      output.dispose();
+      outputRef.current = null;
       term.dispose();
       termRef.current = null;
       fitAddonRef.current = null;
@@ -436,6 +437,11 @@ export function Terminal({
     // exhaustive-deps.
     // eslint-disable-next-line react-hooks/exhaustive-deps -- see the comment above
   }, [sessionId, sessionType, writeCmd, resizeCmd]);
+
+  // After the effect above, which makes the output, and with what rebuilds it.
+  useEffect(() => {
+    outputRef.current?.setProfile(highlightProfile ?? null);
+  }, [highlightProfile, sessionId, sessionType, writeCmd, resizeCmd]);
 
   // Apply font family, font size, and theme changes to a live terminal.
   useEffect(() => {

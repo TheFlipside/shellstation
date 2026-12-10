@@ -2016,6 +2016,12 @@ body,
   min-width: 0;
 }
 
+.highlight-rule-problem {
+  color: var(--color-red);
+  font-size: 12px;
+  margin-bottom: 4px;
+}
+
 .highlight-rule-color {
   width: 32px;
   height: 28px;

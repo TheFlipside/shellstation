@@ -33,8 +33,20 @@ function parseProfile(raw: RawHighlightProfile): HighlightProfile {
   return { id: raw.id, name: raw.name, rules, sort_order: raw.sort_order };
 }
 
+/** What decides how long a rule takes on a text. */
+export function ruleKey(rule: HighlightRule): string {
+  return `${rule.case_sensitive ? "s" : "i"}${rule.pattern}`;
+}
+
 interface HighlightState {
   profiles: HighlightProfile[];
+  /**
+   * The rules that took too long on some output, by `ruleKey`: they are
+   * switched off, in every profile, until the app is started again. A rule
+   * whose pattern is changed is another rule.
+   */
+  slowRules: ReadonlySet<string>;
+  markSlow: (rule: HighlightRule) => void;
   loadProfiles: () => Promise<void>;
   createProfile: (name: string, rules: HighlightRule[]) => Promise<HighlightProfile>;
   updateProfile: (id: string, name?: string, rules?: HighlightRule[]) => Promise<void>;
@@ -44,6 +56,11 @@ interface HighlightState {
 
 export const useHighlightStore = create<HighlightState>((set, get) => ({
   profiles: [],
+  slowRules: new Set<string>(),
+
+  markSlow: (rule: HighlightRule) => {
+    set((s) => ({ slowRules: new Set(s.slowRules).add(ruleKey(rule)) }));
+  },
 
   loadProfiles: async () => {
     const raw = await invoke<RawHighlightProfile[]>("highlight_profile_list");

@@ -1,7 +1,8 @@
 import React, { useState } from "react";
 import { useTranslation } from "react-i18next";
 import { DialogKeys } from "./DialogKeys";
-import type { HighlightRule } from "../stores/highlightStore";
+import { isValidPattern } from "../highlightEngine";
+import { ruleKey, useHighlightStore, type HighlightRule } from "../stores/highlightStore";
 
 interface HighlightProfileDialogProps {
   title: string;
@@ -26,6 +27,7 @@ export function HighlightProfileDialog({
   onCancel,
 }: HighlightProfileDialogProps): React.JSX.Element {
   const { t } = useTranslation();
+  const slowRules = useHighlightStore((s) => s.slowRules);
   const [name, setName] = useState(initialName);
   const [rules, setRules] = useState(
     initialRules.length > 0 ? initialRules : [{ ...DEFAULT_RULE }],
@@ -41,6 +43,13 @@ export function HighlightProfileDialog({
 
   const addRule = (): void => {
     setRules((prev) => [...prev, { ...DEFAULT_RULE }]);
+  };
+
+  /** Why a rule is not applied, or null: an import takes any pattern. */
+  const problemOf = (rule: HighlightRule): string | null => {
+    if (rule.pattern.trim() === "") return null;
+    if (!isValidPattern(rule.pattern)) return t("highlighting.patternInvalid");
+    return slowRules.has(ruleKey(rule)) ? t("highlighting.patternSlow") : null;
   };
 
   const handleSubmit = (e: React.SyntheticEvent): void => {
@@ -73,61 +82,78 @@ export function HighlightProfileDialog({
           <div className="dialog-field">
             <label>{t("highlighting.rulesLabel")}</label>
             <div className="highlight-rules-list">
-              {rules.map((rule, idx) => (
-                <div key={idx} className="highlight-rule-row">
-                  <input
-                    type="text"
-                    className="highlight-rule-pattern"
-                    value={rule.pattern}
-                    placeholder={t("highlighting.patternLabel")}
-                    onChange={(e) => {
-                      updateRule(idx, "pattern", e.target.value);
-                    }}
-                  />
-                  <input
-                    type="color"
-                    className="highlight-rule-color"
-                    value={rule.color}
-                    title={t("highlighting.colorLabel")}
-                    onChange={(e) => {
-                      updateRule(idx, "color", e.target.value);
-                    }}
-                  />
-                  <label
-                    className="highlight-rule-checkbox"
-                    title={t("highlighting.caseSensitiveLabel")}
-                  >
-                    <input
-                      type="checkbox"
-                      checked={rule.case_sensitive}
-                      onChange={(e) => {
-                        updateRule(idx, "case_sensitive", e.target.checked);
-                      }}
-                    />
-                    Aa
-                  </label>
-                  <label className="highlight-rule-checkbox" title={t("highlighting.boldLabel")}>
-                    <input
-                      type="checkbox"
-                      checked={rule.bold}
-                      onChange={(e) => {
-                        updateRule(idx, "bold", e.target.checked);
-                      }}
-                    />
-                    <strong>B</strong>
-                  </label>
-                  <button
-                    type="button"
-                    className="highlight-rule-remove"
-                    title={t("common.delete")}
-                    onClick={() => {
-                      removeRule(idx);
-                    }}
-                  >
-                    &times;
-                  </button>
-                </div>
-              ))}
+              {rules.map((rule, idx) => {
+                const problem = problemOf(rule);
+                return (
+                  <React.Fragment key={idx}>
+                    <div className="highlight-rule-row">
+                      <input
+                        type="text"
+                        className="highlight-rule-pattern"
+                        value={rule.pattern}
+                        placeholder={t("highlighting.patternLabel")}
+                        aria-invalid={problem !== null}
+                        aria-describedby={
+                          problem !== null ? `hp-problem-${String(idx)}` : undefined
+                        }
+                        onChange={(e) => {
+                          updateRule(idx, "pattern", e.target.value);
+                        }}
+                      />
+                      <input
+                        type="color"
+                        className="highlight-rule-color"
+                        value={rule.color}
+                        title={t("highlighting.colorLabel")}
+                        onChange={(e) => {
+                          updateRule(idx, "color", e.target.value);
+                        }}
+                      />
+                      <label
+                        className="highlight-rule-checkbox"
+                        title={t("highlighting.caseSensitiveLabel")}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={rule.case_sensitive}
+                          onChange={(e) => {
+                            updateRule(idx, "case_sensitive", e.target.checked);
+                          }}
+                        />
+                        Aa
+                      </label>
+                      <label
+                        className="highlight-rule-checkbox"
+                        title={t("highlighting.boldLabel")}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={rule.bold}
+                          onChange={(e) => {
+                            updateRule(idx, "bold", e.target.checked);
+                          }}
+                        />
+                        <strong>B</strong>
+                      </label>
+                      <button
+                        type="button"
+                        className="highlight-rule-remove"
+                        title={t("common.delete")}
+                        onClick={() => {
+                          removeRule(idx);
+                        }}
+                      >
+                        &times;
+                      </button>
+                    </div>
+                    {problem !== null && (
+                      <div id={`hp-problem-${String(idx)}`} className="highlight-rule-problem">
+                        {problem}
+                      </div>
+                    )}
+                  </React.Fragment>
+                );
+              })}
             </div>
             <button type="button" className="dialog-btn dialog-btn-primary" onClick={addRule}>
               {t("highlighting.addRule")}

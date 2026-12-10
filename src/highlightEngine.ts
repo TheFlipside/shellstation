@@ -1,10 +1,39 @@
 import type { HighlightRule } from "./stores/highlightStore";
 
+/**
+ * Applies a highlight profile's rules to terminal output.
+ *
+ * The rules run in the JavaScript engine's regular expressions, which
+ * backtrack: what a pattern costs depends on the text, and some never finish
+ * in practice on 40 characters. No look at a pattern tells which, short of
+ * refusing patterns people use. So this runs in a worker
+ * (`highlight.worker.ts`), and the window stops the worker at a rule that
+ * takes too long (`highlightedOutput.ts`). Do not call `process` in the
+ * window.
+ */
+
 interface CompiledRule {
   regex: RegExp;
   open: string;
   close: string;
 }
+
+/**
+ * How long the rules of a profile may take together on one text. Once it is
+ * over, the rules that are left are not applied to that text. One rule that
+ * takes long by itself is the window's to stop.
+ */
+const TEXT_LIMIT_MS = 2_000;
+
+/**
+ * How much longer the colour codes may make a text: each match adds about 30
+ * characters, and a later rule goes over what an earlier one added, so a few
+ * rules that match every character would otherwise multiply a text until
+ * memory runs out. A rule that would go past it is left out for that text.
+ * The profiles in `tools/highlight_profiles` make output up to 6 times as long.
+ */
+const GROWTH_PER_CHAR = 16;
+const GROWTH_FREE = 4_096;
 
 function hexToRgb(hex: string): string | null {
   if (!/^#[0-9a-fA-F]{6}$/.test(hex)) return null;
@@ -14,92 +43,67 @@ function hexToRgb(hex: string): string | null {
   return `${String(r)};${String(g)};${String(b)}`;
 }
 
-const MAX_PATTERN_LEN = 1024;
-
-// Outer-quantifier alternative used in both ReDoS checks below. Note that
-// `{n}` (exact count) is intentionally NOT included — a fixed repetition
-// count doesn't create the inter-iteration backtracking ambiguity that
-// makes `+`, `*`, `{n,}`, and `{n,m}` dangerous. The trailing comma in
-// `\{\d*,\d*\}` requires a comma somewhere, excluding `{n}`.
-const OUTER_QUANT = String.raw`(?:[+*]|\{\d*,\d*\})`;
-
-// Catastrophic-backtracking shape #1 — group whose content is a single
-// quantified atom (a single char, an escape like `\d`/`\w`, or a single
-// character class), itself followed by an outer quantifier.
-// Examples caught:   (a+)+   (.+)*   (\d+)+   ([abc]+)+   (\w*)+
-// Examples allowed:  (?:/\d+)*    (?:\w+,)+    (abc)+
-// A literal character inside the group anchors each outer iteration and
-// breaks the chain that lets inner and outer quantifiers compete.
-// eslint-disable-next-line security/detect-non-literal-regexp -- args are compile-time string literals concatenated at module load
-const NESTED_QUANTIFIER_RE = new RegExp(
-  String.raw`\((?:\?:)?(?:\\.|\[[^\]]*\]|[^\s()|[\\])` + OUTER_QUANT + String.raw`\)` + OUTER_QUANT,
-);
-
-// Catastrophic-backtracking shape #2 — group whose content is two or more
-// character-class atoms (no literal anchors) followed by an outer
-// quantifier. Examples caught: `(\d+\w+)+`, `(\w+\s+)*`, `(\d*\w*)+`.
-// A literal character anywhere in the content breaks the chain (e.g.
-// `(?:/\d+)*` has `/`, `(a+b+)+` has `a` and `b`) — those groups stay
-// allowed. Trade-off: also flags `(?:\d\w)+`-style patterns with no inner
-// quantifier; rare enough in practice to accept as a false positive.
-// eslint-disable-next-line security/detect-non-literal-regexp -- args are compile-time string literals concatenated at module load
-const CLASS_ONLY_QUANTIFIER_RE = new RegExp(
-  String.raw`\((?:\?:)?(?:(?:\\[wdsWDS]|\.|\[[^\]]*\])` +
-    OUTER_QUANT +
-    String.raw`?){2,}\)` +
-    OUTER_QUANT,
-);
-
-const ALTERNATION_QUANTIFIER_RE = /\([^)]*\|[^)]*\)[+*]/;
-
-function isSafePattern(pattern: string): boolean {
-  if (pattern.length > MAX_PATTERN_LEN) return false;
-  if (NESTED_QUANTIFIER_RE.test(pattern)) return false;
-  if (CLASS_ONLY_QUANTIFIER_RE.test(pattern)) return false;
-  if (ALTERNATION_QUANTIFIER_RE.test(pattern)) return false;
-  return true;
-}
-
-function compileRule(rule: HighlightRule): CompiledRule | null {
+function compilePattern(pattern: string, caseSensitive: boolean): RegExp | null {
   try {
-    const rgb = hexToRgb(rule.color);
-    if (rgb === null) return null;
-    if (!isSafePattern(rule.pattern)) return null;
-    const flags = `gm${rule.case_sensitive ? "" : "i"}`;
-    // eslint-disable-next-line security/detect-non-literal-regexp -- validated by isSafePattern()
-    const regex = new RegExp(rule.pattern, flags);
-    const boldPrefix = rule.bold ? "1;" : "";
-    const boldSuffix = rule.bold ? "22;" : "";
-    return {
-      regex,
-      open: `\x1b[${boldPrefix}38;2;${rgb}m`,
-      close: `\x1b[${boldSuffix}39m`,
-    };
+    // eslint-disable-next-line security/detect-non-literal-regexp -- the user's own pattern, which is only run in a worker that the window stops when it takes too long
+    return new RegExp(pattern, caseSensitive ? "gm" : "gim");
   } catch {
     return null;
   }
 }
 
+/** Whether `pattern` is a regular expression. Reads it and runs nothing. */
+export function isValidPattern(pattern: string): boolean {
+  return compilePattern(pattern, true) !== null;
+}
+
+function compileRule(rule: HighlightRule): CompiledRule | null {
+  const rgb = hexToRgb(rule.color);
+  const regex = compilePattern(rule.pattern, rule.case_sensitive);
+  if (rgb === null || regex === null) return null;
+  const boldPrefix = rule.bold ? "1;" : "";
+  const boldSuffix = rule.bold ? "22;" : "";
+  return {
+    regex,
+    open: `\x1b[${boldPrefix}38;2;${rgb}m`,
+    close: `\x1b[${boldSuffix}39m`,
+  };
+}
+
 export class HighlightEngine {
-  private rules: CompiledRule[];
+  /** By the rule's place in the profile; null for one that cannot be applied. */
+  private readonly rules: (CompiledRule | null)[];
 
   constructor(rules: HighlightRule[]) {
-    this.rules = rules.map(compileRule).filter((r): r is CompiledRule => r !== null);
+    this.rules = rules.map(compileRule);
   }
 
-  process(text: string): string {
-    if (this.rules.length === 0) return text;
+  /**
+   * `text` with the colour codes of every rule, in their order. `onRule` is
+   * told of each rule right before it runs, by its place in the profile, so
+   * that whoever waits for this knows which one it waits for.
+   */
+  process(text: string, onRule?: (index: number) => void): string {
+    const start = performance.now();
+    const longest = text.length * (1 + GROWTH_PER_CHAR) + GROWTH_FREE;
     let result = text;
-    for (const rule of this.rules) {
+    for (const [index, rule] of this.rules.entries()) {
+      if (rule === null) continue;
+      if (performance.now() - start > TEXT_LIMIT_MS) break;
+      onRule?.(index);
+      const added = rule.open.length + rule.close.length;
+      let length = result.length;
       try {
-        rule.regex.lastIndex = 0;
-        result = result.replace(rule.regex, (m) => `${rule.open}${m}${rule.close}`);
+        result = result.replace(rule.regex, (match) => {
+          // Nothing to colour, as where `x*` matches between two characters.
+          if (match === "") return match;
+          length += added;
+          if (length > longest) throw new RangeError("too many matches");
+          return `${rule.open}${match}${rule.close}`;
+        });
       } catch {
-        // Catches synchronously-thrown errors only. Catastrophic
-        // backtracking in V8 does NOT throw — it hangs the thread. The
-        // real defense against ReDoS is `isSafePattern` at compile time;
-        // this catch only handles rare runtime exceptions (e.g. an engine
-        // stack-overflow on extremely deep input).
+        // The rule is left out for this text: it adds too much (above), or
+        // the engine gave up on it, as on a pattern too large to compile.
       }
     }
     return result;
