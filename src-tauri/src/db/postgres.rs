@@ -828,6 +828,13 @@ const LOCK_SESSIONS_OF: &str = "SELECT id FROM sessions \
      WHERE folder_id = ANY($1::text[]) AND owner = current_user \
      ORDER BY id FOR NO KEY UPDATE";
 
+/// Lock the role's own session `$1` and its own sessions in the folder
+/// `$2`, which the session is to go to, by ID as [`lock_own_sessions`]
+/// does.
+const LOCK_FOR_SESSION_MOVE: &str = "SELECT id FROM sessions \
+     WHERE (id = $1 OR folder_id = $2) AND owner = current_user \
+     ORDER BY id FOR NO KEY UPDATE";
+
 /// As [`NUMBER_OWN_FOLDERS`], for several places at once: the number `$3`
 /// for the folder `$1` in `$2`.
 const NUMBER_FOLDERS_OF: &str = "UPDATE folders SET sort_order = o.n \
@@ -1602,27 +1609,22 @@ impl DatabaseProvider for PostgresProvider {
             return Err("You can only move items into your own folders".to_string());
         }
 
-        if sqlx::query(
-            "SELECT 1 FROM sessions WHERE id = $1 AND owner = current_user FOR NO KEY UPDATE",
-        )
-        .bind(&id_str)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(|e| format!("Failed to check session ownership: {e}"))?
-        .is_none()
-        {
+        // The session and the user's own sessions in the target folder, the
+        // latter to prevent sort_order races; see `create_folder` for why
+        // only those. In one statement and by ID, the order in which a sort,
+        // a reorder and the creation of a session lock sessions as well: two
+        // moves that cross, each of a session into the folder the other one
+        // comes from, lock the same two sessions, and would otherwise each
+        // hold the one that the other waits for.
+        let locked: Vec<String> = sqlx::query_scalar(LOCK_FOR_SESSION_MOVE)
+            .bind(&id_str)
+            .bind(&folder_str)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(|e| format!("Failed to lock sessions: {e}"))?;
+        if !locked.contains(&id_str) {
             return Err("You can only move sessions you own".to_string());
         }
-
-        // Lock the user's own sibling sessions in the target folder to
-        // prevent sort_order races; see `create_folder` for why only those.
-        sqlx::query(
-            "SELECT id FROM sessions WHERE folder_id = $1 AND owner = current_user ORDER BY id FOR NO KEY UPDATE",
-        )
-        .bind(&folder_str)
-        .fetch_all(&mut *tx)
-        .await
-        .map_err(|e| format!("Failed to lock sibling sessions: {e}"))?;
 
         let sort_order: i32 = sqlx::query_scalar(concat!(
             "SELECT ",

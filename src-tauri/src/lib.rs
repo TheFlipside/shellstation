@@ -3278,6 +3278,156 @@ mod tests {
         with_rls_test_database(check_folder_walks_end_on_a_loop).await;
     }
 
+    /// Two session moves of the same moment against a real server, as one
+    /// role from two clients, each into the folder the other one comes
+    /// from: both go through, and neither waits for a lock that the other
+    /// keeps. Same server as for `shared_rows_keep_their_owner`; run with
+    /// `--ignored session_moves_that_cross`.
+    #[tokio::test]
+    #[ignore = "needs a throwaway PostgreSQL server in SHELLSTATION_TEST_PG_URL"]
+    async fn session_moves_that_cross_both_go_through() {
+        with_rls_test_database(check_session_moves_that_cross_both_go_through).await;
+    }
+
+    async fn check_session_moves_that_cross_both_go_through(
+        opts: sqlx::postgres::PgConnectOptions,
+        admin: String,
+        alice: String,
+        bob: String,
+    ) {
+        use db::DatabaseProvider;
+
+        let server = PgPoolOptions::new()
+            .max_connections(1)
+            .connect_with(opts.clone())
+            .await
+            .unwrap();
+        prepare_rls_test_database(&server, &admin, &alice, &bob).await;
+        pg_exec(&server, "RESET ROLE").await.unwrap();
+
+        // Two folders of alice's with two sessions each. The ones that stay
+        // have the lower IDs, so a move comes to them first.
+        let id = |n: u128| uuid::Uuid::from_u128(n);
+        let (left, right) = (id(1), id(2));
+        let (stays_left, stays_right) = (id(11), id(12));
+        let (from_left, from_right) = (id(21), id(22));
+        pg_exec(
+            &server,
+            &format!(
+                "INSERT INTO folders (id, name, sort_order, owner) VALUES \
+                 ('{left}', 'left', 0, '{alice}'), ('{right}', 'right', 1, '{alice}')"
+            ),
+        )
+        .await
+        .unwrap();
+        for (session, folder, number) in [
+            (stays_left, left, 0),
+            (from_left, left, 1),
+            (stays_right, right, 0),
+            (from_right, right, 1),
+        ] {
+            pg_exec(
+                &server,
+                &format!(
+                    "INSERT INTO sessions (id, folder_id, name, hostname, username, sort_order, owner) \
+                     VALUES ('{session}', '{folder}', 'session', 'h.example', '', {number}, '{alice}')"
+                ),
+            )
+            .await
+            .unwrap();
+        }
+
+        // A third client holds the two that stay until both moves wait for
+        // one of them, so each has taken by then what it takes before. The
+        // lock it lets go of then leaves the two to each other.
+        let (first_pool, _) = app_connection_as(&opts, &alice).await;
+        let (second_pool, _) = app_connection_as(&opts, &alice).await;
+        let (first, second) = (
+            PostgresProvider::new(first_pool.clone()),
+            PostgresProvider::new(second_pool.clone()),
+        );
+        let holder = PgPoolOptions::new()
+            .max_connections(1)
+            .connect_with(opts.clone())
+            .await
+            .unwrap();
+        let mut held = holder.begin().await.unwrap();
+        sqlx::query("SELECT 1 FROM sessions WHERE id = $1 OR id = $2 FOR NO KEY UPDATE")
+            .bind(stays_left.to_string())
+            .bind(stays_right.to_string())
+            .execute(&mut *held)
+            .await
+            .unwrap();
+        let release = async {
+            let mut waiting = 0;
+            for _ in 0..300 {
+                waiting = pg_count(
+                    &server,
+                    "SELECT count(*) FROM pg_stat_activity \
+                     WHERE datname = current_database() AND wait_event_type = 'Lock'",
+                )
+                .await;
+                if waiting == 2 {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            held.rollback().await.unwrap();
+            waiting
+        };
+        let (moved_right, moved_left, waited) = tokio::join!(
+            first.move_session(from_left, right),
+            second.move_session(from_right, left),
+            release
+        );
+        assert_eq!(waited, 2, "the two moves did not meet");
+        assert_eq!((moved_right, moved_left), (Ok(()), Ok(())));
+
+        // Each is in the other folder, after the one that stayed.
+        let rows: Vec<(String, String, i32)> =
+            sqlx::query_as("SELECT id, folder_id, sort_order FROM sessions ORDER BY id")
+                .fetch_all(&server)
+                .await
+                .unwrap();
+        let places: Vec<_> = rows
+            .iter()
+            .map(|(session, folder, _)| (session.clone(), folder.clone()))
+            .collect();
+        let expected = [
+            (stays_left, left),
+            (stays_right, right),
+            (from_left, right),
+            (from_right, left),
+        ]
+        .map(|(session, folder)| (session.to_string(), folder.to_string()));
+        assert_eq!(places, expected);
+        assert!(rows[2].2 > rows[1].2 && rows[3].2 > rows[0].2, "{rows:?}");
+
+        // What is refused is as before: a session that is not the role's
+        // own, and a folder that is not.
+        let (bob_pool, _) = app_connection_as(&opts, &bob).await;
+        let bobs = PostgresProvider::new(bob_pool);
+        assert!(bobs.move_session(from_left, left).await.is_err());
+        pg_exec(
+            &server,
+            &format!(
+                "INSERT INTO folders (id, name, owner, visibility) \
+                 VALUES ('{}', 'his', '{bob}', 'shared')",
+                id(3)
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            first.move_session(from_left, id(3)).await,
+            Err("You can only move items into your own folders".to_string())
+        );
+        assert_eq!(
+            bobs.move_session(from_left, id(3)).await,
+            Err("You can only move sessions you own".to_string())
+        );
+    }
+
     /// Every statement the app has for a `PostgreSQL` database, against a
     /// real server with other operators and functions in `public`
     /// ([`set_operator_traps`]): each runs the built-in ones. A statement
