@@ -2,6 +2,7 @@ use sqlx::Row;
 use tauri::State;
 
 use crate::config::ConfigState;
+use crate::db::postgres::lock_own_sessions_below;
 use crate::db::PgPoolState;
 
 fn require_pg_pool(pg: &PgPoolState) -> Result<&sqlx::PgPool, String> {
@@ -155,48 +156,44 @@ pub(crate) async fn bulk_set_user_login_sequences(
     user_ident: &str,
     login_sequence_id: Option<&str>,
 ) -> Result<u32, String> {
-    if let Some(seq_id) = login_sequence_id {
-        let result = sqlx::query(
-            "WITH RECURSIVE subtree(id) AS ( \
-                 SELECT id FROM folders WHERE id = $3 AND owner = current_user \
-                 UNION \
-                 SELECT f.id FROM folders f JOIN subtree s ON f.parent_id = s.id \
-                     WHERE f.owner = current_user \
-             ) \
-             INSERT INTO session_login_sequences (session_id, owner, user_ident, login_sequence_id) \
+    // A new mapping takes a lock on its session, for the foreign key, and the
+    // deletion of a session takes its mappings along: the sessions are locked
+    // first, in the order in which everything else locks them.
+    let mut tx = pool
+        .begin()
+        .await
+        .map_err(|e| format!("Failed to begin transaction: {e}"))?;
+    let sessions = lock_own_sessions_below(&mut tx, folder_id, None).await?;
+    let written = if let Some(seq_id) = login_sequence_id {
+        sqlx::query(
+            "INSERT INTO session_login_sequences (session_id, owner, user_ident, login_sequence_id) \
              SELECT s.id, current_user, $1, $2 FROM sessions s \
-             WHERE s.folder_id IN (SELECT id FROM subtree) AND s.owner = current_user \
+             WHERE s.id = ANY($3::text[]) AND s.owner = current_user \
              ON CONFLICT (session_id, owner, user_ident) \
              DO UPDATE SET login_sequence_id = EXCLUDED.login_sequence_id",
         )
         .bind(user_ident)
         .bind(seq_id)
-        .bind(folder_id)
-        .execute(pool)
+        .bind(&sessions)
+        .execute(&mut *tx)
         .await
-        .map_err(|e| format!("Failed to bulk set session login sequences: {e}"))?;
-        Ok(result.rows_affected() as u32)
+        .map_err(|e| format!("Failed to bulk set session login sequences: {e}"))?
     } else {
-        let result = sqlx::query(
-            "WITH RECURSIVE subtree(id) AS ( \
-                 SELECT id FROM folders WHERE id = $2 AND owner = current_user \
-                 UNION \
-                 SELECT f.id FROM folders f JOIN subtree s ON f.parent_id = s.id \
-                     WHERE f.owner = current_user \
-             ) \
-             DELETE FROM session_login_sequences \
-             WHERE owner = current_user AND user_ident = $1 AND session_id IN ( \
-                 SELECT s.id FROM sessions s \
-                 WHERE s.folder_id IN (SELECT id FROM subtree) AND s.owner = current_user \
-             )",
+        sqlx::query(
+            "DELETE FROM session_login_sequences \
+             WHERE owner = current_user AND user_ident = $1 \
+                 AND session_id = ANY($2::text[])",
         )
         .bind(user_ident)
-        .bind(folder_id)
-        .execute(pool)
+        .bind(&sessions)
+        .execute(&mut *tx)
         .await
-        .map_err(|e| format!("Failed to bulk clear session login sequences: {e}"))?;
-        Ok(result.rows_affected() as u32)
-    }
+        .map_err(|e| format!("Failed to bulk clear session login sequences: {e}"))?
+    };
+    tx.commit()
+        .await
+        .map_err(|e| format!("Failed to commit: {e}"))?;
+    Ok(written.rows_affected() as u32)
 }
 
 pub(crate) async fn query_user_login_sequence(

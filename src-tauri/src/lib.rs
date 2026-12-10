@@ -3428,6 +3428,440 @@ mod tests {
         );
     }
 
+    /// Each change the app makes to several sessions at once against a real
+    /// server, with another one of the same sessions at the same moment from
+    /// another client of the role's: both go through. Same server as for
+    /// `shared_rows_keep_their_owner`; run with `--ignored bulk_changes`.
+    #[tokio::test]
+    #[ignore = "needs a throwaway PostgreSQL server in SHELLSTATION_TEST_PG_URL"]
+    async fn bulk_changes_lock_in_one_order() {
+        with_rls_test_database(check_bulk_changes_lock_in_one_order).await;
+    }
+
+    async fn check_bulk_changes_lock_in_one_order(
+        opts: sqlx::postgres::PgConnectOptions,
+        admin: String,
+        alice: String,
+        bob: String,
+    ) {
+        use commands::{
+            bulk_set_user_credentials, bulk_set_user_login_sequences, set_item_visibility,
+        };
+        use db::{BulkSessionEdit, DatabaseProvider};
+
+        let server = PgPoolOptions::new()
+            .max_connections(1)
+            .connect_with(opts.clone())
+            .await
+            .unwrap();
+        prepare_rls_test_database(&server, &admin, &alice, &bob).await;
+        pg_exec(&server, "RESET ROLE").await.unwrap();
+        let (first_pool, _) = app_connection_as(&opts, &alice).await;
+        let (second_pool, _) = app_connection_as(&opts, &alice).await;
+        let first = PostgresProvider::new(first_pool.clone());
+        let second = PostgresProvider::new(second_pool.clone());
+        let holder = PgPoolOptions::new()
+            .max_connections(1)
+            .connect_with(opts.clone())
+            .await
+            .unwrap();
+        // Waits until `number` of the database's connections wait for a lock.
+        let waiting = |number: i64| {
+            let server = &server;
+            async move {
+                for _ in 0..300 {
+                    let now = pg_count(
+                        server,
+                        "SELECT count(*) FROM pg_stat_activity \
+                         WHERE datname = current_database() AND wait_event_type = 'Lock'",
+                    )
+                    .await;
+                    if now == number {
+                        return true;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                false
+            }
+        };
+        let icon = || BulkSessionEdit {
+            icon: Some("server".to_string()),
+            ..BulkSessionEdit::default()
+        };
+
+        let mut failed = Vec::new();
+        for (round, change) in [
+            "credential profile",
+            "login sequence",
+            "bulk edit",
+            "bulk edit of the jump host",
+            "visibility",
+            "deletion of the folder",
+            "deletion of the jump host",
+            "creation through the jump host",
+            "own credential profile",
+            "own login sequence",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            // A folder of alice's with three sessions that go through a
+            // fourth in another. They are written from the highest ID to the
+            // lowest, so that a scan comes to them in that order.
+            let id = |n: u128| uuid::Uuid::from_u128((round as u128 + 1) * 100 + n);
+            let (folder, elsewhere, jump) = (id(1), id(2), id(3));
+            let (low, middle, high) = (id(11), id(12), id(13));
+            let mapping = format!(
+                "(session_id, owner, user_ident, IDS) VALUES \
+                 ('{middle}', '{alice}', 'alice', 'x'), ('{low}', '{alice}', 'alice', 'x')"
+            );
+            for sql in [
+                format!(
+                    "INSERT INTO folders (id, name, owner) \
+                     VALUES ('{folder}', 'folder', '{alice}'), ('{elsewhere}', 'elsewhere', '{alice}')"
+                ),
+                format!(
+                    "INSERT INTO sessions (id, folder_id, name, hostname, username, owner) \
+                     VALUES ('{jump}', '{elsewhere}', 'jump', 'h.example', '', '{alice}')"
+                ),
+                format!(
+                    "INSERT INTO sessions (id, folder_id, name, hostname, username, jump_host_id, owner) VALUES \
+                     ('{high}', '{folder}', 'a', 'h.example', '', '{jump}', '{alice}'), \
+                     ('{middle}', '{folder}', 'b', 'h.example', '', '{jump}', '{alice}'), \
+                     ('{low}', '{folder}', 'c', 'h.example', '', '{jump}', '{alice}')"
+                ),
+                format!(
+                    "INSERT INTO session_credentials {}",
+                    mapping.replace("IDS", "credential_profile_id")
+                ),
+                format!(
+                    "INSERT INTO session_login_sequences {}",
+                    mapping.replace("IDS", "login_sequence_id")
+                ),
+            ] {
+                pg_exec(&server, &sql).await.unwrap();
+            }
+
+            // A third client holds the session in the middle, or the mapping
+            // of one, until the first change and then the second wait, each
+            // with what it takes before that. It changes the session, so that
+            // the two go on with another version of it than they found.
+            let hold = match change {
+                "own credential profile" => {
+                    format!("UPDATE session_credentials SET credential_profile_id = 'y' WHERE session_id = '{low}'")
+                }
+                "own login sequence" => {
+                    format!("UPDATE session_login_sequences SET login_sequence_id = 'y' WHERE session_id = '{low}'")
+                }
+                _ => format!("UPDATE sessions SET port = 2222 WHERE id = '{middle}'"),
+            };
+            let mut held = holder.begin().await.unwrap();
+            sqlx::query(sqlx::AssertSqlSafe(hold.as_str()))
+                .execute(&mut *held)
+                .await
+                .unwrap();
+            let some_id = uuid::Uuid::new_v4();
+            let (folder_id, profile) = (folder.to_string(), some_id.to_string());
+            let changes = async {
+                let changed = |number: u32| assert_eq!(number, 3, "{change}");
+                match change {
+                    "credential profile" => first
+                        .bulk_set_session_credential_profile(folder, Some(some_id))
+                        .await
+                        .map(changed),
+                    "login sequence" => first
+                        .bulk_set_session_login_sequence(folder, Some(some_id))
+                        .await
+                        .map(changed),
+                    "bulk edit" => first.bulk_edit_sessions(folder, icon()).await.map(changed),
+                    "bulk edit of the jump host" => {
+                        let edit = BulkSessionEdit {
+                            jump_host_id: Some(Some(jump)),
+                            ..icon()
+                        };
+                        first.bulk_edit_sessions(folder, edit).await.map(changed)
+                    }
+                    "visibility" => {
+                        set_item_visibility(&first_pool, folder, "folder", "shared").await
+                    }
+                    "deletion of the folder" => first.delete_folder(folder).await,
+                    "deletion of the jump host" => first.delete_session(jump).await,
+                    "creation through the jump host" => first
+                        .create_session(db::models::NewSession {
+                            folder_id: folder,
+                            name: "new".to_string(),
+                            hostname: "h.example".to_string(),
+                            port: 22,
+                            protocol: "ssh".to_string(),
+                            username: String::new(),
+                            auth_method: "password".to_string(),
+                            jump_host_id: Some(jump),
+                            tags: "[]".to_string(),
+                            icon: String::new(),
+                            highlight_profile_id: None,
+                            credential_profile_id: None,
+                            legacy_algorithms: false,
+                            login_sequence_id: None,
+                        })
+                        .await
+                        .map(|_| ()),
+                    "own credential profile" => {
+                        bulk_set_user_credentials(&first_pool, &folder_id, "alice", Some(&profile))
+                            .await
+                            .map(changed)
+                    }
+                    _ => bulk_set_user_login_sequences(
+                        &first_pool,
+                        &folder_id,
+                        "alice",
+                        Some(&profile),
+                    )
+                    .await
+                    .map(changed),
+                }
+            };
+            let others = async {
+                let alone = waiting(1).await;
+                let meets = async {
+                    match change {
+                        "creation through the jump host" | "bulk edit of the jump host" => {
+                            second.delete_session(jump).await
+                        }
+                        "own credential profile" | "own login sequence" => {
+                            second.delete_folder(folder).await
+                        }
+                        _ => second
+                            .sort_sessions_alphabetically(folder)
+                            .await
+                            .map(|_| ()),
+                    }
+                };
+                let (met, both) = tokio::join!(meets, async {
+                    let both = waiting(2).await;
+                    held.commit().await.unwrap();
+                    both
+                });
+                assert!(alone && both, "{change}: the two did not meet");
+                met
+            };
+            let (changed, met) = tokio::join!(changes, others);
+            if let Err(e) = changed {
+                failed.push(format!("{change}: {e}"));
+            }
+            if let Err(e) = met {
+                failed.push(format!("the other one, {change}: {e}"));
+            }
+
+            // Each did what it does by itself.
+            let count = |what: &'static str| {
+                let sql = format!(
+                    "SELECT count(*) FROM sessions WHERE folder_id = '{folder}' AND {what}"
+                );
+                let server = &server;
+                async move { pg_count(server, &sql).await }
+            };
+            let (what, number) = match change {
+                "credential profile" => ("credential_profile_id IS NOT NULL", 3),
+                "login sequence" => ("login_sequence_id IS NOT NULL", 3),
+                "bulk edit" => ("icon = 'server'", 3),
+                "bulk edit of the jump host" => ("icon = 'server' AND jump_host_id IS NULL", 3),
+                "visibility" => ("visibility = 'shared'", 3),
+                "deletion of the jump host" => ("jump_host_id IS NULL", 3),
+                "creation through the jump host" => ("jump_host_id IS NULL", 4),
+                _ => ("true", 0),
+            };
+            if failed.is_empty() {
+                assert_eq!(count(what).await, number, "{change}");
+                if matches!(change, "bulk edit" | "visibility") {
+                    assert_eq!(count("port = 2222").await, 1, "{change}");
+                }
+            }
+        }
+        assert!(failed.is_empty(), "{failed:#?}");
+
+        // A session that is moved out of the folder while a bulk edit waits
+        // for it is left alone, and not counted.
+        let id = uuid::Uuid::from_u128;
+        let (folder, elsewhere, gone) = (id(5001), id(5002), id(5012));
+        pg_exec(
+            &server,
+            &format!(
+                "INSERT INTO folders (id, name, owner) \
+                 VALUES ('{folder}', 'folder', '{alice}'), ('{elsewhere}', 'elsewhere', '{alice}')"
+            ),
+        )
+        .await
+        .unwrap();
+        for session in [id(5011), gone, id(5013)] {
+            pg_exec(
+                &server,
+                &format!(
+                    "INSERT INTO sessions (id, folder_id, name, hostname, username, owner) \
+                     VALUES ('{session}', '{folder}', 'a', 'h.example', '', '{alice}')"
+                ),
+            )
+            .await
+            .unwrap();
+        }
+        let mut held = holder.begin().await.unwrap();
+        sqlx::query("UPDATE sessions SET folder_id = $1 WHERE id = $2")
+            .bind(elsewhere.to_string())
+            .bind(gone.to_string())
+            .execute(&mut *held)
+            .await
+            .unwrap();
+        let (edited, met) = tokio::join!(first.bulk_edit_sessions(folder, icon()), async {
+            let met = waiting(1).await;
+            held.commit().await.unwrap();
+            met
+        });
+        assert!(met);
+        assert_eq!(edited, Ok(2));
+        assert_eq!(
+            pg_count(
+                &server,
+                &format!("SELECT count(*) FROM sessions WHERE id = '{gone}' AND icon = 'server'")
+            )
+            .await,
+            0
+        );
+
+        // A bulk edit whose jump host is refused at the second statement
+        // leaves nothing of the first. The trigger refuses it here, at a
+        // column the first does not write.
+        pg_exec(
+            &server,
+            "CREATE FUNCTION public.no_jump() RETURNS trigger LANGUAGE plpgsql \
+             AS $$ BEGIN RAISE EXCEPTION 'no jump host today'; END $$",
+        )
+        .await
+        .unwrap();
+        pg_exec(
+            &server,
+            "CREATE TRIGGER no_jump BEFORE UPDATE OF jump_host_id ON sessions \
+             FOR EACH ROW EXECUTE FUNCTION public.no_jump()",
+        )
+        .await
+        .unwrap();
+        let edit = BulkSessionEdit {
+            jump_host_id: Some(None),
+            icon: Some("router".to_string()),
+            ..BulkSessionEdit::default()
+        };
+        let refused = first.bulk_edit_sessions(folder, edit).await.unwrap_err();
+        assert!(refused.contains("no jump host today"), "{refused}");
+        assert_eq!(
+            pg_count(
+                &server,
+                "SELECT count(*) FROM sessions WHERE icon = 'router'"
+            )
+            .await,
+            0
+        );
+        pg_exec(&server, "DROP TRIGGER no_jump ON sessions")
+            .await
+            .unwrap();
+
+        // A folder move locks the folder it moves and then the one it goes
+        // to: here `inner` and then `outer`, which is above it and which a
+        // change of `outer` locks first. The server ends the one that looks
+        // for a deadlock first, the change, and it is tried again.
+        for (pool, looks_after) in [(&first_pool, "1s"), (&second_pool, "8s")] {
+            for sql in [
+                "RESET ROLE".to_string(),
+                "SET lock_timeout = '10s'".to_string(),
+                format!("SET deadlock_timeout = '{looks_after}'"),
+                format!("SET ROLE {alice}"),
+            ] {
+                pg_exec(pool, &sql).await.unwrap();
+            }
+        }
+        let (outer, inner) = (id(6001), id(6002));
+        pg_exec(
+            &server,
+            &format!(
+                "INSERT INTO folders (id, name, parent_id, owner) \
+                 VALUES ('{outer}', 'outer', NULL, '{alice}'), ('{inner}', 'inner', '{outer}', '{alice}')"
+            ),
+        )
+        .await
+        .unwrap();
+        let lock = "SELECT 1 FROM folders WHERE id = $1 FOR NO KEY UPDATE";
+        for deletes in [false, true] {
+            let mut tx = second_pool.begin().await.unwrap();
+            sqlx::query(lock)
+                .bind(inner.to_string())
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            let (changed, met) = tokio::join!(
+                async {
+                    if deletes {
+                        first.delete_folder(outer).await
+                    } else {
+                        set_item_visibility(&first_pool, outer, "folder", "shared").await
+                    }
+                },
+                async {
+                    let met = waiting(1).await;
+                    sqlx::query(lock)
+                        .bind(outer.to_string())
+                        .execute(&mut *tx)
+                        .await
+                        .unwrap();
+                    tx.commit().await.unwrap();
+                    met
+                }
+            );
+            assert!(met);
+            assert_eq!(changed, Ok(()), "deletes: {deletes}");
+            assert_eq!(
+                pg_count(
+                    &server,
+                    &format!(
+                        "SELECT count(*) FROM folders \
+                         WHERE id IN ('{outer}', '{inner}') AND visibility = 'shared'"
+                    )
+                )
+                .await,
+                if deletes { 0 } else { 2 }
+            );
+        }
+
+        // What is not the role's own is refused as before, and nothing below
+        // it is changed.
+        let (of_bob, of_alice) = (id(7001), id(7002));
+        pg_exec(
+            &server,
+            &format!(
+                "INSERT INTO folders (id, name, parent_id, owner, visibility) \
+                 VALUES ('{of_bob}', 'his', NULL, '{bob}', 'shared'), \
+                        ('{of_alice}', 'hers', '{of_bob}', '{alice}', 'personal')"
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            set_item_visibility(&first_pool, of_bob, "folder", "shared").await,
+            Err(db::postgres::NOT_FOUND_OR_NOT_OWNER.to_string())
+        );
+        assert_eq!(
+            first.delete_folder(of_bob).await,
+            Err(format!("Folder {of_bob} not found"))
+        );
+        assert_eq!(
+            pg_count(
+                &server,
+                &format!(
+                    "SELECT count(*) FROM folders WHERE id = '{of_bob}' \
+                     OR id = '{of_alice}' AND visibility = 'personal'"
+                )
+            )
+            .await,
+            2
+        );
+    }
+
     /// Every statement the app has for a `PostgreSQL` database, against a
     /// real server with other operators and functions in `public`
     /// ([`set_operator_traps`]): each runs the built-in ones. A statement

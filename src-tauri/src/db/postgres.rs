@@ -206,10 +206,9 @@ pub(crate) const NOT_OWN_JUMP_HOST: &str = "A jump host has to be one of your ow
 /// refused one that is not the user's own even if a session among them has
 /// it already, where the trigger would let that one row through.
 ///
-/// Only creating a session has a transaction for this to be part of. In the
-/// other two the statement that writes comes after it, by itself: a row's
-/// owner does not change in between (`shellstation_keep_owner`), and a jump
-/// host deleted in between fails the write at the foreign key.
+/// The statement that writes comes after it: a row's owner does not change
+/// in between (`shellstation_keep_owner`), and a jump host deleted in between
+/// fails the write at the foreign key.
 async fn check_own_jump_host<'e, E>(
     executor: E,
     jump_host: Uuid,
@@ -682,6 +681,10 @@ fn parse_ids(ids: &[String]) -> Vec<Uuid> {
         .collect()
 }
 
+/// The answer to a change of something that the role does not see or that is
+/// not its own.
+pub(crate) const NOT_FOUND_OR_NOT_OWNER: &str = "Item not found or you are not the owner";
+
 /// Lock the role's own sessions in `folder`, so that two reorders or sorts
 /// of it do not interleave. Only the role's own: those are the rows it
 /// writes, and waiting for a lock on another user's would let whoever holds
@@ -829,11 +832,72 @@ const LOCK_SESSIONS_OF: &str = "SELECT id FROM sessions \
      ORDER BY id FOR NO KEY UPDATE";
 
 /// Lock the role's own session `$1` and its own sessions in the folder
-/// `$2`, which the session is to go to, by ID as [`lock_own_sessions`]
-/// does.
-const LOCK_FOR_SESSION_MOVE: &str = "SELECT id FROM sessions \
+/// `$2`, by ID as [`lock_own_sessions`] does: a session that is to go to
+/// the folder, or the jump host of a new one there.
+const LOCK_SESSION_AND_FOLDER: &str = "SELECT id FROM sessions \
      WHERE (id = $1 OR folder_id = $2) AND owner = current_user \
      ORDER BY id FOR NO KEY UPDATE";
+
+/// Lock what the deletion of the session `$1` changes, as far as it is the
+/// role's own: the session, and those that name it as their jump host, which
+/// the foreign key takes from them. By ID as [`lock_own_sessions`] does.
+const LOCK_FOR_SESSION_DELETION: &str = "SELECT id FROM sessions \
+     WHERE (id = $1 OR jump_host_id = $1) AND owner = current_user \
+     ORDER BY id FOR NO KEY UPDATE";
+
+/// As [`LOCK_FOR_SESSION_DELETION`], for the sessions in the folders `$1`,
+/// which are deleted with them.
+const LOCK_FOR_FOLDER_DELETION: &str = "SELECT id FROM sessions \
+     WHERE (folder_id = ANY($1::text[]) \
+            OR jump_host_id IN (SELECT s.id FROM sessions s \
+                                WHERE s.folder_id = ANY($1::text[]))) \
+         AND owner = current_user \
+     ORDER BY id FOR NO KEY UPDATE";
+
+/// Lock the role's own sessions in the folder `$1` and in the role's own
+/// folders below it, and its own session `$2`, if any, by ID as
+/// [`lock_own_sessions`] does. `below` is whether a session is in one of the
+/// folders.
+///
+/// The walk down the folders is a `UNION`, not a `UNION ALL`: a folder it
+/// has been through is not gone through again, so it ends on folders that
+/// name each other as their parent.
+const LOCK_SESSIONS_BELOW: &str = "WITH RECURSIVE subtree(id) AS ( \
+         SELECT id FROM folders WHERE id = $1 AND owner = current_user \
+         UNION \
+         SELECT f.id FROM folders f JOIN subtree s ON f.parent_id = s.id \
+             WHERE f.owner = current_user \
+     ) \
+     SELECT id, folder_id IN (SELECT t.id FROM subtree t) AS below FROM sessions \
+     WHERE (folder_id IN (SELECT t.id FROM subtree t) OR id = $2) \
+         AND owner = current_user \
+     ORDER BY id FOR NO KEY UPDATE OF sessions";
+
+/// Lock the role's own sessions in `folder` and in its own folders below it,
+/// and return their IDs, for a transaction that changes all of them or what
+/// refers to them. `jump_host`, the session of the role's own that they are
+/// to get as their jump host, is locked with them: the foreign key takes a
+/// lock on it as well, and its deletion locks the sessions that name it.
+///
+/// An `UPDATE` by itself locks the sessions in the order in which the server
+/// comes to them, so that it and a sort, or anything else that locks them by
+/// ID, could each hold one that the other waits for.
+pub(crate) async fn lock_own_sessions_below(
+    conn: &mut sqlx::PgConnection,
+    folder: &str,
+    jump_host: Option<&str>,
+) -> DbResult<Vec<String>> {
+    let locked: Vec<(String, bool)> = sqlx::query_as(LOCK_SESSIONS_BELOW)
+        .bind(folder)
+        .bind(jump_host)
+        .fetch_all(conn)
+        .await
+        .map_err(|e| format!("Failed to lock sessions: {e}"))?;
+    Ok(locked
+        .into_iter()
+        .filter_map(|(id, below)| below.then_some(id))
+        .collect())
+}
 
 /// As [`NUMBER_OWN_FOLDERS`], for several places at once: the number `$3`
 /// for the folder `$1` in `$2`.
@@ -922,8 +986,9 @@ impl SortedRows {
     }
 }
 
-/// How often a folder move or a sort by name is tried that meets another
-/// change of the same moment (see [`try_move_folder`], [`try_sort_by_name`]).
+/// How often a change of folders is tried that meets another change of the
+/// same moment (see [`try_move_folder`], [`try_sort_by_name`],
+/// [`try_delete_folder`], [`try_set_folder_visibility`]).
 const ATTEMPTS: u32 = 3;
 
 /// The answer to a folder move that met other changes at every attempt. The
@@ -937,7 +1002,12 @@ pub(crate) const MOVE_GIVEN_UP: &str =
 pub(crate) const SORT_GIVEN_UP: &str =
     "The folders changed at the same moment as this sort. Please try again.";
 
-/// Why a folder move or a sort by name did not happen.
+/// The answer to a deletion of a folder, or a change of its visibility, that
+/// met other changes at every attempt, as [`MOVE_GIVEN_UP`].
+pub(crate) const CHANGE_GIVEN_UP: &str =
+    "The folders changed at the same moment as this change. Please try again.";
+
+/// Why a change of folders that is tried again, as a move, did not happen.
 enum TryFailure {
     /// It could not be serialized with a transaction of the same moment, as
     /// another move of the role's that it could have made a ring with, or
@@ -953,7 +1023,7 @@ impl From<String> for TryFailure {
     }
 }
 
-/// What a statement of a folder move or a sort failed with, under `what`.
+/// What a statement of such a change failed with, under `what`.
 fn try_failed(what: &'static str) -> impl Fn(sqlx::Error) -> TryFailure {
     move |e| {
         // A serialization failure, or a deadlock, which the server ends one
@@ -1124,6 +1194,131 @@ async fn try_move_folder(
     Ok(())
 }
 
+/// Lock the role's own folders in `start` (`None`: the top level), with
+/// `deep` all of them below it, and `start` itself before them, in the order
+/// of [`LOCK_FOLDERS_FROM_THE_TOP`]. Returns `start`, whoever's it is, and
+/// then the ones below it.
+///
+/// They are read before they are locked, since where they are says in which
+/// order to lock them. One that another client of the role's moves in
+/// between counts where it was: a change of visibility does to it what it
+/// would have done just before the move. A deletion takes what is in the
+/// folder by then, such a folder included, which is then not locked first.
+async fn lock_folders_from_the_top(
+    conn: &mut sqlx::PgConnection,
+    start: Option<&str>,
+    deep: bool,
+) -> Result<Vec<String>, sqlx::Error> {
+    let own: Vec<(String, Option<String>)> =
+        sqlx::query_as("SELECT id, parent_id FROM folders WHERE owner = current_user")
+            .fetch_all(&mut *conn)
+            .await?;
+    let (mut folders, mut levels): (Vec<String>, Vec<i32>) =
+        start.iter().map(|id| ((*id).to_string(), 0)).unzip();
+    for (id, level) in own_folders_below(start, &own, deep) {
+        folders.push(id);
+        levels.push(level);
+    }
+    sqlx::query(LOCK_FOLDERS_FROM_THE_TOP)
+        .bind(&folders)
+        .bind(&levels)
+        .execute(&mut *conn)
+        .await?;
+    Ok(folders)
+}
+
+/// Delete the folder `id` with what is in it, once.
+///
+/// The deletion goes on to the folders below, their sessions and the
+/// sessions that have one of those as their jump host, in an order of the
+/// server's. What of these is the role's own is locked first, in the order
+/// in which every change locks folders and sessions.
+async fn try_delete_folder(pool: &PgPool, id: Uuid) -> Result<(), TryFailure> {
+    let id_str = id.to_string();
+    let mut tx = pool
+        .begin()
+        .await
+        .map_err(try_failed("Failed to begin transaction"))?;
+    let folders = lock_folders_from_the_top(&mut tx, Some(&id_str), true)
+        .await
+        .map_err(try_failed("Failed to lock folders to delete"))?;
+    sqlx::query(LOCK_FOR_FOLDER_DELETION)
+        .bind(&folders)
+        .execute(&mut *tx)
+        .await
+        .map_err(try_failed("Failed to lock sessions to delete"))?;
+
+    let result = sqlx::query("DELETE FROM folders WHERE id = $1")
+        .bind(&id_str)
+        .execute(&mut *tx)
+        .await
+        .map_err(try_failed("Failed to delete folder"))?;
+    if result.rows_affected() == 0 {
+        return Err(format!("Folder {id} not found").into());
+    }
+    tx.commit().await.map_err(try_failed("Failed to commit"))?;
+    Ok(())
+}
+
+/// Set the visibility of the role's own folder `id`, and that of its own
+/// folders and sessions below it, in one transaction.
+pub(crate) async fn set_folder_visibility(
+    pool: &PgPool,
+    id: Uuid,
+    visibility: &str,
+) -> DbResult<()> {
+    in_attempts("change of visibility", CHANGE_GIVEN_UP, || {
+        try_set_folder_visibility(pool, id, visibility)
+    })
+    .await
+}
+
+/// [`set_folder_visibility`], once.
+async fn try_set_folder_visibility(
+    pool: &PgPool,
+    id: Uuid,
+    visibility: &str,
+) -> Result<(), TryFailure> {
+    let id_str = id.to_string();
+    let mut tx = pool
+        .begin()
+        .await
+        .map_err(try_failed("Failed to begin transaction"))?;
+    let folders = lock_folders_from_the_top(&mut tx, Some(&id_str), true)
+        .await
+        .map_err(try_failed("Failed to lock folders"))?;
+    sqlx::query(LOCK_SESSIONS_OF)
+        .bind(&folders)
+        .execute(&mut *tx)
+        .await
+        .map_err(try_failed("Failed to lock sessions"))?;
+
+    let changed: Vec<String> = sqlx::query_scalar(
+        "UPDATE folders SET visibility = $1 \
+         WHERE id = ANY($2::text[]) AND owner = current_user RETURNING id",
+    )
+    .bind(visibility)
+    .bind(&folders)
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(try_failed("Failed to set visibility"))?;
+    // Nothing is changed below a folder that is not the role's own.
+    if !changed.contains(&id_str) {
+        return Err(NOT_FOUND_OR_NOT_OWNER.to_string().into());
+    }
+    sqlx::query(
+        "UPDATE sessions SET visibility = $1 \
+         WHERE folder_id = ANY($2::text[]) AND owner = current_user",
+    )
+    .bind(visibility)
+    .bind(&folders)
+    .execute(&mut *tx)
+    .await
+    .map_err(try_failed("Failed to cascade session visibility"))?;
+    tx.commit().await.map_err(try_failed("Failed to commit"))?;
+    Ok(())
+}
+
 /// Sort by name what is in `parent`, and with `recursive` what is in the
 /// role's own folders below it, once ([`DatabaseProvider::sort_by_name`]).
 ///
@@ -1136,10 +1331,9 @@ async fn try_move_folder(
 /// wherever the two are, so a sort can hold the second and wait for the
 /// first. The server then ends one of the two, which is tried again.
 ///
-/// The folders are read before they are locked, since where they are says in
-/// which order to lock them. One that another client of the role's moves in
-/// between is numbered where it is by then, if the sort goes there, and
-/// what is in it can be left as it was.
+/// A folder that another client of the role's moves before it is locked
+/// ([`lock_folders_from_the_top`]) is numbered where it is by then, if the
+/// sort goes there, and what is in it can be left as it was.
 async fn try_sort_by_name(
     pool: &PgPool,
     parent: Option<Uuid>,
@@ -1152,26 +1346,9 @@ async fn try_sort_by_name(
         .await
         .map_err(try_failed("Failed to begin transaction"))?;
 
-    let own: Vec<(String, Option<String>)> =
-        sqlx::query_as("SELECT id, parent_id FROM folders WHERE owner = current_user")
-            .fetch_all(&mut *tx)
-            .await
-            .map_err(try_failed("Failed to list folders to sort"))?;
-    let below = own_folders_below(start.as_deref(), &own, recursive);
-
-    // The folder asked for, and then the ones below it: what is locked
-    // also without `recursive`, where the ones in it are sorted and not
-    // gone into.
-    let (mut folders, mut levels): (Vec<String>, Vec<i32>) =
-        start.iter().map(|id| (id.clone(), 0)).unzip();
-    for (id, level) in below {
-        folders.push(id);
-        levels.push(level);
-    }
-    sqlx::query(LOCK_FOLDERS_FROM_THE_TOP)
-        .bind(&folders)
-        .bind(&levels)
-        .execute(&mut *tx)
+    // What is locked also without `recursive`, where the ones in the folder
+    // are sorted and not gone into.
+    let mut folders = lock_folders_from_the_top(&mut tx, start.as_deref(), recursive)
         .await
         .map_err(try_failed("Failed to lock folders to sort"))?;
     if !recursive {
@@ -1370,16 +1547,10 @@ impl DatabaseProvider for PostgresProvider {
 
     // RLS enforces access: owner_all + shared_delete (owner only).
     async fn delete_folder(&self, id: Uuid) -> DbResult<()> {
-        let result = sqlx::query("DELETE FROM folders WHERE id = $1")
-            .bind(id.to_string())
-            .execute(&self.pool)
-            .await
-            .map_err(|e| format!("Failed to delete folder: {e}"))?;
-
-        if result.rows_affected() == 0 {
-            return Err(format!("Folder {id} not found"));
-        }
-        Ok(())
+        in_attempts("deletion of a folder", CHANGE_GIVEN_UP, || {
+            try_delete_folder(&self.pool, id)
+        })
+        .await
     }
 
     // ── Sessions ─────────────────────────────────────────────────────────
@@ -1413,14 +1584,15 @@ impl DatabaseProvider for PostgresProvider {
         }
 
         // Lock the user's own sibling sessions to prevent concurrent
-        // sort_order races; see `create_folder` for why only those.
-        sqlx::query(
-            "SELECT id FROM sessions WHERE folder_id = $1 AND owner = current_user ORDER BY id FOR NO KEY UPDATE",
-        )
-        .bind(&folder_str)
-        .fetch_all(&mut *tx)
-        .await
-        .map_err(|e| format!("Failed to lock sibling sessions: {e}"))?;
+        // sort_order races; see `create_folder` for why only those. The jump
+        // host with them, which the foreign key locks as well: its deletion
+        // locks it together with the sessions that name it.
+        sqlx::query(LOCK_SESSION_AND_FOLDER)
+            .bind(&jump_str)
+            .bind(&folder_str)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| format!("Failed to lock sibling sessions: {e}"))?;
 
         let sort_order: i32 = sqlx::query_scalar(concat!(
             "SELECT ",
@@ -1611,12 +1783,12 @@ impl DatabaseProvider for PostgresProvider {
 
         // The session and the user's own sessions in the target folder, the
         // latter to prevent sort_order races; see `create_folder` for why
-        // only those. In one statement and by ID, the order in which a sort,
-        // a reorder and the creation of a session lock sessions as well: two
-        // moves that cross, each of a session into the folder the other one
-        // comes from, lock the same two sessions, and would otherwise each
-        // hold the one that the other waits for.
-        let locked: Vec<String> = sqlx::query_scalar(LOCK_FOR_SESSION_MOVE)
+        // only those. In one statement and by ID, the order in which every
+        // change of several sessions locks them: two moves that cross, each
+        // of a session into the folder the other one comes from, lock the
+        // same two sessions, and would otherwise each hold the one that the
+        // other waits for.
+        let locked: Vec<String> = sqlx::query_scalar(LOCK_SESSION_AND_FOLDER)
             .bind(&id_str)
             .bind(&folder_str)
             .fetch_all(&mut *tx)
@@ -1657,15 +1829,29 @@ impl DatabaseProvider for PostgresProvider {
 
     // RLS enforces access: owner_all + shared_delete (owner only).
     async fn delete_session(&self, id: Uuid) -> DbResult<()> {
+        let id_str = id.to_string();
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| format!("Failed to begin transaction: {e}"))?;
+        sqlx::query(LOCK_FOR_SESSION_DELETION)
+            .bind(&id_str)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| format!("Failed to lock sessions: {e}"))?;
         let result = sqlx::query("DELETE FROM sessions WHERE id = $1")
-            .bind(id.to_string())
-            .execute(&self.pool)
+            .bind(&id_str)
+            .execute(&mut *tx)
             .await
             .map_err(|e| format!("Failed to delete session: {e}"))?;
 
         if result.rows_affected() == 0 {
             return Err(format!("Session {id} not found"));
         }
+        tx.commit()
+            .await
+            .map_err(|e| format!("Failed to commit: {e}"))?;
         Ok(())
     }
 
@@ -2002,26 +2188,25 @@ impl DatabaseProvider for PostgresProvider {
         folder_id: Uuid,
         profile_id: Option<Uuid>,
     ) -> DbResult<u32> {
-        // The walk down the folders is a `UNION`, not a `UNION ALL`, here
-        // and in the other statements that go down a folder: a folder the
-        // walk has been through is not gone through again, so it ends on
-        // folders that name each other as their parent.
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| format!("Failed to begin transaction: {e}"))?;
+        let sessions = lock_own_sessions_below(&mut tx, &folder_id.to_string(), None).await?;
         let result = sqlx::query(
-            "WITH RECURSIVE subtree(id) AS ( \
-                 SELECT id FROM folders WHERE id = $2 AND owner = current_user \
-                 UNION \
-                 SELECT f.id FROM folders f JOIN subtree s ON f.parent_id = s.id \
-                     WHERE f.owner = current_user \
-             ) \
-             UPDATE sessions SET credential_profile_id = $1 \
-             WHERE folder_id IN (SELECT id FROM subtree) \
+            "UPDATE sessions SET credential_profile_id = $1 \
+             WHERE id = ANY($2::text[]) \
                  AND owner = current_user AND protocol != 'telnet'",
         )
         .bind(profile_id.map(|u| u.to_string()))
-        .bind(folder_id.to_string())
-        .execute(&self.pool)
+        .bind(&sessions)
+        .execute(&mut *tx)
         .await
         .map_err(|e| format!("Failed to bulk set credential profile: {e}"))?;
+        tx.commit()
+            .await
+            .map_err(|e| format!("Failed to commit: {e}"))?;
 
         Ok(result.rows_affected() as u32)
     }
@@ -2035,23 +2220,29 @@ impl DatabaseProvider for PostgresProvider {
             return Ok(0);
         }
 
-        // Before either pass, so that a refused jump host changes nothing.
-        if let Some(Some(jump_host)) = edit.jump_host_id {
-            check_own_jump_host(&self.pool, jump_host, None).await?;
+        // Both passes are one transaction: where the second fails, the first
+        // has changed nothing either.
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| format!("Failed to begin transaction: {e}"))?;
+        let jump_host = edit.jump_host_id.flatten();
+        if let Some(jump_host) = jump_host {
+            check_own_jump_host(&mut *tx, jump_host, None).await?;
         }
-
-        let subtree_cte = "WITH RECURSIVE subtree(id) AS ( \
-            SELECT id FROM folders WHERE id = $1 AND owner = current_user \
-            UNION \
-            SELECT f.id FROM folders f JOIN subtree s ON f.parent_id = s.id \
-                WHERE f.owner = current_user \
-        )";
+        let sessions = lock_own_sessions_below(
+            &mut tx,
+            &folder_id.to_string(),
+            jump_host.map(|u| u.to_string()).as_deref(),
+        )
+        .await?;
 
         let mut total: u64 = 0;
 
         // First pass: highlight_profile_id / icon applied to all rows
         // (SSH + telnet) in the subtree. Positional params start at $2
-        // because $1 is the folder_id bound into the recursive CTE.
+        // because $1 is the sessions.
         let mut setters: Vec<String> = Vec::new();
         if edit.highlight_profile_id.is_some() {
             setters.push(format!("highlight_profile_id = ${}", setters.len() + 2));
@@ -2065,12 +2256,11 @@ impl DatabaseProvider for PostgresProvider {
 
         if !setters.is_empty() {
             let sql = format!(
-                "{subtree_cte} \
-                 UPDATE sessions SET {} \
-                 WHERE folder_id IN (SELECT id FROM subtree) AND owner = current_user",
+                "UPDATE sessions SET {} \
+                 WHERE id = ANY($1::text[]) AND owner = current_user",
                 setters.join(", "),
             );
-            let mut q = sqlx::query(sqlx::AssertSqlSafe(sql.as_str())).bind(folder_id.to_string());
+            let mut q = sqlx::query(sqlx::AssertSqlSafe(sql.as_str())).bind(&sessions);
             if let Some(hp) = &edit.highlight_profile_id {
                 q = q.bind(hp.map(|u| u.to_string()));
             }
@@ -2081,7 +2271,7 @@ impl DatabaseProvider for PostgresProvider {
                 q = q.bind(ls.map(|u| u.to_string()));
             }
             let result = q
-                .execute(&self.pool)
+                .execute(&mut *tx)
                 .await
                 .map_err(|e| format!("Failed to bulk edit sessions: {e}"))?;
             total = result.rows_affected();
@@ -2089,24 +2279,25 @@ impl DatabaseProvider for PostgresProvider {
 
         // Second pass: jump_host_id — SSH only.
         if let Some(jh) = &edit.jump_host_id {
-            let sql = format!(
-                "{subtree_cte} \
-                 UPDATE sessions SET jump_host_id = $2 \
-                 WHERE folder_id IN (SELECT id FROM subtree) \
+            let result = sqlx::query(
+                "UPDATE sessions SET jump_host_id = $2 \
+                 WHERE id = ANY($1::text[]) \
                      AND owner = current_user AND protocol != 'telnet'",
-            );
-            let result = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
-                .bind(folder_id.to_string())
-                .bind(jh.map(|u| u.to_string()))
-                .execute(&self.pool)
-                .await
-                .map_err(|e| format!("Failed to bulk set jump host: {e}"))?;
+            )
+            .bind(&sessions)
+            .bind(jh.map(|u| u.to_string()))
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| format!("Failed to bulk set jump host: {e}"))?;
             // See sqlite.rs: report distinct sessions touched, not the
             // sum of both passes (they overlap on SSH rows).
             if setters.is_empty() {
                 total = result.rows_affected();
             }
         }
+        tx.commit()
+            .await
+            .map_err(|e| format!("Failed to commit: {e}"))?;
 
         Ok(total as u32)
     }
@@ -2395,21 +2586,24 @@ impl DatabaseProvider for PostgresProvider {
         folder_id: Uuid,
         sequence_id: Option<Uuid>,
     ) -> DbResult<u32> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| format!("Failed to begin transaction: {e}"))?;
+        let sessions = lock_own_sessions_below(&mut tx, &folder_id.to_string(), None).await?;
         let result = sqlx::query(
-            "WITH RECURSIVE subtree(id) AS ( \
-                 SELECT id FROM folders WHERE id = $2 AND owner = current_user \
-                 UNION \
-                 SELECT f.id FROM folders f JOIN subtree s ON f.parent_id = s.id \
-                     WHERE f.owner = current_user \
-             ) \
-             UPDATE sessions SET login_sequence_id = $1 \
-             WHERE folder_id IN (SELECT id FROM subtree) AND owner = current_user",
+            "UPDATE sessions SET login_sequence_id = $1 \
+             WHERE id = ANY($2::text[]) AND owner = current_user",
         )
         .bind(sequence_id.map(|u| u.to_string()))
-        .bind(folder_id.to_string())
-        .execute(&self.pool)
+        .bind(&sessions)
+        .execute(&mut *tx)
         .await
         .map_err(|e| format!("Failed to bulk set login sequence: {e}"))?;
+        tx.commit()
+            .await
+            .map_err(|e| format!("Failed to commit: {e}"))?;
 
         Ok(result.rows_affected() as u32)
     }

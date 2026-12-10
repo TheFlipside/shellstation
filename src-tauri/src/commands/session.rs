@@ -10,6 +10,7 @@ use tracing::debug;
 use crate::db::models::{
     CredentialProfile, DataFingerprint, Folder, NewFolder, NewSession, Session, UpdateSession,
 };
+use crate::db::postgres::{set_folder_visibility, NOT_FOUND_OR_NOT_OWNER};
 use crate::db::session_highlights::{sessions_below, SessionHighlightState, SessionHighlights};
 use crate::db::tree_order::{Kind, TreeOrder, TreeOrderState};
 use crate::db::{
@@ -690,9 +691,7 @@ pub async fn set_visibility(
 /// and with a folder that of the role's own folders and sessions below it.
 ///
 /// Apart from the command, so that it can be run against a server without
-/// the app. The walk down the folders is a `UNION`, not a `UNION ALL`: a
-/// folder it has been through is not gone through again, so it ends on
-/// folders that name each other as their parent.
+/// the app.
 pub(crate) async fn set_item_visibility(
     pool: &sqlx::PgPool,
     id: uuid::Uuid,
@@ -704,63 +703,19 @@ pub(crate) async fn set_item_visibility(
             "Invalid visibility \"{visibility}\": must be \"personal\" or \"shared\""
         ));
     }
-    let id_str = id.to_string();
     match item_type {
-        "folder" => {
-            let result = sqlx::query(
-                "UPDATE folders SET visibility = $1 WHERE id = $2 AND owner = current_user",
-            )
-            .bind(visibility)
-            .bind(&id_str)
-            .execute(pool)
-            .await
-            .map_err(|e| format!("Failed to set visibility: {e}"))?;
-            if result.rows_affected() == 0 {
-                return Err("Item not found or you are not the owner".to_string());
-            }
-            // Cascade to all descendant folders owned by the current user
-            sqlx::query(
-                "WITH RECURSIVE subtree(id) AS ( \
-                     SELECT id FROM folders WHERE parent_id = $2 AND owner = current_user \
-                     UNION \
-                     SELECT f.id FROM folders f JOIN subtree s \
-                         ON f.parent_id = s.id AND f.owner = current_user \
-                 ) \
-                 UPDATE folders SET visibility = $1 WHERE id IN (SELECT id FROM subtree)",
-            )
-            .bind(visibility)
-            .bind(&id_str)
-            .execute(pool)
-            .await
-            .map_err(|e| format!("Failed to cascade folder visibility: {e}"))?;
-            // Cascade to all sessions in the target folder and descendants
-            sqlx::query(
-                "WITH RECURSIVE subtree(id) AS ( \
-                     SELECT id FROM folders WHERE id = $2 AND owner = current_user \
-                     UNION \
-                     SELECT f.id FROM folders f JOIN subtree s \
-                         ON f.parent_id = s.id AND f.owner = current_user \
-                 ) \
-                 UPDATE sessions SET visibility = $1 \
-                 WHERE folder_id IN (SELECT id FROM subtree) AND owner = current_user",
-            )
-            .bind(visibility)
-            .bind(&id_str)
-            .execute(pool)
-            .await
-            .map_err(|e| format!("Failed to cascade session visibility: {e}"))?;
-        }
+        "folder" => set_folder_visibility(pool, id, visibility).await?,
         "session" => {
             let result = sqlx::query(
                 "UPDATE sessions SET visibility = $1 WHERE id = $2 AND owner = current_user",
             )
             .bind(visibility)
-            .bind(&id_str)
+            .bind(id.to_string())
             .execute(pool)
             .await
             .map_err(|e| format!("Failed to set visibility: {e}"))?;
             if result.rows_affected() == 0 {
-                return Err("Item not found or you are not the owner".to_string());
+                return Err(NOT_FOUND_OR_NOT_OWNER.to_string());
             }
         }
         _ => {
