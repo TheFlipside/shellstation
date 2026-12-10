@@ -4367,12 +4367,24 @@ mod tests {
 
         // A sort and other changes of alice's at the same moment, from
         // another client: they lock a folder before what is in it, so they
-        // wait for each other and none fails. Locks taken in another order
-        // end here at the 300 ms.
+        // wait for each other and none fails. Two that take them in another
+        // order wait for each other until they fail at the 10 s: the server
+        // would end one of them before, and a sort is then tried again, so
+        // it is not to look for that here. The 10 s are not less, since a
+        // wait is as long as the other's commit, which takes the server
+        // seconds while it writes a checkpoint, as it does for each database
+        // that another test makes or drops.
         let (second_pool, _) = app_connection_as(&opts, &alice).await;
-        pg_exec(&second_pool, "SET lock_timeout = '300ms'")
-            .await
-            .unwrap();
+        for pool in [&alice_pool, &second_pool] {
+            for sql in [
+                "RESET ROLE".to_string(),
+                "SET lock_timeout = '10s'".to_string(),
+                "SET deadlock_timeout = '1min'".to_string(),
+                format!("SET ROLE {alice}"),
+            ] {
+                pg_exec(pool, &sql).await.unwrap();
+            }
+        }
         let second = PostgresProvider::new(second_pool.clone());
         for round in 0..100 {
             let (from_west, from_deep) = (alices[&(west, "b")], alices[&(deep, "d")]);
@@ -4407,16 +4419,14 @@ mod tests {
         // sort waits for `deep` and the move for `east`. The server ends the
         // one that looks for a deadlock first, the sort, since the move is
         // set to look later, and it is tried again once the move is through.
-        pg_exec(&alice_pool, "SET lock_timeout = '10s'")
-            .await
-            .unwrap();
-        for sql in [
-            "SET lock_timeout = '10s'".to_string(),
-            "RESET ROLE".to_string(),
-            "SET deadlock_timeout = '8s'".to_string(),
-            format!("SET ROLE {alice}"),
-        ] {
-            pg_exec(&second_pool, &sql).await.unwrap();
+        for (pool, looks_after) in [(&alice_pool, "1s"), (&second_pool, "8s")] {
+            for sql in [
+                "RESET ROLE".to_string(),
+                format!("SET deadlock_timeout = '{looks_after}'"),
+                format!("SET ROLE {alice}"),
+            ] {
+                pg_exec(pool, &sql).await.unwrap();
+            }
         }
         pg_exec(&server, "UPDATE folders SET sort_order = 50")
             .await
