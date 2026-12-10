@@ -4,6 +4,14 @@ All notable changes to this project are documented in this file.
 
 ## Unreleased
 
+### Changed
+
+- **After a folder or session is deleted, the row above it is selected, and the list stays where it was.** The sidebar used to select the folder the item had been in and scroll to it, so in a long folder the list jumped to the top and the user had to scroll back down. Now the nearest row above that is still there is selected: the item before the deleted one, the last row of an open folder before it, or the folder itself where the item was the first in it. Where no row is above, nothing is selected. This goes for the Delete key and the context menu, in the tree and in the search results.
+  - **The keys go on from there.** The tree has the focus after the delete. It was lost where the deleted row had been clicked, so that the arrow keys and Delete did nothing until the next click.
+  - **A delete that fails is told.** The dialog that asks stayed open without a word, as at a lock another user held. It closes now, a toast says why, and the item stays selected. Where the item was deleted and only the list could not be read again, the toast says that. A second click on its button while the delete is under way no longer sends it again.
+
+  Covered by new tests of the sidebar (`SessionSidebar.delete.test.tsx`).
+
 ### Fixed
 
 - **A name or host that another user wrote no longer shows as another one.** Listed under **Known issues** until now. In PostgreSQL mode the owner of a shared session can give it a name or a host with a bidi override or invisible characters in it, with statements of their own: the commands that save a folder or session refuse such characters, but the database does not, and a session saved before they did keeps them. Only **My Login** wrote them out. The session tree, the tabs, the host key prompt and most messages showed such a name or host as it was, so it could read as something else where a user decides what to connect to.

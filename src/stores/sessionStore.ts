@@ -291,9 +291,9 @@ interface SessionState {
 }
 
 /**
- * A drop that was carried out, after which the tree could not be read again,
- * so that it still shows the item where it was. The message is the
- * refresh's failure.
+ * A drop or a delete that was carried out, after which the tree could not be
+ * read again, so that it still shows the item where it was. The message is
+ * the refresh's failure.
  */
 export class TreeRefreshError extends Error {
   constructor(failure: unknown) {
@@ -420,6 +420,15 @@ async function sortAndReload(command: string, args: Record<string, unknown>): Pr
   await reload();
 }
 
+/** Reads the tree again after a delete, whose failure this one's is not. */
+async function loadAfterDelete(): Promise<void> {
+  try {
+    await useSessionStore.getState().loadAll();
+  } catch (failure) {
+    throw new TreeRefreshError(failure);
+  }
+}
+
 export const useSessionStore = create<SessionState>((set, get) => ({
   folders: [],
   sessions: [],
@@ -507,7 +516,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
       localStorage.setItem("shellstation:expandedFolders", JSON.stringify([...next]));
       return { expandedFolderIds: next };
     });
-    await get().loadAll();
+    await loadAfterDelete();
   },
 
   // ── Sessions ─────────────────────────────────────────────────────────
@@ -586,7 +595,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
 
   deleteSession: async (id) => {
     await invoke("session_delete", { id });
-    await get().loadAll();
+    await loadAfterDelete();
   },
 
   setSessionHighlightProfile: async (id, profileId) => {

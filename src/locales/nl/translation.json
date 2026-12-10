@@ -10,6 +10,7 @@
     "refresh": "Vernieuwen",
     "sortAlphabetically": "Alfabetisch sorteren",
     "sharedFolder": "Gedeeld",
+    "deletedNotShown": "Verwijderd, maar de sessielijst kon niet opnieuw worden gelezen en toont het nog. ‘Vernieuwen’ toont de huidige stand.",
     "movedNotShown": "Verplaatst, maar de sessielijst kon niet opnieuw worden gelezen en toont nog de oude plek. ‘Vernieuwen’ toont waar het nu staat."
   },
   "contextMenu": {

@@ -615,7 +615,7 @@ describe("the keys in the search results", () => {
     expectInert();
   });
 
-  it("select the folder's row in the same content after a delete", async () => {
+  it("select the row above in the same content after a delete", async () => {
     await renderSidebar();
     useSessionStore.setState({ expandedFolderIds: new Set([production.id]) });
     await search("customers");

@@ -16,6 +16,7 @@ import {
   useSessionStore,
 } from "../stores/sessionStore";
 import type { Folder, Session } from "../stores/sessionStore";
+import { useLatest } from "../hooks/useLatest";
 import { useToastStore } from "../stores/toastStore";
 import {
   SessionTree,
@@ -80,7 +81,7 @@ const MAX_ERROR_CHARS = 300;
 /**
  * Show why the backend did not do what was asked: refused to save a folder
  * or session, which it does for a name or host it does not take and whose
- * dialog has closed by then, or could not sort.
+ * dialog has closed by then, or could not sort or delete.
  */
 const toastFailure = (err: unknown): void => {
   const msg = err instanceof Error ? err.message : String(err);
@@ -519,21 +520,6 @@ export function SessionSidebar(): React.JSX.Element {
     [selectItem],
   );
 
-  // After an item is deleted: the folder it was in, at the row of that
-  // folder nearest to where the item was listed (`of`), or nothing.
-  const selectParentRow = useCallback(
-    (parentId: string | null, of: string | null): void => {
-      if (parentId === null) {
-        clearSelection();
-        return;
-      }
-      const at = parentRowIn(of, parentId);
-      selectItem(parentId, "folder", at);
-      setPendingScrollId(parentId, at);
-    },
-    [clearSelection, selectItem, setPendingScrollId],
-  );
-
   // One place up or down among its siblings, the way without a pointer.
   // Not in what a search lists, whose order is not the tree's, and not
   // while an item is held, whose drop is judged by the tree as it is.
@@ -550,6 +536,92 @@ export function SessionSidebar(): React.JSX.Element {
     (): ResultRow[] =>
       resultRows(foundFolders, displaySessions, treeIndex, closedResultFolders, expandedFolderIds),
     [foundFolders, displaySessions, treeIndex, closedResultFolders, expandedFolderIds],
+  );
+
+  // The rows the keys go by: those of the search results, or the tree's.
+  // Read as of the moment a delete is confirmed, since the tree can be read
+  // again while the user is asked.
+  const shownRows = useLatest((): ResultRow[] =>
+    searching
+      ? listedRows()
+      : flattenVisibleItems(treeIndex, expandedFolderIds).map((row) => ({ ...row, of: null })),
+  );
+
+  // Asks whether to delete an item, listed at `of`, and deletes it. The
+  // nearest row above it that is still there is selected afterwards, so that
+  // the list stays where the user was. The row right above can be gone as
+  // well: in the search results an item can be listed twice, and what is in a
+  // folder can be listed above it. Nothing is selected where no row is left
+  // above, nor for a session under Shared, which the keys do not go to.
+  const askToDelete = useCallback(
+    (type: "folder" | "session", id: string, of: string | null): void => {
+      const childCount = sessions.filter((s) => s.folder_id === id).length;
+      const message =
+        type === "session"
+          ? t("session.deleteConfirm", {
+              name: listedName(sessions.find((s) => s.id === id)?.name ?? ""),
+            })
+          : childCount > 0
+            ? t("folder.deleteWithSessions", { count: String(childCount) })
+            : t("folder.deleteEmpty");
+      // The dialog gives the focus back to what had it, which can be the row
+      // that is deleted: the tree itself has it instead, so that the keys go
+      // on from the row that is selected then. It is taken from the tree's
+      // row or its context menu, where a delete is asked for, and from
+      // nothing else, such as a terminal.
+      treeRef.current?.focus({ preventScroll: true });
+      // The dialog is there until the delete is done: a second click on its
+      // button does not send it again.
+      let sent = false;
+      setConfirmDialog({
+        message,
+        onConfirm: () => {
+          if (sent) return;
+          sent = true;
+          const rows = shownRows.current();
+          const at = rows.findIndex((r) => r.id === id && r.type === type && r.of === of);
+          (type === "folder" ? deleteFolder(id) : deleteSession(id))
+            .then(() => {
+              const now = useSessionStore.getState();
+              const left = {
+                folder: new Set(now.folders.map((f) => f.id)),
+                session: new Set(now.sessions.map((s) => s.id)),
+              };
+              let above = at - 1;
+              while (above >= 0 && !left[rows[above].type].has(rows[above].id)) above -= 1;
+              if (above >= 0) {
+                const row = rows[above];
+                selectItem(row.id, row.type, row.of);
+                setPendingScrollId(row.id, row.of);
+              } else {
+                clearSelection();
+              }
+            })
+            .catch((err: unknown) => {
+              // Deleted, and only the tree without the item is missing: that
+              // is not told as the delete's failure.
+              if (err instanceof TreeRefreshError) {
+                useToastStore.getState().addToast(t("sidebar.deletedNotShown"));
+              } else {
+                toastFailure(err);
+              }
+            })
+            .finally(() => {
+              setConfirmDialog(null);
+            });
+        },
+      });
+    },
+    [
+      sessions,
+      shownRows,
+      deleteFolder,
+      deleteSession,
+      selectItem,
+      setPendingScrollId,
+      clearSelection,
+      t,
+    ],
   );
 
   // The arrow keys in the search results. Up and Down go to the row before
@@ -712,45 +784,12 @@ export function SessionSidebar(): React.JSX.Element {
       if (key === "Delete" && selectedItemId) {
         e.preventDefault();
         if (!shown) return;
-        // Where the item is listed, for the row of its folder afterwards.
-        const listedIn = rows === null ? null : selectedIn;
-        if (selectedItemType === "folder") {
-          const folderId = selectedItemId;
-          const targetFolder = folders.find((f) => f.id === folderId);
-          if (isPgMode && targetFolder?.owner !== pgUser) return;
-          const parentId = targetFolder?.parent_id ?? null;
-          const childCount = sessions.filter((s) => s.folder_id === folderId).length;
-          const msg =
-            childCount > 0
-              ? t("folder.deleteWithSessions", { count: String(childCount) })
-              : t("folder.deleteEmpty");
-          setConfirmDialog({
-            message: msg,
-            onConfirm: () => {
-              deleteFolder(folderId)
-                .then(() => {
-                  selectParentRow(parentId, listedIn);
-                  setConfirmDialog(null);
-                })
-                .catch(noop);
-            },
-          });
-        } else if (selectedItemType === "session") {
-          const session = sessions.find((s) => s.id === selectedItemId);
-          if (isPgMode && session?.owner !== pgUser) return;
-          setConfirmDialog({
-            message: t("session.deleteConfirm", { name: listedName(session?.name ?? "") }),
-            onConfirm: () => {
-              const parentFolderId = session?.folder_id ?? null;
-              deleteSession(selectedItemId)
-                .then(() => {
-                  selectParentRow(parentFolderId, listedIn);
-                  setConfirmDialog(null);
-                })
-                .catch(noop);
-            },
-          });
-        }
+        const item =
+          selectedItemType === "folder"
+            ? folders.find((f) => f.id === selectedItemId)
+            : sessions.find((s) => s.id === selectedItemId);
+        if (!selectedItemType || (isPgMode && item?.owner !== pgUser)) return;
+        askToDelete(selectedItemType, selectedItemId, rows === null ? null : selectedIn);
         return;
       }
 
@@ -835,14 +874,11 @@ export function SessionSidebar(): React.JSX.Element {
       loginSession,
       loginFolder,
       highlightSession,
-      deleteFolder,
-      deleteSession,
-      selectParentRow,
+      askToDelete,
       isPgMode,
       pgUser,
       stepItem,
       placeDrop,
-      t,
     ],
   );
 
@@ -1057,25 +1093,7 @@ export function SessionSidebar(): React.JSX.Element {
                 label: t("contextMenu.delete"),
                 danger: true,
                 onClick: () => {
-                  const folderId = ctx.id;
-                  const parentId = folder?.parent_id ?? null;
-                  const listedIn = ctx.of;
-                  const childCount = sessions.filter((s) => s.folder_id === folderId).length;
-                  const msg =
-                    childCount > 0
-                      ? t("folder.deleteWithSessions", { count: String(childCount) })
-                      : t("folder.deleteEmpty");
-                  setConfirmDialog({
-                    message: msg,
-                    onConfirm: () => {
-                      deleteFolder(folderId)
-                        .then(() => {
-                          selectParentRow(parentId, listedIn);
-                          setConfirmDialog(null);
-                        })
-                        .catch(noop);
-                    },
-                  });
+                  askToDelete("folder", ctx.id, ctx.of);
                 },
               },
             ]
@@ -1192,20 +1210,7 @@ export function SessionSidebar(): React.JSX.Element {
               label: t("contextMenu.delete"),
               danger: true,
               onClick: () => {
-                const sessionId = ctx.id;
-                const parentFolderId = session?.folder_id ?? null;
-                const listedIn = ctx.of;
-                setConfirmDialog({
-                  message: t("session.deleteConfirm", { name: listedName(session?.name ?? "") }),
-                  onConfirm: () => {
-                    deleteSession(sessionId)
-                      .then(() => {
-                        selectParentRow(parentFolderId, listedIn);
-                        setConfirmDialog(null);
-                      })
-                      .catch(noop);
-                  },
-                });
+                askToDelete("session", ctx.id, ctx.of);
               },
             },
           ]
@@ -1223,9 +1228,7 @@ export function SessionSidebar(): React.JSX.Element {
     cloneSession,
     handleSessionDoubleClick,
     handleOpenAll,
-    selectParentRow,
-    deleteFolder,
-    deleteSession,
+    askToDelete,
     stepItems,
   ]);
 

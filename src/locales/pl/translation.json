@@ -10,6 +10,7 @@
     "refresh": "Odśwież",
     "sortAlphabetically": "Sortuj alfabetycznie",
     "sharedFolder": "Udostępnione",
+    "deletedNotShown": "Usunięto, ale nie udało się ponownie odczytać listy sesji, która nadal pokazuje ten element. „Odśwież” pokaże aktualny stan.",
     "movedNotShown": "Przeniesiono, ale nie udało się ponownie odczytać listy sesji, która nadal pokazuje poprzednie miejsce. „Odśwież” pokaże, gdzie jest teraz."
   },
   "contextMenu": {

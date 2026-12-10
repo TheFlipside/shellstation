@@ -10,6 +10,7 @@
     "refresh": "Yenile",
     "sortAlphabetically": "Alfabetik sırala",
     "sharedFolder": "Paylaşılan",
+    "deletedNotShown": "Silindi, ancak oturum listesi yeniden okunamadı ve hâlâ gösteriyor. “Yenile” şimdiki durumu gösterir.",
     "movedNotShown": "Taşındı, ancak oturum listesi yeniden okunamadı ve hâlâ eski yeri gösteriyor. “Yenile” şimdiki yerini gösterir."
   },
   "contextMenu": {

@@ -10,6 +10,7 @@
     "refresh": "Atualizar",
     "sortAlphabetically": "Ordenar alfabeticamente",
     "sharedFolder": "Compartilhado",
+    "deletedNotShown": "Eliminado, mas não foi possível ler novamente a lista de sessões, que ainda o mostra. «Atualizar» mostra o estado atual.",
     "movedNotShown": "Movido, mas não foi possível ler novamente a lista de sessões, que ainda mostra o lugar anterior. «Atualizar» mostra onde está agora."
   },
   "contextMenu": {

@@ -10,6 +10,7 @@
     "refresh": "Refresh",
     "sortAlphabetically": "Sort Alphabetically",
     "sharedFolder": "Shared",
+    "deletedNotShown": "Deleted, but the session list could not be read again and still shows it. Refresh shows what is there now.",
     "movedNotShown": "Moved, but the session list could not be read again and still shows the old place. Refresh shows where it is now."
   },
   "contextMenu": {

@@ -10,6 +10,7 @@
     "refresh": "Actualiser",
     "sortAlphabetically": "Trier par ordre alphabétique",
     "sharedFolder": "Partagé",
+    "deletedNotShown": "Supprimé, mais la liste des sessions n’a pas pu être relue et l’affiche encore. « Actualiser » montre l’état actuel.",
     "movedNotShown": "Déplacé, mais la liste des sessions n’a pas pu être relue et affiche encore l’ancien emplacement. « Actualiser » montre où il se trouve maintenant."
   },
   "contextMenu": {
