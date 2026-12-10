@@ -223,6 +223,7 @@
     "loginSequenceNone": "Ingen",
     "usernameHintKbd": "Krävs för keyboard-interactive-autentisering när ingen autentiseringsprofil är tilldelad.",
     "loginNotRead": "Inloggningsprofilen och inloggningssekvensen som du har tilldelat den här sessionen kunde inte läsas och kan därför inte ändras här just nu. Allt annat kan sparas. {{error}}",
+    "createdWithoutHighlight": "Sessionen skapades, men den valda markeringsprofilen kunde inte sparas. Välj den igen under ”Redigera”. {{error}}",
     "createdWithoutLogin": "Sessionen skapades, men den valda inloggningsprofilen och inloggningssekvensen kunde inte tilldelas den. Kontrollera dem under ”Redigera”. {{error}}"
   },
   "dialog": {

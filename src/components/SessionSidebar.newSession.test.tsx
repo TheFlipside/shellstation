@@ -2,8 +2,9 @@
  * A session made in the sidebar's dialog, in PostgreSQL mode.
  *
  * The contract pinned here: what the user picked for the new session is
- * assigned to it once it is there, and where that fails a toast says so and
- * the tree is read all the same.
+ * assigned to it once it is there, and where that or keeping its highlight
+ * profile fails a toast says so, the other is kept, and the tree is read all
+ * the same.
  */
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
@@ -65,6 +66,8 @@ function session(id: string): Session {
 const mine = session("mine");
 /** What assigning a login sequence fails with, or nothing. */
 let refusal: string | null = null;
+/** Why the highlight profile of a new session is not kept, or nothing. */
+let highlightError: string | null = null;
 
 const sent = (command: string): unknown[] =>
   vi
@@ -76,6 +79,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   localStorage.clear();
   refusal = null;
+  highlightError = null;
   useToastStore.setState({ toasts: [] });
   useAppStore.setState({ dbBackend: "postgres", pgUser: "alice" });
   useLoginSequenceStore.setState({
@@ -100,7 +104,7 @@ beforeEach(() => {
       case "session_list_all":
         return Promise.resolve([mine]);
       case "session_create":
-        return Promise.resolve(session("created"));
+        return Promise.resolve({ ...session("created"), highlight_error: highlightError });
       case "set_session_login_sequence":
         return refusal === null ? Promise.resolve() : Promise.reject(new Error(refusal));
       default:
@@ -150,6 +154,35 @@ describe("a new session in PostgreSQL mode", () => {
     });
     await waitFor(() => {
       expect(sent("session_list_all").length).toBeGreaterThan(listed);
+    });
+  });
+
+  it("gets its login where its highlight profile could not be kept, and is listed", async () => {
+    highlightError = "database is locked";
+    await copy(mine.id);
+    const listed = sent("session_list_all").length;
+    save();
+    await waitFor(() => {
+      expect(sent("session_list_all").length).toBeGreaterThan(listed);
+    });
+    expect(sent("set_session_login_sequence")).toEqual([
+      { sessionId: "created", loginSequenceId: SEQUENCE },
+    ]);
+    expect(useToastStore.getState().toasts.map((toast) => toast.message)).toEqual([
+      `session.createdWithoutHighlight ${JSON.stringify({ error: highlightError })}`,
+    ]);
+  });
+
+  it("says both where neither could be kept", async () => {
+    highlightError = "database is locked";
+    refusal = "User identity is not configured.";
+    await copy(mine.id);
+    save();
+    await waitFor(() => {
+      expect(useToastStore.getState().toasts.map((toast) => toast.message)).toEqual([
+        `session.createdWithoutHighlight ${JSON.stringify({ error: highlightError })}`,
+        `session.createdWithoutLogin ${JSON.stringify({ error: refusal })}`,
+      ]);
     });
   });
 });

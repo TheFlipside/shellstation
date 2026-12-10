@@ -223,6 +223,7 @@
     "loginSequenceNone": "无",
     "usernameHintKbd": "未分配凭据配置文件时，键盘交互认证需要此用户名。",
     "loginNotRead": "无法读取您为此会话分配的凭据配置文件和登录序列，因此目前无法在此处更改它们。其他内容均可保存。{{error}}",
+    "createdWithoutHighlight": "会话已创建，但无法保存所选的高亮配置文件。请在“编辑”中重新选择。{{error}}",
     "createdWithoutLogin": "会话已创建，但无法为其分配所选的凭据配置文件和登录序列。请在“编辑”中检查。{{error}}"
   },
   "dialog": {

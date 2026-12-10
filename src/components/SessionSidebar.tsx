@@ -1281,9 +1281,15 @@ export function SessionSidebar(): React.JSX.Element {
             legacyAlgorithms: data.legacyAlgorithms,
             ownLogin: data.ownLogin,
           },
-          (err) => {
+          (what, err) => {
             const error = err instanceof Error ? err.message : String(err);
-            useToastStore.getState().addToast(t("session.createdWithoutLogin", { error }));
+            useToastStore
+              .getState()
+              .addToast(
+                what === "highlight"
+                  ? t("session.createdWithoutHighlight", { error })
+                  : t("session.createdWithoutLogin", { error }),
+              );
           },
         )
           .then(() => {

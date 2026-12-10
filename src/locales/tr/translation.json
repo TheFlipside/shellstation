@@ -223,6 +223,7 @@
     "loginSequenceNone": "Yok",
     "usernameHintKbd": "Kimlik bilgisi profili atanmadığında keyboard-interactive kimlik doğrulaması için gereklidir.",
     "loginNotRead": "Bu oturuma atadığınız kimlik profili ve oturum açma sırası okunamadı, bu yüzden şu anda burada değiştirilemez. Diğer her şey kaydedilebilir. {{error}}",
+    "createdWithoutHighlight": "Oturum oluşturuldu, ancak seçtiğiniz vurgulama profili kaydedilemedi. Profili “Düzenle” altında yeniden seçin. {{error}}",
     "createdWithoutLogin": "Oturum oluşturuldu, ancak seçtiğiniz kimlik profili ve oturum açma sırası atanamadı. Bunları “Düzenle” altında denetleyin. {{error}}"
   },
   "dialog": {

@@ -322,6 +322,18 @@ async fn bulk_edit_sessions(
 
 // ── Session commands ─────────────────────────────────────────────────
 
+/// A session that was created, with what could not be kept with it.
+#[derive(Debug, serde::Serialize)]
+pub struct CreatedSession {
+    #[serde(flatten)]
+    pub session: Session,
+    /// Why the highlight profile picked for it could not be kept, `None`
+    /// where it was or none was picked. Not an error of the command: the
+    /// session is there by then, and the window still has to assign to it
+    /// what else was picked, for which it needs its ID.
+    pub highlight_error: Option<String>,
+}
+
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub async fn session_create(
@@ -341,7 +353,7 @@ pub async fn session_create(
     credential_profile_id: Option<String>,
     login_sequence_id: Option<String>,
     legacy_algorithms: Option<bool>,
-) -> Result<Session, String> {
+) -> Result<CreatedSession, String> {
     validate_port(port)?;
     validate_session_fields(
         Some(&name),
@@ -402,28 +414,34 @@ pub async fn session_create(
 ///
 /// In `PostgreSQL` mode the highlight profile is the user's own choice: it
 /// is kept in `local`, and the row, which every user of a shared session
-/// reads, names none. The session that is returned has the user's choice.
+/// reads, names none. The session that is returned has the user's choice,
+/// and none where it could not be kept, which `highlight_error` then says.
 async fn create_session(
     db: &dyn DatabaseProvider,
     profiles: &HighlightDbState,
     local: Option<&SessionHighlights>,
     mut session: NewSession,
-) -> Result<Session, String> {
+) -> Result<CreatedSession, String> {
     let Some(local) = local else {
-        return db.create_session(session).await;
+        return Ok(CreatedSession {
+            session: db.create_session(session).await?,
+            highlight_error: None,
+        });
     };
     let highlight = session.highlight_profile_id.take();
     if let Some(profile) = highlight {
         require_highlight_profile(profiles, profile).await?;
     }
-    let mut created = db.create_session(session).await?;
+    let mut created = CreatedSession {
+        session: db.create_session(session).await?,
+        highlight_error: None,
+    };
     if let Some(profile) = highlight {
-        local
-            .set(&[created.id], Some(profile))
-            .await
-            .map_err(|e| format!("The session was saved, but not its highlight profile: {e}"))?;
+        match local.set(&[created.session.id], Some(profile)).await {
+            Ok(_) => created.session.highlight_profile_id = highlight,
+            Err(e) => created.highlight_error = Some(e),
+        }
     }
-    created.highlight_profile_id = highlight;
     Ok(created)
 }
 
@@ -2256,9 +2274,15 @@ mod tests {
         .unwrap();
         // The window gets the user's choice; the row, which every user of a
         // shared session reads, names no profile.
-        assert_eq!(created.highlight_profile_id, Some(mine));
-        assert_eq!(row(&h.shared, created.id).await.highlight_profile_id, None);
-        assert_eq!(h.local.get(created.id).await.unwrap(), Some(mine));
+        assert_eq!(created.session.highlight_profile_id, Some(mine));
+        assert_eq!(created.highlight_error, None);
+        assert_eq!(
+            row(&h.shared, created.session.id)
+                .await
+                .highlight_profile_id,
+            None
+        );
+        assert_eq!(h.local.get(created.session.id).await.unwrap(), Some(mine));
 
         let plain = create_session(
             &h.shared,
@@ -2268,8 +2292,8 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(plain.highlight_profile_id, None);
-        assert_eq!(h.local.get(plain.id).await.unwrap(), None);
+        assert_eq!(plain.session.highlight_profile_id, None);
+        assert_eq!(h.local.get(plain.session.id).await.unwrap(), None);
 
         // A profile that is not one of the user's is refused before anything
         // is created. One of the shared database is no such profile.
@@ -2284,6 +2308,47 @@ mod tests {
         .unwrap_err();
         assert!(error.contains("not found"), "{error}");
         assert_eq!(h.shared.list_all_sessions().await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn in_postgresql_mode_a_session_is_created_where_its_highlight_profile_cannot_be_kept() {
+        let h = highlighting().await;
+        let mine = profile_in(&*h.profiles.0, "mine").await;
+        // Choices kept in a database that takes none: the profile is found,
+        // and keeping it fails once the session is there.
+        let closed = memory_pool("OFF").await;
+        let local = SessionHighlights::open(closed.clone()).await.unwrap();
+        closed.close().await;
+
+        let created = create_session(
+            &h.shared,
+            &h.profiles,
+            Some(&local),
+            new_session(h.folder, "router", Some(mine)),
+        )
+        .await
+        .unwrap();
+        // The window is told which session it is and what it is without.
+        assert!(created.highlight_error.is_some());
+        assert_eq!(created.session.highlight_profile_id, None);
+        assert_eq!(row(&h.shared, created.session.id).await.name, "router");
+        // As the window reads it: the session's own fields, with the reason
+        // beside them.
+        let sent = serde_json::to_value(&created).unwrap();
+        assert_eq!(sent["id"], created.session.id.to_string());
+        assert!(sent["highlight_error"].is_string());
+
+        // Without a profile there is nothing to keep.
+        let plain = create_session(
+            &h.shared,
+            &h.profiles,
+            Some(&local),
+            new_session(h.folder, "switch", None),
+        )
+        .await
+        .unwrap();
+        assert_eq!(plain.highlight_error, None);
+        assert!(serde_json::to_value(&plain).unwrap()["highlight_error"].is_null());
     }
 
     #[tokio::test]
@@ -2409,7 +2474,8 @@ mod tests {
             new_session(h.folder, "router", Some(first)),
         )
         .await
-        .unwrap();
+        .unwrap()
+        .session;
         assert_eq!(
             row(&*db, created.id).await.highlight_profile_id,
             Some(first)

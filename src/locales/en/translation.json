@@ -224,6 +224,7 @@
     "loginSequenceNone": "None",
     "usernameHintKbd": "Required for keyboard-interactive authentication when no credential profile is assigned.",
     "loginNotRead": "The credential profile and login sequence you have assigned to this session could not be read, so they cannot be changed here now. Everything else can be saved. {{error}}",
+    "createdWithoutHighlight": "The session was created, but the highlight profile you picked for it could not be saved. Pick it again under Edit. {{error}}",
     "createdWithoutLogin": "The session was created, but the credential profile and login sequence you picked for it could not be assigned. Check them under Edit. {{error}}"
   },
   "dialog": {

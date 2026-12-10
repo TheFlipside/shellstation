@@ -223,6 +223,7 @@
     "loginSequenceNone": "Keine",
     "usernameHintKbd": "Erforderlich für Keyboard-Interactive-Authentifizierung, wenn kein Anmeldeprofil zugewiesen ist.",
     "loginNotRead": "Das Anmeldeprofil und die Login-Sequenz, die Sie dieser Sitzung zugewiesen haben, konnten nicht gelesen werden und lassen sich hier daher gerade nicht ändern. Alles andere kann gespeichert werden. {{error}}",
+    "createdWithoutHighlight": "Die Sitzung wurde erstellt, aber das gewählte Hervorhebungsprofil konnte nicht gespeichert werden. Wählen Sie es unter „Bearbeiten“ erneut aus. {{error}}",
     "createdWithoutLogin": "Die Sitzung wurde erstellt, aber das gewählte Anmeldeprofil und die gewählte Login-Sequenz konnten ihr nicht zugewiesen werden. Prüfen Sie beides unter „Bearbeiten“. {{error}}"
   },
   "dialog": {

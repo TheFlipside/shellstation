@@ -199,13 +199,15 @@ interface SessionState {
 
   // Sessions
   /**
-   * Create a session, and assign to it what the user picked for it
-   * (`ownLogin`). Where that fails the session is there without it, and
-   * `onLoginFailure` is told why; the tree is read again either way.
+   * Create a session, and keep with it what the user picked for it alone in
+   * PostgreSQL mode: its highlight profile, and its credential profile and
+   * login sequence (`ownLogin`). Where one of the two fails the session is
+   * there without it and `onNotKept` is told why; the other is kept all the
+   * same, and the tree is read again either way.
    */
   createSession: (
     params: CreateSessionParams,
-    onLoginFailure: (err: unknown) => void,
+    onNotKept: (what: "highlight" | "login", err: unknown) => void,
   ) => Promise<void>;
   updateSession: (id: string, params: UpdateSessionParams) => Promise<void>;
   moveSession: (id: string, newFolderId: string) => Promise<void>;
@@ -277,6 +279,12 @@ export class TreeRefreshError extends Error {
     super(failure instanceof Error ? failure.message : String(failure));
     this.name = "TreeRefreshError";
   }
+}
+
+/** What `session_create` answers. */
+interface CreatedSession extends Session {
+  /** Why the highlight profile picked for it could not be kept, if so. */
+  highlight_error: string | null;
 }
 
 export interface CreateSessionParams {
@@ -481,8 +489,8 @@ export const useSessionStore = create<SessionState>((set, get) => ({
 
   // ── Sessions ─────────────────────────────────────────────────────────
 
-  createSession: async (params, onLoginFailure) => {
-    const created = await invoke<Session>("session_create", {
+  createSession: async (params, onNotKept) => {
+    const created = await invoke<CreatedSession>("session_create", {
       folderId: params.folderId,
       name: params.name,
       hostname: params.hostname,
@@ -497,11 +505,14 @@ export const useSessionStore = create<SessionState>((set, get) => ({
       loginSequenceId: params.loginSequenceId ?? null,
       legacyAlgorithms: params.legacyAlgorithms ?? false,
     });
+    if (typeof created.highlight_error === "string") {
+      onNotKept("highlight", created.highlight_error);
+    }
     if (params.ownLogin) {
       try {
         await writeOwnLogin(created.id, params.ownLogin, { ...NO_LOGIN });
       } catch (err) {
-        onLoginFailure(err);
+        onNotKept("login", err);
       }
     }
     await get().loadAll();

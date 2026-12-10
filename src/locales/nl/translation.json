@@ -223,6 +223,7 @@
     "loginSequenceNone": "Geen",
     "usernameHintKbd": "Vereist voor keyboard-interactive authenticatie wanneer geen referentieprofiel is toegewezen.",
     "loginNotRead": "Het inloggegevensprofiel en de inlogsequentie die u aan deze sessie hebt toegewezen, konden niet worden gelezen en kunnen hier daarom nu niet worden gewijzigd. Al het andere kan worden opgeslagen. {{error}}",
+    "createdWithoutHighlight": "De sessie is aangemaakt, maar het gekozen markeringsprofiel kon niet worden opgeslagen. Kies het opnieuw onder ‘Bewerken’. {{error}}",
     "createdWithoutLogin": "De sessie is aangemaakt, maar het gekozen inloggegevensprofiel en de gekozen inlogsequentie konden niet worden toegewezen. Controleer ze onder ‘Bewerken’. {{error}}"
   },
   "dialog": {
