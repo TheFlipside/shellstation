@@ -287,7 +287,7 @@ SELECT version, description, success, encode(checksum, 'hex') AS checksum
 FROM public._sqlx_migrations ORDER BY version;
 ```
 
-A row for a migration that the version does not have yet would keep that migration from being applied when its release comes.
+A row for a migration that the version does not have keeps the next update of the database from being applied (section 5).
 
 Some rows are no user's doing. What you or an extension put into the database as a superuser is listed as the superuser's. And on a database whose admin role has not yet started the release that moved the trigger functions into `shellstation_rls` (section 5), the setup's own seven triggers are listed, with functions named `shellstation_…` in `public`; a function of such a name can also be left over from then, which section 5 has a query for. An extension that a user installed looks like one you installed, so go by what you know to have installed.
 
@@ -510,7 +510,7 @@ SELECT t.attname, t.attacl FROM pg_attribute t
 WHERE t.attrelid = '_sqlx_migrations'::regclass::oid AND t.attacl IS NOT NULL;
 ```
 
-What was written to the table before is not undone, and cannot be told from it. Section 2.3 has a query for its rows and what they should be. A row for a migration that no version you have started carries is one to delete, as a superuser or the admin role. ShellStation writes a warning to the application log at each start while the table has a row for a migration that its own version does not carry. A version that is behind the one the admin role last started logs the same, so on a user's machine it means nothing by itself; in the log of the newest version's start it does.
+What was written to the table before is not undone, and cannot be told from it. Section 2.3 has a query for its rows and what they should be. A row for a migration that a later release brings is found out, as long as no regular role can create tables in the schema (section 2): when that release comes, the admin role's start finds nothing of the migration in the database, takes the row away and applies it, and the application log says so. A row for a migration that no release has is one to delete, as a superuser or the admin role (`DELETE FROM _sqlx_migrations WHERE version = …`): it stops the next update of the database, and the window then says that the database has a migration on record that this version does not have. Delete none that a later version wrote: look first whether someone has started one with the admin role. ShellStation writes a warning to the application log at each start while the table has a row for a migration that its own version does not carry. A version that is behind the one the admin role last started logs the same, so on a user's machine it means nothing by itself; in the log of the newest version's start it does.
 
 **Per-user mappings (the release that gives them an owner):** Each user's mappings of sessions to their own credential profiles and login sequences (`session_credentials`, `session_login_sequences`) are protected by row-level security from this release on ([DESIGN.md §4.5.1](DESIGN.md#451-how-rls-works)). The release has a migration, so the owning role starts first, as above, and that start also applies the protection. To check it:
 

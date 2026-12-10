@@ -1,3 +1,4 @@
+pub mod migration_record;
 pub mod models;
 pub mod postgres;
 pub mod session_highlights;

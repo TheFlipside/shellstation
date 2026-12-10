@@ -263,14 +263,11 @@ async fn fix_crlf_migration_checksums(
     Ok(())
 }
 
-/// Check whether all compiled migrations are already applied in the database.
-///
-/// `sqlx::migrate!().run()` unconditionally runs `CREATE TABLE IF `NOT` EXISTS
-/// _sqlx_migrations`, which requires `CREATE` privilege on the schema. DML-only
-/// `PostgreSQL` users (Option A in `DESIGN`.md §4.5.2) lack that privilege. This
-/// function lets us skip the migrate call entirely when the admin has already
-/// applied all migrations.
-async fn pg_migrations_up_to_date(pool: &sqlx::PgPool) -> Result<bool, Box<dyn std::error::Error>> {
+/// The migrations the database has on record as applied, by their versions.
+/// `None` without a table of them, as in a new database.
+async fn migrations_on_record(
+    pool: &sqlx::PgPool,
+) -> Result<Option<std::collections::HashSet<i64>>, sqlx::Error> {
     let table_exists = sqlx::query_scalar::<_, bool>(
         "SELECT EXISTS (\
              SELECT FROM information_schema.tables \
@@ -280,30 +277,39 @@ async fn pg_migrations_up_to_date(pool: &sqlx::PgPool) -> Result<bool, Box<dyn s
     .fetch_one(pool)
     .await?;
     if !table_exists {
-        return Ok(false);
+        return Ok(None);
     }
-
-    // Every migration this build carries must be applied. Comparing counts
-    // would also pass with a different set, such as another build's.
-    let applied: std::collections::HashSet<i64> =
+    let versions =
         sqlx::query_scalar::<_, i64>("SELECT version FROM _sqlx_migrations WHERE success = true")
             .fetch_all(pool)
-            .await?
-            .into_iter()
-            .collect();
-    Ok(sqlx::migrate!()
-        .iter()
-        .filter(|m| !m.migration_type.is_down_migration())
-        .all(|m| applied.contains(&m.version)))
+            .await?;
+    Ok(Some(versions.into_iter().collect()))
+}
+
+/// Check whether all compiled migrations are already applied in the database:
+/// each is on record, and what it makes is there (`db::migration_record`).
+///
+/// `sqlx::migrate!().run()` unconditionally runs `CREATE TABLE IF `NOT` EXISTS
+/// _sqlx_migrations`, which requires `CREATE` privilege on the schema. DML-only
+/// `PostgreSQL` users (Option A in `DESIGN`.md §4.5.2) lack that privilege. This
+/// function lets us skip the migrate call entirely when the admin has already
+/// applied all migrations.
+async fn pg_migrations_up_to_date(pool: &sqlx::PgPool) -> Result<bool, Box<dyn std::error::Error>> {
+    let Some(recorded) = migrations_on_record(pool).await? else {
+        return Ok(false);
+    };
+    Ok(db::migration_record::all_applied(pool, &sqlx::migrate!(), &recorded).await?)
 }
 
 /// Apply the migrations this build carries that the database does not have
 /// yet, as the role that owns the tables can; for every other role this is
 /// the look that finds them all applied.
 ///
-/// A start that finds them all applied reads [`MIGRATIONS_TABLE`] and
-/// nothing more, so a regular role needs no more than `SELECT` on it, and
-/// [`setup_postgres_rls`] leaves regular roles no more. Checksums that
+/// A start that finds them all applied reads [`MIGRATIONS_TABLE`] and the
+/// catalog and nothing more, so a regular role needs no more than `SELECT`
+/// on it, and [`setup_postgres_rls`] leaves regular roles no more. A
+/// migration that is on record and was never applied is taken off it first
+/// (`db::migration_record`). Checksums that
 /// differ by line endings alone are put right only where migrations are
 /// about to run, which is what compares them: a checkout on Windows must
 /// not fail against a database initialized from Linux or macOS, or the
@@ -312,6 +318,12 @@ async fn apply_postgres_migrations(pool: &sqlx::PgPool) -> Result<(), Box<dyn st
     if pg_migrations_up_to_date(pool).await? {
         tracing::info!("All migrations already applied — skipping sqlx::migrate!()");
         return Ok(());
+    }
+    if let Some(recorded) = migrations_on_record(pool).await? {
+        // With a migration to apply, one on record that this build does not
+        // have is where applying stops, so the log says which there are.
+        warn_of_migrations_not_of_this_build(pool).await;
+        db::migration_record::forget_never_applied(pool, &sqlx::migrate!(), &recorded).await?;
     }
     fix_crlf_migration_checksums(pool).await?;
     sqlx::migrate!().run(pool).await?;
@@ -389,10 +401,10 @@ fn sanitize_pg_error(raw: &str) -> String {
                 logs for the migration version."
             .to_string();
     }
-    if raw.contains("VersionMissing") {
-        return "Database migration state is inconsistent with this build — \
-                a previously applied migration is no longer present in the binary. \
-                See application logs for details."
+    if raw.contains("missing in the resolved migrations") {
+        return "The database needs an update, but has a migration on record that this \
+                version of ShellStation does not have. Use the newest version; if this \
+                is the newest, see ADMIN_GUIDE.md §5. The application log has its number."
             .to_string();
     }
     if raw.contains("relation") && raw.contains("does not exist") {
@@ -473,8 +485,7 @@ const RLS_TABLES: [&str; 4] = ["folders", "sessions", MAPPING_TABLES[0], MAPPING
 /// ([`pg_migrations_up_to_date`]), so whoever can write to it decides that
 /// for every user: a row taken away or marked as failed sends every start
 /// into the migrations, which regular roles are refused and the owning role
-/// fails at, and a row for a migration of a later release has that one taken
-/// for applied when it comes. Regular roles therefore read it and no more;
+/// fails at, and so does a row for a migration there is none of. Regular roles therefore read it and no more;
 /// see [`setup_postgres_rls`].
 const MIGRATIONS_TABLE: &str = "_sqlx_migrations";
 
@@ -507,10 +518,11 @@ fn migrations_table_writers() -> String {
 /// A later version of the app that was started against the database leaves
 /// such rows, and this build is then behind. Where none was, they were not
 /// written by the app: until [`setup_postgres_rls`] left the table to its
-/// owner, any regular role could add a row, and one for a migration that a
-/// later release brings is taken for applied when that release comes
-/// ([`pg_migrations_up_to_date`]). Before that release it is a version no
-/// build carries, which is when it can be seen.
+/// owner, any regular role could add a row. One for a migration that a later
+/// release brings is seen through when that release comes
+/// (`db::migration_record`); one for a migration that never comes stops the
+/// next that does, since sqlx applies none while the record has one it does
+/// not know.
 async fn migrations_not_of_this_build(pool: &sqlx::PgPool) -> Result<Vec<i64>, sqlx::Error> {
     let of_this_build: std::collections::HashSet<i64> =
         sqlx::migrate!().iter().map(|m| m.version).collect();
@@ -533,7 +545,7 @@ async fn warn_of_migrations_not_of_this_build(pool: &sqlx::PgPool) {
         // No more of them than a line of the log should hold; the table can
         // have been anyone's to fill.
         Ok(others) => tracing::warn!(
-            "The database has {} migrations on record that this version of ShellStation does not have, among them {:?}. A later version that was started against this database leaves such rows. If none was, ShellStation did not write them, and a migration with one of these numbers would be taken for applied when its release comes (ADMIN_GUIDE.md §5)",
+            "The database has {} migrations on record that this version of ShellStation does not have, among them {:?}. A later version that was started against this database leaves such rows. If none was, ShellStation did not write them, and they keep the next update of the database from being applied until they are deleted (ADMIN_GUIDE.md §5)",
             others.len(),
             &others[..others.len().min(20)]
         ),
@@ -3137,8 +3149,10 @@ mod tests {
 
     #[test]
     fn pg_version_missing() {
-        let s = sanitize_pg_error("VersionMissing(20240101000000)");
-        assert!(s.contains("no longer present"));
+        // As sqlx words it, which is what a start has.
+        let raw = sqlx::migrate::MigrateError::VersionMissing(20_240_101_000_000).to_string();
+        let s = sanitize_pg_error(&raw);
+        assert!(s.contains("does not have"), "{s}");
     }
 
     #[test]
@@ -4647,6 +4661,156 @@ mod tests {
         if let Err(e) = checks {
             std::panic::resume_unwind(e.into_panic());
         }
+    }
+
+    /// Two migrations that are on record and were never applied, as a
+    /// regular role could record those of a later release while the table
+    /// was theirs to write. The second changes a table the first makes. Same server as for `shared_rows_keep_their_owner`; run with
+    /// `--ignored a_migration_on_record_only`.
+    #[tokio::test]
+    #[ignore = "needs a throwaway PostgreSQL server in SHELLSTATION_TEST_PG_URL"]
+    async fn a_migration_on_record_only_is_applied() {
+        with_rls_test_database(check_a_migration_on_record_only_is_applied).await;
+    }
+
+    async fn check_a_migration_on_record_only_is_applied(
+        opts: sqlx::postgres::PgConnectOptions,
+        admin: String,
+        alice: String,
+        _bob: String,
+    ) {
+        let (owner, _) = app_connection_as(&opts, &admin).await;
+        let (user, _) = app_connection_as(&opts, &alice).await;
+        let server = PgPoolOptions::new()
+            .max_connections(1)
+            .connect_with(opts.clone())
+            .await
+            .unwrap();
+        let database: String = sqlx::query_scalar("SELECT current_database()")
+            .fetch_one(&server)
+            .await
+            .unwrap();
+        for sql in [
+            format!("GRANT ALL PRIVILEGES ON DATABASE {database} TO {admin}"),
+            format!("GRANT ALL ON SCHEMA public TO {admin}"),
+            format!("GRANT USAGE ON SCHEMA public TO {alice}"),
+        ] {
+            pg_exec(&server, &sql).await.unwrap();
+        }
+
+        // The release before the last two migrations, with an item in it, and a
+        // regular role that may write to the record, as the guide had it.
+        let all = sqlx::migrate!();
+        let known: Vec<_> = all.iter().cloned().collect();
+        let (earlier, later) = known.split_at(known.len() - 2);
+        let mut before = sqlx::migrate!();
+        before.migrations = earlier.to_vec().into();
+        before.run(&owner).await.unwrap();
+        pg_exec(&owner, "INSERT INTO folders (id, name) VALUES ('f', 'lab')")
+            .await
+            .unwrap();
+        pg_exec(
+            &owner,
+            &format!("GRANT SELECT, INSERT ON ALL TABLES IN SCHEMA public TO {alice}"),
+        )
+        .await
+        .unwrap();
+
+        // The rows of the two that come next, their checksums included.
+        for migration in later {
+            sqlx::query(
+                "INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time) \
+                 VALUES ($1, 'planted', true, $2, 0)",
+            )
+            .bind(migration.version)
+            .bind(migration.checksum.as_ref())
+            .execute(&user)
+            .await
+            .unwrap();
+        }
+        let on_record = || {
+            let server = server.clone();
+            async move {
+                sqlx::query_as::<_, (i64, String)>(
+                    "SELECT version, description FROM _sqlx_migrations ORDER BY version",
+                )
+                .fetch_all(&server)
+                .await
+                .unwrap()
+            }
+        };
+        let planted = on_record().await;
+        assert_eq!(planted.len(), all.iter().count());
+
+        // No start takes it for applied. A regular role can do nothing about
+        // it, as with any migration there is to apply.
+        for pool in [&user, &owner] {
+            assert!(!pg_migrations_up_to_date(pool).await.unwrap());
+        }
+        let error = apply_postgres_migrations(&user)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("permission denied"), "{error}");
+        assert_eq!(on_record().await, planted);
+
+        // With a migration on record that this build does not have, a later
+        // version may have removed what is missing: nothing is changed, and
+        // the start says what keeps it.
+        pg_exec(
+            &server,
+            "INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time) \
+             VALUES (99990101000000, 'later', true, '\\x00', 0)",
+        )
+        .await
+        .unwrap();
+        let with_later = on_record().await;
+        let error = apply_postgres_migrations(&owner)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            sanitize_pg_error(&error).contains("does not have"),
+            "{error}"
+        );
+        assert_eq!(on_record().await, with_later);
+        pg_exec(
+            &server,
+            "DELETE FROM _sqlx_migrations WHERE version = 99990101000000",
+        )
+        .await
+        .unwrap();
+
+        // The owning role's start applies them, and records them as its own.
+        apply_postgres_migrations(&owner).await.unwrap();
+        let applied = on_record().await;
+        let own: Vec<_> = known
+            .iter()
+            .map(|m| (m.version, m.description.to_string()))
+            .collect();
+        assert_eq!(applied, own);
+        for pool in [&user, &owner] {
+            assert!(pg_migrations_up_to_date(pool).await.unwrap());
+        }
+        pg_exec(&owner, "SELECT owner FROM session_credentials")
+            .await
+            .unwrap();
+        // What was there is as it was.
+        let folder: String = sqlx::query_scalar("SELECT name FROM folders WHERE id = 'f'")
+            .fetch_one(&server)
+            .await
+            .unwrap();
+        assert_eq!(folder, "lab");
+
+        // What was applied stays on record, also after the setup, which
+        // turns an index of the last migration into a primary key.
+        setup_postgres_rls(&owner).await.unwrap();
+        let recorded = migrations_on_record(&owner).await.unwrap().unwrap();
+        db::migration_record::forget_never_applied(&owner, &all, &recorded)
+            .await
+            .unwrap();
+        assert_eq!(on_record().await, applied);
+        apply_postgres_migrations(&user).await.unwrap();
     }
 
     async fn check_shared_rows_keep_their_owner(
