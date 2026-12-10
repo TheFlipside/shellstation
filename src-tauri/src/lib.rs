@@ -185,19 +185,28 @@ fn hex_lower(bytes: &[u8]) -> String {
     s
 }
 
+/// Whether the database has sqlx's table of the migrations it applied.
+///
+/// `table_name` is of a domain over `name`, and `pg_catalog` has no operator
+/// for a domain: without the cast to `name`, an `=` for that domain in the
+/// schema `public` would be preferred to the built-in one and run as the
+/// role that starts (docs/DESIGN.md §4.5.1).
+async fn migrations_table_exists(pool: &sqlx::PgPool) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (\
+             SELECT FROM information_schema.tables \
+             WHERE table_name::pg_catalog.name = '_sqlx_migrations'\
+         )",
+    )
+    .fetch_one(pool)
+    .await
+}
+
 async fn fix_crlf_migration_checksums(
     pool: &sqlx::PgPool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     // If the migrations table doesn't exist yet, nothing to fix.
-    let table_exists = sqlx::query_scalar::<_, bool>(
-        "SELECT EXISTS (\
-             SELECT FROM information_schema.tables \
-             WHERE table_name = '_sqlx_migrations'\
-         )",
-    )
-    .fetch_one(pool)
-    .await?;
-    if !table_exists {
+    if !migrations_table_exists(pool).await? {
         return Ok(());
     }
 
@@ -268,15 +277,7 @@ async fn fix_crlf_migration_checksums(
 async fn migrations_on_record(
     pool: &sqlx::PgPool,
 ) -> Result<Option<std::collections::HashSet<i64>>, sqlx::Error> {
-    let table_exists = sqlx::query_scalar::<_, bool>(
-        "SELECT EXISTS (\
-             SELECT FROM information_schema.tables \
-             WHERE table_name = '_sqlx_migrations'\
-         )",
-    )
-    .fetch_one(pool)
-    .await?;
-    if !table_exists {
+    if !migrations_table_exists(pool).await? {
         return Ok(None);
     }
     let versions =
@@ -3277,6 +3278,306 @@ mod tests {
         with_rls_test_database(check_folder_walks_end_on_a_loop).await;
     }
 
+    /// Every statement the app has for a `PostgreSQL` database, against a
+    /// real server with other operators and functions in `public`
+    /// ([`set_operator_traps`]): each runs the built-in ones. A statement
+    /// that is added is to be run here as well. Same server as for
+    /// `shared_rows_keep_their_owner`; run with
+    /// `--ignored statements_run_built_in`.
+    #[tokio::test]
+    #[ignore = "needs a throwaway PostgreSQL server in SHELLSTATION_TEST_PG_URL"]
+    async fn statements_run_built_in_operators() {
+        with_rls_test_database(check_statements_run_built_in_operators).await;
+    }
+
+    async fn check_statements_run_built_in_operators(
+        opts: sqlx::postgres::PgConnectOptions,
+        admin: String,
+        alice: String,
+        bob: String,
+    ) {
+        use commands::{
+            bulk_set_user_credentials, bulk_set_user_login_sequences, query_user_credential,
+            query_user_login_sequence, set_item_visibility, set_user_credential,
+            set_user_login_sequence,
+        };
+        use db::models::{
+            Credential, LoginSequenceStep, NewCredentialProfile, NewFolder, NewHighlightProfile,
+            NewLoginSequence, NewSession, UpdateCredentialProfile, UpdateHighlightProfile,
+            UpdateLoginSequence, UpdateSession,
+        };
+        use db::{BulkSessionEdit, DatabaseProvider};
+
+        // The setup: the migrations, and row-level security on top.
+        set_operator_traps(&opts).await;
+        let server = PgPoolOptions::new()
+            .max_connections(1)
+            .connect_with(opts.clone())
+            .await
+            .unwrap();
+        prepare_rls_test_database(&server, &admin, &alice, &bob).await;
+
+        // The traps work: this is how a start asked for sqlx's table before.
+        let (pool, _) = app_connection_as(&opts, &alice).await;
+        let trapped = pg_exec(
+            &pool,
+            "SELECT FROM information_schema.tables WHERE table_name = '_sqlx_migrations'",
+        )
+        .await;
+        assert!(
+            matches!(&trapped, Err(sqlx::Error::Database(e))
+                if e.message() == "permission denied for function trap"),
+            "{trapped:?}"
+        );
+
+        // What a start runs, as the owning role and as a regular one.
+        let (owner, _) = app_connection_as(&opts, &admin).await;
+        db::postgres::refuse_sql_ascii(&pool).await.unwrap();
+        apply_postgres_migrations(&owner).await.unwrap();
+        fix_crlf_migration_checksums(&owner).await.unwrap();
+        setup_postgres_rls(&owner).await.unwrap();
+        for start in [&pool, &owner] {
+            assert!(pg_migrations_up_to_date(start).await.unwrap());
+            assert!(migrations_not_of_this_build(start)
+                .await
+                .unwrap()
+                .is_empty());
+            assert!(check_postgres_rls(start).await.unwrap().is_empty());
+            claim_legacy_mappings(start, "alice").await.unwrap();
+        }
+        // And with more to do: the first migration has the checksum of the
+        // other line endings on record, and what the last one made is gone,
+        // with the policies and the primary keys that go by it. The owning
+        // role's start puts the one right, takes the other off the record
+        // and applies it, and the setup protects the tables again.
+        let migrator = sqlx::migrate!();
+        let first = migrator.iter().next().unwrap();
+        let lf = first.sql.as_str().replace("\r\n", "\n");
+        let other_checksum = [lf.replace('\n', "\r\n"), lf]
+            .iter()
+            .map(|sql| Sha384::digest(sql.as_bytes()).to_vec())
+            .find(|checksum| checksum.as_slice() != first.checksum.as_ref())
+            .unwrap();
+        pg_exec(&server, "RESET ROLE").await.unwrap();
+        sqlx::query("UPDATE _sqlx_migrations SET checksum = $1 WHERE version = $2")
+            .bind(&other_checksum)
+            .bind(first.version)
+            .execute(&server)
+            .await
+            .unwrap();
+        for table in MAPPING_TABLES {
+            pg_exec(
+                &server,
+                &format!("ALTER TABLE {table} DROP COLUMN owner CASCADE"),
+            )
+            .await
+            .unwrap();
+        }
+        assert!(!pg_migrations_up_to_date(&owner).await.unwrap());
+        assert!(!check_postgres_rls(&owner).await.unwrap().is_empty());
+        apply_postgres_migrations(&owner).await.unwrap();
+        setup_postgres_rls(&owner).await.unwrap();
+        let checksum: Vec<u8> =
+            sqlx::query_scalar("SELECT checksum FROM _sqlx_migrations WHERE version = $1")
+                .bind(first.version)
+                .fetch_one(&owner)
+                .await
+                .unwrap();
+        assert_eq!(checksum, first.checksum.as_ref());
+        assert!(pg_migrations_up_to_date(&owner).await.unwrap());
+        assert!(check_postgres_rls(&owner).await.unwrap().is_empty());
+
+        // Folders and sessions.
+        let app = PostgresProvider::new(pool.clone());
+        let folder = |name: &str, parent_id| NewFolder {
+            name: name.to_string(),
+            parent_id,
+        };
+        let top = app.create_folder(folder("top", None)).await.unwrap().id;
+        let inner = app.create_folder(folder("in", Some(top))).await.unwrap().id;
+        let session = |name: &str, jump_host_id| NewSession {
+            folder_id: top,
+            name: name.to_string(),
+            hostname: "host.example".to_string(),
+            port: 22,
+            protocol: "ssh".to_string(),
+            username: String::new(),
+            auth_method: "password".to_string(),
+            jump_host_id,
+            tags: "[]".to_string(),
+            icon: "desktop".to_string(),
+            highlight_profile_id: None,
+            credential_profile_id: None,
+            legacy_algorithms: false,
+            login_sequence_id: None,
+        };
+        let jump = app.create_session(session("jump", None)).await.unwrap().id;
+        let target = session("target", Some(jump));
+        let target = app.create_session(target).await.unwrap().id;
+        app.rename_folder(inner, "inner").await.unwrap();
+        app.move_folder(inner, None).await.unwrap();
+        app.move_folder(inner, Some(top)).await.unwrap();
+        app.move_session(jump, inner).await.unwrap();
+        let update = UpdateSession {
+            name: Some("renamed".to_string()),
+            port: Some(2222),
+            jump_host_id: Some(Some(jump)),
+            legacy_algorithms: Some(true),
+            ..UpdateSession::default()
+        };
+        app.update_session(target, update).await.unwrap();
+        for item in [(top, "folder"), (target, "session")] {
+            for visibility in ["shared", "personal"] {
+                set_item_visibility(&pool, item.0, item.1, visibility)
+                    .await
+                    .unwrap();
+            }
+        }
+        assert_eq!(app.list_folders().await.unwrap().len(), 2);
+        assert_eq!(app.list_all_sessions().await.unwrap().len(), 2);
+        assert!(app.get_session(target).await.unwrap().is_some());
+        app.folder_owners_in(None).await.unwrap();
+        app.session_owners_in(top).await.unwrap();
+        app.data_fingerprint().await.unwrap();
+        app.reorder_folders(Some(top), vec![inner]).await.unwrap();
+        app.reorder_sessions(top, vec![target]).await.unwrap();
+        for recursive in [false, true] {
+            app.sort_by_name(None, recursive).await.unwrap();
+            app.sort_by_name(Some(top), recursive).await.unwrap();
+        }
+        app.sort_sessions_alphabetically(top).await.unwrap();
+        app.sort_sessions_by_hostname(top).await.unwrap();
+        // Another role reads with the limits for rows that are not its own.
+        let (other, _) = app_connection_as(&opts, &bob).await;
+        let other = PostgresProvider::new(other);
+        assert!(other.list_folders().await.unwrap().is_empty());
+        assert!(other.list_all_sessions().await.unwrap().is_empty());
+
+        // The mappings, and the statements for a folder and those below it.
+        let id = uuid::Uuid::new_v4();
+        let (top_id, target_id, some_id) = (top.to_string(), target.to_string(), id.to_string());
+        for to in [Some(some_id.as_str()), None] {
+            set_user_credential(&pool, &target_id, "alice", to)
+                .await
+                .unwrap();
+            set_user_login_sequence(&pool, &target_id, "alice", to)
+                .await
+                .unwrap();
+            let expected = to.map(|_| id);
+            assert_eq!(
+                query_user_credential(&pool, &target_id, "alice").await,
+                Ok(expected)
+            );
+            assert_eq!(
+                query_user_login_sequence(&pool, &target_id, "alice").await,
+                Ok(expected)
+            );
+        }
+        for to in [Some(some_id.as_str()), None] {
+            let credentials = bulk_set_user_credentials(&pool, &top_id, "alice", to).await;
+            assert_eq!(credentials, Ok(2));
+            let sequences = bulk_set_user_login_sequences(&pool, &top_id, "alice", to).await;
+            assert_eq!(sequences, Ok(2));
+        }
+        let profile = app.bulk_set_session_credential_profile(top, Some(id)).await;
+        assert_eq!(profile, Ok(2));
+        let sequence = app.bulk_set_session_login_sequence(top, Some(id)).await;
+        assert_eq!(sequence, Ok(2));
+        let edit = BulkSessionEdit {
+            jump_host_id: Some(None),
+            highlight_profile_id: Some(None),
+            icon: Some("server".to_string()),
+            login_sequence_id: Some(None),
+        };
+        assert_eq!(app.bulk_edit_sessions(top, edit).await, Ok(2));
+
+        // What the central database keeps of earlier versions.
+        let credential = Credential {
+            id,
+            session_id: target,
+            username: "admin".to_string(),
+            auth_type: "password".to_string(),
+            keychain_ref: "ref".to_string(),
+        };
+        app.upsert_credential(credential.clone()).await.unwrap();
+        app.upsert_credential(credential).await.unwrap();
+        assert!(app.get_credential(target).await.unwrap().is_some());
+        assert_eq!(app.list_all_credentials().await.unwrap().len(), 1);
+        app.delete_credential(target).await.unwrap();
+
+        let profile = NewCredentialProfile {
+            name: "key".to_string(),
+            auth_type: "key".to_string(),
+            username: "admin".to_string(),
+            key_path: "id".to_string(),
+        };
+        let profile = app.create_credential_profile(profile).await.unwrap().id;
+        let update = UpdateCredentialProfile {
+            name: Some("other".to_string()),
+            ..UpdateCredentialProfile::default()
+        };
+        app.update_credential_profile(profile, update)
+            .await
+            .unwrap();
+        assert_eq!(app.list_credential_profiles().await.unwrap().len(), 1);
+        let found = app.get_credential_profile(profile).await.unwrap();
+        assert_eq!(found.unwrap().name, "other");
+        app.delete_credential_profile(profile).await.unwrap();
+
+        let highlight = NewHighlightProfile {
+            name: "colours".to_string(),
+            rules: "[]".to_string(),
+        };
+        let highlight = app.create_highlight_profile(highlight).await.unwrap().id;
+        let update = UpdateHighlightProfile {
+            name: Some("other".to_string()),
+            ..UpdateHighlightProfile::default()
+        };
+        app.update_highlight_profile(highlight, update)
+            .await
+            .unwrap();
+        assert_eq!(app.list_highlight_profiles().await.unwrap().len(), 1);
+        let found = app.get_highlight_profile(highlight).await.unwrap();
+        assert_eq!(found.unwrap().name, "other");
+        let local = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        sqlx::migrate!().run(&local).await.unwrap();
+        let taken = db::session_highlights::SessionHighlights::open(local)
+            .await
+            .unwrap()
+            .take_over_central(&pool)
+            .await
+            .unwrap();
+        assert!(taken.is_some());
+        app.delete_highlight_profile(highlight).await.unwrap();
+
+        let sequence = NewLoginSequence {
+            name: "login".to_string(),
+            send_initial_cr: true,
+            steps: vec![LoginSequenceStep {
+                pattern: "login:".to_string(),
+                response: "admin".to_string(),
+                append_cr: true,
+            }],
+        };
+        let sequence = app.create_login_sequence(sequence).await.unwrap().id;
+        let update = UpdateLoginSequence {
+            name: Some("other".to_string()),
+            ..UpdateLoginSequence::default()
+        };
+        app.update_login_sequence(sequence, update).await.unwrap();
+        assert_eq!(app.list_login_sequences().await.unwrap().len(), 1);
+        let found = app.get_login_sequence(sequence).await.unwrap();
+        assert_eq!(found.unwrap().name, "other");
+        app.delete_login_sequence(sequence).await.unwrap();
+
+        app.delete_session(target).await.unwrap();
+        app.delete_folder(top).await.unwrap();
+    }
+
     /// Two moves of the same moment against a real server, each of a folder
     /// into one below the other, as one role from two clients: one of the
     /// two fails, so the folders are put into no ring, and afterwards the
@@ -4428,6 +4729,69 @@ mod tests {
         );
     }
 
+    /// Put operators and functions into `public` of the new database of
+    /// `opts` that a statement runs if `pg_catalog` has none for exactly its
+    /// types, as a role that may create objects there could
+    /// (docs/DESIGN.md §4.5.1).
+    ///
+    /// No role may execute them, which the server asks when a statement
+    /// starts: for a regular role, and for the owning one, a statement with
+    /// one fails whatever rows there are. A superuser may execute any, and
+    /// fails only where a row gets that far, at the exception.
+    ///
+    /// They are for every two of the types in `types` and the operators
+    /// below, which are more than the app's statements have, and for
+    /// functions of one argument, by the names below. Another type, operator
+    /// or function that a statement comes to use has to be added. A test
+    /// that sets them has to keep to the rule in its own statements as well.
+    async fn set_operator_traps(opts: &sqlx::postgres::PgConnectOptions) {
+        let server = PgPoolOptions::new()
+            .max_connections(1)
+            .connect_with(opts.clone())
+            .await
+            .unwrap();
+        pg_exec(
+            &server,
+            r#"DO $$
+            DECLARE
+                types text[] := ARRAY['text', 'name', 'varchar', '"char"', 'int2', 'int4',
+                    'int8', 'numeric', 'bool', 'bytea', 'oid', 'regclass', 'regproc',
+                    'regprocedure', 'regnamespace', 'text[]', 'name[]', 'int2vector',
+                    'uuid', 'timestamptz', 'int4[]', 'int8[]', 'oid[]',
+                    'information_schema.sql_identifier', 'information_schema.character_data'];
+                l text; r text; op text; f text; made int := 0;
+            BEGIN
+                FOREACH l IN ARRAY types LOOP
+                    FOREACH r IN ARRAY types LOOP
+                        EXECUTE format('CREATE FUNCTION public.trap(%s, %s) RETURNS bool
+                            LANGUAGE plpgsql AS $t$BEGIN RAISE EXCEPTION ''trap''; END$t$', l, r);
+                        FOREACH op IN ARRAY ARRAY['=', '<>', '<', '<=', '>', '>=', '+', '-',
+                                                  '*', '/', '||', '~', '~*', '~~', '!~~', '~~*', '@>', '&&'] LOOP
+                            IF to_regoperator(format('pg_catalog.%s(%s,%s)', op, l, r)) IS NULL THEN
+                                EXECUTE format('CREATE OPERATOR public.%s
+                                    (LEFTARG = %s, RIGHTARG = %s, FUNCTION = public.trap)', op, l, r);
+                                made := made + 1;
+                            END IF;
+                        END LOOP;
+                    END LOOP;
+                    FOREACH f IN ARRAY ARRAY['count', 'max', 'min', 'sum', 'bool_and', 'bool_or',
+                            'unnest', 'lower', 'upper', 'length', 'octet_length', 'format',
+                            'current_setting', 'to_regclass', 'abs', 'concat', 'array_agg'] LOOP
+                        IF to_regprocedure(format('pg_catalog.%s(%s)', f, l)) IS NULL THEN
+                            EXECUTE format('CREATE FUNCTION public.%s(%s) RETURNS bool
+                                LANGUAGE plpgsql AS $t$BEGIN RAISE EXCEPTION ''trap''; END$t$', f, l);
+                        END IF;
+                    END LOOP;
+                END LOOP;
+                ASSERT made > 1000;
+                REVOKE EXECUTE ON ALL FUNCTIONS IN SCHEMA public FROM PUBLIC;
+            END $$"#,
+        )
+        .await
+        .unwrap();
+        server.close().await;
+    }
+
     /// Run `checks` with a database of its own on the throwaway server and
     /// the names of three roles made for it: an admin and two users. All
     /// four are dropped again afterwards.
@@ -4665,7 +5029,8 @@ mod tests {
 
     /// Two migrations that are on record and were never applied, as a
     /// regular role could record those of a later release while the table
-    /// was theirs to write. The second changes a table the first makes. Same server as for `shared_rows_keep_their_owner`; run with
+    /// was theirs to write. The second changes a table the first makes. Same
+    /// server as for `shared_rows_keep_their_owner`; run with
     /// `--ignored a_migration_on_record_only`.
     #[tokio::test]
     #[ignore = "needs a throwaway PostgreSQL server in SHELLSTATION_TEST_PG_URL"]
@@ -6770,6 +7135,10 @@ mod tests {
         bob: String,
     ) {
         use commands::RlsSetupStatus;
+
+        // So that what the setup puts back, step by step, runs the built-in
+        // operators as well.
+        set_operator_traps(&opts).await;
 
         // Three connections: the superuser's, which takes things away and
         // puts back what the setup cannot; the owning role's, which migrates

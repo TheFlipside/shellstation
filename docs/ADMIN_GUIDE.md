@@ -448,11 +448,13 @@ WHERE pronamespace = 'public'::regnamespace::oid AND proname LIKE 'shellstation\
 -- DROP FUNCTION public.shellstation_own_folder();
 ```
 
-**Objects in `public` (existing databases):** A database that was set up before PostgreSQL 15, or by an earlier version of section 1, still lets every role create objects in the schema `public`. An operator or function a user puts there can be run by other users' statements in place of the built-in one, as those users. Take that away once, as a superuser; ShellStation creates nothing there as a regular user:
+**Objects in `public` (existing databases):** A database that was set up before PostgreSQL 15, or by an earlier version of section 1, still lets every role create objects in the schema `public`. An operator or function a user puts there can be run by other users' statements in place of the built-in one, as those users. ShellStation's own statements do not run one ([DESIGN.md §4.5.1](DESIGN.md#451-how-rls-works)); before this release one comparison at every start did, the admin role's start included. Statements made in other tools still can. Take the right away once, as a superuser; ShellStation creates nothing there as a regular user:
 
 ```sql
 REVOKE CREATE ON SCHEMA public FROM PUBLIC;
 ```
+
+What is there already stays; section 2.3 has the queries that list operators and functions with whose they are.
 
 In a query you run yourself as a superuser, compare an `oid` column with a name only after casting the name on to `oid`, as the queries in this guide do (`'public'::regnamespace::oid`).
 
