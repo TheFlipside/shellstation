@@ -1,6 +1,7 @@
 import React, { createContext, memo, useContext } from "react";
 import { useDraggable } from "@dnd-kit/core";
 import { createStore, useStore, type StoreApi } from "zustand";
+import { hostAsWritten, listedName, nameAndHostAsWritten } from "../displayText";
 import type { Folder, Session } from "../stores/sessionStore";
 import { useSessionStore } from "../stores/sessionStore";
 import type { DragItem, DropMark } from "../treeDrop";
@@ -321,6 +322,9 @@ const DraggableFolder = memo(function DraggableFolder({
   // Where in the search results this row is, for its selection.
   const resultOf = result?.of ?? null;
 
+  // In PostgreSQL mode it can be one another user wrote.
+  const name = listedName(folder.name);
+
   const { draggable, marked, isDragging } = useRowDrag("folder", folder.id, result);
   // The row is what is picked up; what the folder lists goes with it, dimmed.
   // The library's attributes for a draggable are left out: they call the row
@@ -390,8 +394,8 @@ const DraggableFolder = memo(function DraggableFolder({
         <span className={`tree-icon${folder.visibility === "shared" ? " tree-icon-shared" : ""}`}>
           {folder.visibility === "shared" ? <SharedFolderIcon /> : <FolderIcon />}
         </span>
-        <span className="tree-label" title={folder.name}>
-          {folder.name}
+        <span className="tree-label" title={name}>
+          {name}
         </span>
       </div>
       {isExpanded && (
@@ -465,11 +469,11 @@ const DraggableSession = memo(function DraggableSession({
       </span>
       <span
         className={`tree-label${session.visibility === "shared" ? " tree-label-shared" : ""}`}
-        title={`${session.name} (${session.hostname})`}
+        title={nameAndHostAsWritten(session.name, session.hostname)}
       >
-        {session.name}
+        {listedName(session.name)}
       </span>
-      <span className="tree-meta">{session.hostname}</span>
+      <span className="tree-meta">{hostAsWritten(session.hostname)}</span>
     </div>
   );
 });

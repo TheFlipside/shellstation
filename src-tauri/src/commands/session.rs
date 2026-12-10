@@ -15,7 +15,7 @@ use crate::db::tree_order::{Kind, TreeOrder, TreeOrderState};
 use crate::db::{
     CredentialDbState, DatabaseProvider, DbResult, DbState, HighlightDbState, PgUserState,
 };
-use crate::login_pins::{needs_confirmation, Assigned, LoginPinState, UsedAs};
+use crate::login_pins::{name_for_message, needs_confirmation, Assigned, LoginPinState, UsedAs};
 use crate::session_logger::SessionLogState;
 use crate::ssh::{establish_ssh_connection, SshConnectParams, SshState};
 use crate::telnet::{establish_telnet_connection, TelnetConnectParams, TelnetState};
@@ -1152,7 +1152,7 @@ pub async fn session_connect(
             .ok_or_else(|| {
                 format!(
                     "Credential profile for session \"{}\" no longer exists. {}",
-                    session.name,
+                    name_for_message(&session.name),
                     other_profile_advice(row_defaults)
                 )
             })?;
@@ -1463,7 +1463,7 @@ async fn resolve_jump_chain(
         validate_port(jump_session.port).map_err(|e| {
             format!(
                 "Jump host \"{}\": {e}",
-                crate::login_pins::name_for_message(&jump_session.name)
+                name_for_message(&jump_session.name)
             )
         })?;
 
@@ -1474,7 +1474,9 @@ async fn resolve_jump_chain(
                  of the same owner. A jump host has to be one, so this \
                  connection is not opened. The owner of \"{}\" can pick one of \
                  their own sessions as its jump host.",
-                named_by.0, jump_session.name, named_by.0
+                name_for_message(&named_by.0),
+                name_for_message(&jump_session.name),
+                name_for_message(&named_by.0)
             ));
         }
 
@@ -1516,7 +1518,7 @@ async fn resolve_jump_chain(
         let profile_id = effective_profile_id.ok_or_else(|| {
             format!(
                 "No credential profile assigned to jump host \"{}\". {}",
-                jump_session.name,
+                name_for_message(&jump_session.name),
                 no_profile_advice(
                     row_defaults,
                     "Open the Credentials Manager to create one, then edit the \
@@ -1530,7 +1532,7 @@ async fn resolve_jump_chain(
             .ok_or_else(|| {
                 format!(
                     "Credential profile for jump host \"{}\" no longer exists. {}",
-                    jump_session.name,
+                    name_for_message(&jump_session.name),
                     other_profile_advice(row_defaults)
                 )
             })?;
@@ -1896,6 +1898,25 @@ mod tests {
         let error = chain_error(&db, target, None).await;
         assert!(
             error.starts_with("No credential profile assigned to jump host \"far\""),
+            "{error}"
+        );
+
+        // The names are another user's, so an error writes out what would
+        // change how it displays or end the quotation.
+        let odd_far = session("f\u{202E}ar", "bob", None, None).await;
+        let odd_near = session("ne\"ar", "alice", Some(odd_far), Some(profile)).await;
+        let error = chain_error(&db, odd_near, Some(&pg)).await;
+        assert!(
+            error.starts_with("\"ne\\u{0022}ar\" names \"f\\u{202E}ar\" as its jump host"),
+            "{error}"
+        );
+        assert!(
+            error.contains("The owner of \"ne\\u{0022}ar\" can"),
+            "{error}"
+        );
+        let error = chain_error(&db, odd_near, None).await;
+        assert!(
+            error.starts_with("No credential profile assigned to jump host \"f\\u{202E}ar\""),
             "{error}"
         );
 

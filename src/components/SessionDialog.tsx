@@ -3,6 +3,7 @@ import { flushSync } from "react-dom";
 import { useTranslation } from "react-i18next";
 import { invoke } from "@tauri-apps/api/core";
 import { DialogKeys } from "./DialogKeys";
+import { hostAsWritten, listedName } from "../displayText";
 import type { Folder, Session } from "../stores/sessionStore";
 import { jumpHostChoices } from "../stores/sessionStore";
 import { useAppStore } from "../stores/appStore";
@@ -187,7 +188,7 @@ export function SessionDialog({
               id="sd-folder"
               value={folderId}
               onChange={setFolderId}
-              options={folders.map((f) => ({ value: f.id, label: f.name }))}
+              options={folders.map((f) => ({ value: f.id, label: listedName(f.name) }))}
             />
           </div>
           <div className="dialog-field">
@@ -317,7 +318,7 @@ export function SessionDialog({
                     { value: "", label: t("session.jumpHostNone") },
                     ...jumpHostChoices(sessions, sessionId, jumpHostId, isPg, pgUser).map((s) => ({
                       value: s.id,
-                      label: `${s.name} (${s.hostname})`,
+                      label: `${listedName(s.name)} (${hostAsWritten(s.hostname)})`,
                     })),
                   ]}
                 />

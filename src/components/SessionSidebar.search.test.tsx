@@ -357,6 +357,24 @@ describe("another user's shared session whose folder the user cannot see", () =>
     expect(useSessionStore.getState().selectedItemId).toBe(bobDb.id);
   });
 
+  it("is listed under Shared with what would show as something else written out", async () => {
+    // A right-to-left override in the name, a Cyrillic letter in the host.
+    const odd: Session = {
+      ...bobDb,
+      name: `db${String.fromCodePoint(0x202e)}1`,
+      hostname: `b${String.fromCodePoint(0x430)}stion.example`,
+    };
+    stored = { folders, sessions: [odd] };
+    await renderSidebar();
+    fireEvent.doubleClick(screen.getByText("sidebar.sharedFolder"));
+    expect(rows()).toContain("1:db\\u{202E}1");
+    const row = document.querySelector(`[data-item-id="${odd.id}"]`);
+    expect(row?.querySelector(".tree-meta")?.textContent).toBe("b\\u{0430}stion.example");
+    const title = row?.querySelector(".tree-label")?.getAttribute("title");
+    expect(title).toContain("db\\u{202E}1");
+    expect(title).toContain("(b\\u{0430}stion.example)");
+  });
+
   it("is not deleted or copied from the results in PostgreSQL mode", async () => {
     await renderSidebar();
     await search("prod-db");

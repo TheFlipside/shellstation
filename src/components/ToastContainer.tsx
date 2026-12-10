@@ -2,6 +2,7 @@ import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { useToastStore, type Toast } from "../stores/toastStore";
 import { useSettingsStore } from "../stores/settingsStore";
+import { messageAsWritten } from "../displayText";
 import { useDialogOver } from "./DialogKeys";
 
 /**
@@ -31,7 +32,7 @@ function ToastItem({ toast, waits }: { toast: Toast; waits: boolean }): React.JS
 
   return (
     <div className={`toast toast-${toast.level}`}>
-      <span className="toast-message">{toast.message}</span>
+      <span className="toast-message">{messageAsWritten(toast.message)}</span>
       <button
         type="button"
         className="toast-close"

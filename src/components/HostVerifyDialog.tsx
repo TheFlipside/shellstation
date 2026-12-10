@@ -1,5 +1,6 @@
 import React, { useCallback, useLayoutEffect, useRef } from "react";
 import { Trans, useTranslation } from "react-i18next";
+import { hostAsWritten } from "../displayText";
 import { DialogKeys } from "./DialogKeys";
 
 /** What known_hosts has on record for the host (`HostKeyStatus` in Rust). */
@@ -116,11 +117,14 @@ export function HostVerifyDialog({ request, onRespond }: HostVerifyDialogProps):
         <p className="dialog-text" id="hv-text">
           {/* Trans puts the values into the translation before it reads
               the <1> markup, and the app turns escaping off: escaped here
-              and unescaped in the text, a host name cannot add markup. */}
+              and unescaped in the text, a host name cannot add markup.
+              The host can be one another user wrote, and the key is trusted
+              for it: it is shown in printable ASCII, so that one in another
+              script does not pass for one the user knows. */}
           <Trans
             i18nKey={warning ? warning.text : "hostVerify.authenticity"}
             values={{
-              host: request.host,
+              host: hostAsWritten(request.host),
               port: request.port,
               keyType: request.keyType,
               knownTypes: [...new Set(request.knownKeys.map((key) => key.keyType))].join(", "),

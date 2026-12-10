@@ -63,6 +63,32 @@ export function shownAsWritten(text: string, maxChars: number): string {
   return shown.replace(DISPLAY_CONTROL_RE, codePointWritten) + (more ? "…" : "");
 }
 
+/**
+ * The longest name that is shown whole where names are listed, in
+ * characters: as many as the app's own commands and imports take.
+ */
+const MAX_LISTED_NAME_CHARS = 255;
+
+/**
+ * The name of a folder or session where the app lists or titles one: in the
+ * session tree and the search results, on a tab, in a select and in a
+ * dialog about it. In PostgreSQL mode it can be one another user wrote, past
+ * the app's own commands, which refuse the characters that
+ * [`shownAsWritten`] writes out; a name from before they did can have them
+ * as well. The user picks what to connect to by it, so it is shown as that
+ * function shows a name, and whole but for one no command would save.
+ */
+export function listedName(name: string): string {
+  return shownAsWritten(name, MAX_LISTED_NAME_CHARS);
+}
+
+/**
+ * First strong isolate and pop directional isolate. A name between the two
+ * keeps its own direction and gives none to what is around it.
+ */
+export const FSI = String.fromCodePoint(0x2068);
+export const PDI = String.fromCodePoint(0x2069);
+
 /** The character that stands between the names of a path of folders. */
 export const PATH_SEPARATOR_CHAR = "\u203a";
 
@@ -245,6 +271,40 @@ const MAX_HOST_CHARS = 255;
 export function hostAsWritten(text: string, maxChars: number = MAX_HOST_CHARS): string {
   const [shown, more] = cut(text, maxChars);
   return shown.replace(NOT_PLAIN_ASCII_RE, codePointWritten) + (more ? "…" : "");
+}
+
+/**
+ * A session's name with its host, for the tooltip of its row: the name as
+ * [`listedName`] has it, between isolates, so that one in a right-to-left
+ * script does not take the host into its own direction, and the host as
+ * [`hostAsWritten`] has it.
+ */
+export function nameAndHostAsWritten(name: string, host: string): string {
+  return `${FSI}${listedName(name)}${PDI} (${hostAsWritten(host)})`;
+}
+
+/**
+ * How much of a toast's message is shown, in characters. More than any of
+ * the backend's own errors: the longest says what has changed in a session
+ * since it was confirmed, with hosts and user names of 255 characters,
+ * before and after, and what to do about it.
+ */
+const MAX_MESSAGE_CHARS = 8000;
+
+/** A run of line breaks and tabs, which a message of one line has no use for. */
+const LINE_BREAKS_RE = /[\t\n\r]+/g;
+
+/**
+ * The message of a toast, or a line of the results of a data import or export,
+ * as it is shown. It can quote what someone else wrote: the name or host of
+ * another user's session in the error of a failed connect, a database
+ * server's own message, or a line of an imported file.
+ * The backend writes out what it quotes of another user's session; this
+ * holds the rest to the same: a character that would change how the message
+ * displays is written out, and one of any length is cut.
+ */
+export function messageAsWritten(message: string): string {
+  return shownAsWritten(message.replace(LINE_BREAKS_RE, " "), MAX_MESSAGE_CHARS);
 }
 
 /** A backslash, or a character outside printable ASCII. */

@@ -60,6 +60,7 @@ import { LoginSequenceManager } from "./LoginSequenceManager";
 import { FolderLoginSequenceDialog } from "./FolderLoginSequenceDialog";
 import { OpenAllDialog } from "./OpenAllDialog";
 import { sessionsUnderFolder } from "../openAll";
+import { hostAsWritten, listedName, nameAndHostAsWritten } from "../displayText";
 import { nameForNotice, textForNotice } from "../sessionLogNotice";
 import { useAppStore } from "../stores/appStore";
 import { useSettingsStore } from "../stores/settingsStore";
@@ -738,7 +739,7 @@ export function SessionSidebar(): React.JSX.Element {
           const session = sessions.find((s) => s.id === selectedItemId);
           if (isPgMode && session?.owner !== pgUser) return;
           setConfirmDialog({
-            message: t("session.deleteConfirm", { name: session?.name ?? "" }),
+            message: t("session.deleteConfirm", { name: listedName(session?.name ?? "") }),
             onConfirm: () => {
               const parentFolderId = session?.folder_id ?? null;
               deleteSession(selectedItemId)
@@ -1195,7 +1196,7 @@ export function SessionSidebar(): React.JSX.Element {
                 const parentFolderId = session?.folder_id ?? null;
                 const listedIn = ctx.of;
                 setConfirmDialog({
-                  message: t("session.deleteConfirm", { name: session?.name ?? "" }),
+                  message: t("session.deleteConfirm", { name: listedName(session?.name ?? "") }),
                   onConfirm: () => {
                     deleteSession(sessionId)
                       .then(() => {
@@ -1660,11 +1661,11 @@ export function SessionSidebar(): React.JSX.Element {
                     </span>
                     <span
                       className="tree-label tree-label-shared"
-                      title={`${s.name} (${s.hostname})`}
+                      title={nameAndHostAsWritten(s.name, s.hostname)}
                     >
-                      {s.name}
+                      {listedName(s.name)}
                     </span>
-                    <span className="tree-meta">{s.hostname}</span>
+                    <span className="tree-meta">{hostAsWritten(s.hostname)}</span>
                   </div>
                 ))}
             </div>
@@ -1685,7 +1686,9 @@ export function SessionSidebar(): React.JSX.Element {
                 <FolderIcon />
               )}
             </span>
-            <span className="tree-label">{(dragged.folder ?? dragged.session)?.name}</span>
+            <span className="tree-label">
+              {listedName((dragged.folder ?? dragged.session)?.name ?? "")}
+            </span>
           </div>,
           document.body,
         )}

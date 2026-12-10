@@ -1,6 +1,7 @@
 import React, { useState } from "react";
 import { useTranslation } from "react-i18next";
 import { DialogKeys } from "./DialogKeys";
+import { listedName } from "../displayText";
 import { useCredentialProfilesStore } from "../stores/credentialProfilesStore";
 import { CustomSelect } from "./CustomSelect";
 
@@ -36,7 +37,7 @@ export function FolderCredentialDialog({
         aria-labelledby="fcd-title"
       >
         <h3 className="dialog-title" id="fcd-title">
-          {t("folderCredential.title", { name: folderName })}
+          {t("folderCredential.title", { name: listedName(folderName) })}
         </h3>
         <p className="dialog-info">{t("folderCredential.info")}</p>
         <form onSubmit={handleSubmit}>

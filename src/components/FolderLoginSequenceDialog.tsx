@@ -1,6 +1,7 @@
 import React, { useState } from "react";
 import { useTranslation } from "react-i18next";
 import { DialogKeys } from "./DialogKeys";
+import { listedName } from "../displayText";
 import { useLoginSequenceStore } from "../stores/loginSequenceStore";
 import { CustomSelect } from "./CustomSelect";
 
@@ -36,7 +37,7 @@ export function FolderLoginSequenceDialog({
         aria-labelledby="flsd-title"
       >
         <h3 className="dialog-title" id="flsd-title">
-          {t("folderLoginSequence.title", { name: folderName })}
+          {t("folderLoginSequence.title", { name: listedName(folderName) })}
         </h3>
         <p className="dialog-info">{t("folderLoginSequence.info")}</p>
         <form onSubmit={handleSubmit}>

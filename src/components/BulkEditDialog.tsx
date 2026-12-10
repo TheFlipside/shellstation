@@ -1,6 +1,7 @@
 import React, { useState } from "react";
 import { useTranslation } from "react-i18next";
 import { DialogKeys } from "./DialogKeys";
+import { hostAsWritten, listedName } from "../displayText";
 import type { Session, BulkSessionEdit } from "../stores/sessionStore";
 import { useHighlightStore } from "../stores/highlightStore";
 import { useLoginSequenceStore } from "../stores/loginSequenceStore";
@@ -56,7 +57,7 @@ export function BulkEditDialog({
         aria-labelledby="bed-title"
       >
         <h3 className="dialog-title" id="bed-title">
-          {t("bulkEdit.title", { name: folderName })}
+          {t("bulkEdit.title", { name: listedName(folderName) })}
         </h3>
         <p className="dialog-info">{t("bulkEdit.info")}</p>
         <form onSubmit={handleSubmit}>
@@ -80,7 +81,7 @@ export function BulkEditDialog({
                   { value: "", label: t("bulkEdit.clearValue") },
                   ...jumpHostCandidates.map((s) => ({
                     value: s.id,
-                    label: `${s.name} (${s.hostname})`,
+                    label: `${listedName(s.name)} (${hostAsWritten(s.hostname)})`,
                   })),
                 ]}
               />

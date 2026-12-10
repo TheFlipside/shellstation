@@ -13,6 +13,7 @@ import { ContextMenu, type ContextMenuItem } from "./ContextMenu";
 import { useSettingsStore } from "../stores/settingsStore";
 import { useToastStore } from "../stores/toastStore";
 import { CommandBar } from "./CommandBar";
+import { listedName } from "../displayText";
 import { invokeConnect } from "../page";
 
 // eslint-disable-next-line @typescript-eslint/no-empty-function
@@ -585,7 +586,7 @@ export function TerminalTabs({ uiScale }: TerminalTabsProps): React.JSX.Element 
                 setActiveTab(tab.id);
               }}
               type="button"
-              title={tab.title}
+              title={listedName(tab.title)}
               onPointerDown={(e) => {
                 handlePointerDown(e, index);
               }}
@@ -599,7 +600,7 @@ export function TerminalTabs({ uiScale }: TerminalTabsProps): React.JSX.Element 
               <span className="tab-title">
                 {tab.type === "ssh" && <span className="tab-icon-terminal">&gt;_</span>}
                 {tab.type === "telnet" && "\u{1F4E1} "}
-                {tab.title}
+                {listedName(tab.title)}
               </span>
               <span
                 className="tab-close"

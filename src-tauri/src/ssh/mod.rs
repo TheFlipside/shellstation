@@ -14,8 +14,15 @@ use tokio::task::JoinHandle;
 use tracing::{debug, error, info, trace, warn};
 use zeroize::Zeroizing;
 
+use crate::login_pins::ascii_for_message;
+
 #[cfg(windows)]
 mod windows_security;
+
+/// The longest host that is connected to, in characters: as many as the
+/// host-key prompt shows (`MAX_HOST_CHARS` in `src/displayText.ts`). No host
+/// name is longer than 253.
+const MAX_HOST_CHARS: usize = 255;
 
 /// Pending TOFU verification senders, stored separately from `SshManager`
 /// so that `ssh_host_verify_response` can resolve a pending verification
@@ -1202,7 +1209,8 @@ fn read_remembered(path: &std::path::Path) -> std::io::Result<Option<Vec<u8>>> {
 /// OpenSSH's own host name check refuses (quotes, `` ` ``, `$`, `\`, `;`,
 /// `&`, `<`, `>` and brackets), and invisible ones (bidi controls,
 /// zero-width and filler characters, soft hyphens, variation selectors,
-/// tags), with which a name could pass for another.
+/// tags), with which a name could pass for another. And one that is longer
+/// than any host name is, which the prompt would not show to its end.
 pub(crate) fn validate_host_name(host: &str) -> Result<(), String> {
     // Windows resolves an IPv6 address in brackets, and in known_hosts
     // `[::1]` (or `[[::1]]:2222`) names no other host.
@@ -1215,6 +1223,7 @@ pub(crate) fn validate_host_name(host: &str) -> Result<(), String> {
         })
         .unwrap_or(host);
     let invalid = unbracketed.is_empty()
+        || host.chars().count() > MAX_HOST_CHARS
         || unbracketed.chars().any(|c| {
             c.is_whitespace()
                 || c.is_control()
@@ -1226,8 +1235,7 @@ pub(crate) fn validate_host_name(host: &str) -> Result<(), String> {
                 || is_invisible_in_host(c)
         });
     if invalid {
-        // Debug formatting escapes control characters.
-        return Err(format!("Invalid host name {host:?}"));
+        return Err(format!("Invalid host name \"{}\"", ascii_for_message(host)));
     }
     Ok(())
 }
@@ -2497,17 +2505,21 @@ pub async fn resolve_unrestricted(host: &str, port: u16) -> Result<Vec<SocketAdd
     // they would let a compromised webview read DNS answers.
     let addrs = lookup(host, port).await.map_err(|e| {
         warn!(host, error = %e, "Cannot resolve host");
-        format!("Cannot resolve host '{host}'")
+        format!("Cannot resolve host '{}'", ascii_for_message(host))
     })?;
 
     if addrs.is_empty() {
-        return Err(format!("Host '{host}' did not resolve to any address"));
+        return Err(format!(
+            "Host '{}' did not resolve to any address",
+            ascii_for_message(host)
+        ));
     }
 
     if let Some(addr) = addrs.iter().find(|addr| is_restricted_ip(&addr.ip())) {
         warn!(host, address = %addr.ip(), "Host resolves to a restricted address");
         return Err(format!(
-            "Host '{host}' resolves to a restricted address — connection not allowed"
+            "Host '{}' resolves to a restricted address — connection not allowed",
+            ascii_for_message(host)
         ));
     }
 
@@ -2633,11 +2645,19 @@ async fn open_tunnel(
                 warn!(host, destination, error = ?e, "Tunnel not opened");
                 failure = Some(e);
             }
-            Err(_) => return Err(format!("Tunnel to {host}:{port} timed out")),
+            Err(_) => {
+                return Err(format!(
+                    "Tunnel to {}:{port} timed out",
+                    ascii_for_message(host)
+                ))
+            }
         }
     }
     let reason = failure.map_or_else(|| "no address to try".to_string(), |e| tunnel_failure(&e));
-    Err(format!("Failed to open tunnel to {host}:{port}: {reason}"))
+    Err(format!(
+        "Failed to open tunnel to {}:{port}: {reason}",
+        ascii_for_message(host)
+    ))
 }
 
 /// Why a tunnel was not opened, in words of our own: a refusal can carry a
@@ -2702,7 +2722,12 @@ async fn connect_with_hops(
         for (host, port) in hosts.chain([(target_host, target_port)]) {
             let addrs = tokio::time::timeout_at(first_deadline, resolve_unrestricted(host, port))
                 .await
-                .map_err(|_| format!("Cannot resolve host '{host}': timed out"))??;
+                .map_err(|_| {
+                    format!(
+                        "Cannot resolve host '{}': timed out",
+                        ascii_for_message(host)
+                    )
+                })??;
             queue.push_back(addrs);
         }
         checked = Some(queue);
@@ -2747,7 +2772,10 @@ async fn connect_with_hops(
         .await
         .map_err(|_| {
             cleanup_verify_sender(verify_senders, session_id);
-            format!("SSH connection failed: connection to {target_host}:{target_port} timed out")
+            format!(
+                "SSH connection failed: connection to {}:{target_port} timed out",
+                ascii_for_message(target_host)
+            )
         })?
         .map_err(|e| {
             cleanup_verify_sender(verify_senders, session_id);
@@ -2818,7 +2846,8 @@ async fn connect_with_hops(
         cleanup_verify_sender(verify_senders, &hop_id);
         format!(
             "SSH jump host connection failed: connection to {}:{} timed out",
-            first_hop.host, first_hop.port
+            ascii_for_message(&first_hop.host),
+            first_hop.port
         )
     })?
     .map_err(|e| {
@@ -2887,7 +2916,8 @@ async fn connect_with_hops(
             cleanup_verify_sender(verify_senders, &hop_id);
             format!(
                 "SSH handshake with {}:{} through tunnel timed out",
-                hop.host, hop.port
+                ascii_for_message(&hop.host),
+                hop.port
             )
         })?
         .map_err(|e| {
@@ -2954,7 +2984,10 @@ async fn connect_with_hops(
     .await
     .map_err(|_| {
         cleanup_verify_sender(verify_senders, session_id);
-        format!("SSH handshake with {target_host}:{target_port} through tunnel timed out")
+        format!(
+            "SSH handshake with {}:{target_port} through tunnel timed out",
+            ascii_for_message(target_host)
+        )
     })?
     .map_err(|e| {
         cleanup_verify_sender(verify_senders, session_id);
@@ -5588,6 +5621,29 @@ mod tests {
                 .await
                 .unwrap_err(),
             "Cannot resolve host 'server.invalid'"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_connect_error_shows_a_host_in_printable_ascii() {
+        // A Cyrillic letter for a Latin one: a host name may have it, and
+        // another user's session may name it.
+        assert_eq!(
+            resolve_unrestricted("b\u{430}stion.invalid", 22)
+                .await
+                .unwrap_err(),
+            "Cannot resolve host 'b\\u{0430}stion.invalid'"
+        );
+        // One that the prompt would cut is refused.
+        assert_eq!(validate_host_name(&"h".repeat(255)), Ok(()));
+        assert_eq!(
+            validate_host_name(&"h".repeat(256)).unwrap_err(),
+            format!("Invalid host name \"{}…\"", "h".repeat(255))
+        );
+        // What no host name has is written out as well.
+        assert_eq!(
+            validate_host_name("\u{202E}moc.\"live").unwrap_err(),
+            "Invalid host name \"\\u{202E}moc.\\u{0022}live\""
         );
     }
 

@@ -5,7 +5,7 @@ import { nameForNotice } from "../sessionLogNotice";
 import { DialogKeys } from "./DialogKeys";
 
 interface OpenAllDialogProps {
-  /** The folder's name, as the tree shows it. */
+  /** The folder's name, as it is stored. */
   folderName: string;
   /** How many sessions would be opened. */
   count: number;

@@ -486,8 +486,10 @@ pub(crate) fn name_for_message(name: &str) -> String {
 /// a backslash of its own doubled, so that one that was written is told
 /// from one that was not. A host in another script can look like one the
 /// user trusts; the dialog shows these the same way (`hostAsWritten` and
-/// `typedAsWritten` in `src/displayText.ts`).
-fn ascii_for_message(text: &str) -> String {
+/// `typedAsWritten` in `src/displayText.ts`), but for a quotation mark, which
+/// would end the quotation in a message and is written out here. The errors
+/// of a connect that name a host show it this way as well.
+pub(crate) fn ascii_for_message(text: &str) -> String {
     let mut out = String::new();
     for c in text.chars().take(MAX_FIELD_CHARS) {
         if c == '\\' {

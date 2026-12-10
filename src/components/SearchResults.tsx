@@ -1,7 +1,14 @@
 import React, { useMemo } from "react";
 import type { Folder, Session } from "../stores/sessionStore";
 import { useSessionStore } from "../stores/sessionStore";
-import { PATH_SEPARATOR_CHAR, pathNameAsWritten } from "../displayText";
+import {
+  FSI,
+  PATH_SEPARATOR_CHAR,
+  PDI,
+  hostAsWritten,
+  listedName,
+  pathNameAsWritten,
+} from "../displayText";
 import { SessionTree, type TreeIndex } from "./SessionTree";
 import { FolderIcon, SharedFolderIcon, SessionIconComponent } from "./SessionIcons";
 
@@ -9,12 +16,6 @@ import { FolderIcon, SharedFolderIcon, SessionIconComponent } from "./SessionIco
 const PATH_SEPARATOR = ` ${PATH_SEPARATOR_CHAR} `;
 /** What stands for the folders of a path that are not shown. */
 const PATH_ELLIPSIS = String.fromCodePoint(0x2026);
-/**
- * First strong isolate and pop directional isolate. A name between the two
- * keeps its own direction and gives none to what is around it.
- */
-const FSI = String.fromCodePoint(0x2068);
-const PDI = String.fromCodePoint(0x2069);
 
 /** As many of the folders above a folder as a path has, the nearest ones. */
 export const MAX_PATH_FOLDERS = 8;
@@ -283,7 +284,7 @@ export function SearchResults({
                 {folder.visibility === "shared" ? <SharedFolderIcon /> : <FolderIcon />}
               </span>
               <span className="tree-label" title={pathWritten(path, folder.name)}>
-                {folder.name}
+                {listedName(folder.name)}
               </span>
               {path.names.length > 0 && (
                 <span className="tree-meta tree-path" dir="ltr" title={pathWritten(path)}>
@@ -329,9 +330,9 @@ export function SearchResults({
             <SessionIconComponent iconKey={s.icon} />
           </span>
           <span className={`tree-label${s.visibility === "shared" ? " tree-label-shared" : ""}`}>
-            {s.name}
+            {listedName(s.name)}
           </span>
-          <span className="tree-meta">{s.hostname}</span>
+          <span className="tree-meta">{hostAsWritten(s.hostname)}</span>
         </div>
       ))}
     </>

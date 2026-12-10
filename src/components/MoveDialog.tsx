@@ -1,6 +1,7 @@
 import React, { useCallback, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { DialogKeys } from "./DialogKeys";
+import { listedName } from "../displayText";
 import type { Folder } from "../stores/sessionStore";
 import { CustomSelect } from "./CustomSelect";
 
@@ -23,7 +24,7 @@ export function MoveDialog({
   const options = useMemo(() => {
     const opts = folders
       .filter((f) => f.id !== excludeId)
-      .map((f) => ({ value: f.id, label: f.name }));
+      .map((f) => ({ value: f.id, label: listedName(f.name) }));
     if (showRoot) opts.unshift({ value: "__root__", label: t("dialog.root") });
     return opts;
   }, [folders, excludeId, showRoot, t]);

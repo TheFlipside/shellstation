@@ -8,6 +8,9 @@ import { describe, expect, it } from "vitest";
 import {
   PATH_SEPARATOR_CHAR,
   hostAsWritten,
+  listedName,
+  messageAsWritten,
+  nameAndHostAsWritten,
   pathNameAsWritten,
   shownAsWritten,
   typedAsWritten,
@@ -72,6 +75,39 @@ describe("shownAsWritten", () => {
     // The cut is of the text as written, so no written-out code point is
     // cut in two.
     expect(shownAsWritten("ab\u202ecd", 3)).toBe("ab\\u{202E}…");
+  });
+});
+
+describe("listedName", () => {
+  it("shows every name the app saves whole, and cuts a longer one", () => {
+    expect(listedName("Büro ✓")).toBe("Büro ✓");
+    expect(listedName("a".repeat(255))).toBe("a".repeat(255));
+    expect(listedName("a".repeat(256))).toBe(`${"a".repeat(255)}…`);
+    expect(listedName("\u202eevil")).toBe("\\u{202E}evil");
+  });
+});
+
+describe("nameAndHostAsWritten", () => {
+  it("keeps a name between isolates and a host in printable ASCII", () => {
+    const [open, close] = [String.fromCodePoint(0x2068), String.fromCodePoint(0x2069)];
+    expect(nameAndHostAsWritten("core", "core.example")).toBe(`${open}core${close} (core.example)`);
+    // An isolate's end in the name does not end the one around it.
+    expect(nameAndHostAsWritten(`a${close}b`, "b\u0430r")).toBe(
+      `${open}a\\u{2069}b${close} (b\\u{0430}r)`,
+    );
+  });
+});
+
+describe("messageAsWritten", () => {
+  it("writes out what would change how it displays, and puts it on one line", () => {
+    expect(messageAsWritten('no "a\u202eb"')).toBe('no "a\\u{202E}b"');
+    expect(messageAsWritten("one\r\n\ttwo\u0007")).toBe("one two\\u{0007}");
+  });
+
+  it("keeps the backend's longest message whole and cuts one of any length", () => {
+    const longest = "h".repeat(6500);
+    expect(messageAsWritten(longest)).toBe(longest);
+    expect(messageAsWritten("h".repeat(100_000))).toHaveLength(8001);
   });
 });
 

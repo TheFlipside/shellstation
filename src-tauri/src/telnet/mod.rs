@@ -9,6 +9,7 @@ use tokio::sync::{mpsc, watch, Mutex, Semaphore};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
+use crate::login_pins::ascii_for_message;
 use crate::ssh::{ResizeRequest, SESSION_CLOSED_ERROR};
 
 // ── Telnet protocol constants (RFC 854 / RFC 1073) ─────────────────
@@ -216,7 +217,12 @@ pub async fn establish_telnet_connection(
         Some(
             tokio::time::timeout_at(deadline, crate::ssh::resolve_unrestricted(&host, port))
                 .await
-                .map_err(|_| format!("Cannot resolve host '{host}': timed out"))??,
+                .map_err(|_| {
+                    format!(
+                        "Cannot resolve host '{}': timed out",
+                        ascii_for_message(&host)
+                    )
+                })??,
         )
     } else {
         None
@@ -231,7 +237,12 @@ pub async fn establish_telnet_connection(
         }
     })
     .await
-    .map_err(|_| format!("Telnet connection to {host}:{port} timed out"))?
+    .map_err(|_| {
+        format!(
+            "Telnet connection to {}:{port} timed out",
+            ascii_for_message(&host)
+        )
+    })?
     .map_err(|e| sanitize_telnet_error(&e.to_string()))?;
 
     let (read_half, write_half) = stream.into_split();

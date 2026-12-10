@@ -53,6 +53,28 @@ describe("HostVerifyDialog translations", () => {
     },
   );
 
+  it("shows a host in printable ASCII, so that it does not pass for another", async () => {
+    const i18n = await englishAsInTheApp();
+    const request: HostVerifyRequest = {
+      sessionId: "s1",
+      // A Cyrillic letter for the Latin a.
+      host: `b${String.fromCodePoint(0x430)}stion.example`,
+      port: 22,
+      fingerprint: "SHA256:offered",
+      keyType: "ssh-ed25519",
+      status: "new",
+      knownKeys: [],
+    };
+    const { container } = render(
+      <I18nextProvider i18n={i18n}>
+        <HostVerifyDialog request={request} onRespond={() => undefined} />
+      </I18nextProvider>,
+    );
+    expect(container.querySelector("#hv-text strong")?.textContent).toBe(
+      "b\\u{0430}stion.example:22",
+    );
+  });
+
   it("shows key types in the explanation as text", async () => {
     const i18n = await englishAsInTheApp();
     const request: HostVerifyRequest = {
