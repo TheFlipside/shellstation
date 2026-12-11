@@ -1,6 +1,7 @@
 import React, { useCallback, useState } from "react";
 import { Trans, useTranslation } from "react-i18next";
 import { hostAsWritten, hostTextAsWritten, typedAsWritten } from "../displayText";
+import { useJustShown } from "../hooks/useJustShown";
 import { DialogKeys } from "./DialogKeys";
 
 export interface KbdInteractivePrompt {
@@ -73,12 +74,17 @@ export function KbdInteractiveDialog({
     onRespond(request.sessionId, null);
   }, [onRespond, request.sessionId]);
 
+  // A second click or Enter meant for the prompt before must not answer this
+  // one with nothing. What was entered here, as a pasted code, is meant for
+  // it however soon it comes.
+  const justShown = useJustShown(request.sessionId);
   const handleSubmit = useCallback(
     (e: React.SyntheticEvent) => {
       e.preventDefault();
+      if (justShown() && values.every((value) => value === "")) return;
       onRespond(request.sessionId, values);
     },
-    [onRespond, request.sessionId, values],
+    [justShown, onRespond, request.sessionId, values],
   );
 
   const handleChange = useCallback((index: number, value: string) => {

@@ -5,7 +5,8 @@
  * user types a password. The contract pinned here: the app says itself which
  * host asks, the host's text stays in its frame and is told from the app's,
  * what would change how text displays is written out, a cancel is no answer,
- * and what is typed for one host is never in the prompt of another.
+ * what is typed for one host is never in the prompt of another, and a second
+ * click meant for one prompt does not answer the next.
  */
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { act, fireEvent, render, screen } from "@testing-library/react";
@@ -39,7 +40,14 @@ const request: KbdInteractiveRequest = {
 
 let i18n: typeof i18next;
 
+/** What the clock shows. It goes on by a second each time it is read. */
+let now: number;
+let step: number;
+
 beforeEach(async () => {
+  now = 0;
+  step = 1000;
+  vi.spyOn(performance, "now").mockImplementation(() => (now += step));
   vi.mocked(invoke).mockClear();
   i18n = i18next.createInstance();
   // As in the app, which turns the escaping off.
@@ -227,6 +235,59 @@ describe("login prompts that wait for each other", () => {
       { id: "s1", responses: ["secret of the first"] },
       { id: sessionId, responses: [""] },
     ]);
+  });
+
+  it.each(["click", "Enter"])("does not answer the next one on a second %s", (how) => {
+    step = 0;
+    // As the webview does, which clicks the form's button at an Enter in it.
+    const answer = (): void => {
+      if (how === "click" || fireEvent.keyDown(field(), { key: "Enter" }))
+        fireEvent.click(screen.getByText("Submit"));
+    };
+    ask({ host: "first.example" }, { sessionId: "s2", host: "second.example" });
+    fireEvent.change(field(), { target: { value: "secret" } });
+    answer();
+    expect(appText()).toContain("second.example");
+    now += 499;
+    answer();
+    expect(appText()).toContain("second.example");
+    expect(invoke).toHaveBeenCalledTimes(1);
+    // An empty answer can be meant, once the prompt has been seen.
+    now += 1;
+    answer();
+    expect(invoke).toHaveBeenLastCalledWith("ssh_kbd_interactive_response", {
+      id: "s2",
+      responses: [""],
+    });
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it("takes what was entered at once, and a cancel", () => {
+    step = 0;
+    const notice = { prompts: [] };
+    ask({}, { sessionId: "s2" }, { sessionId: "s3", ...notice }, { sessionId: "s4", ...notice });
+    for (const id of ["s1", "s2"]) {
+      fireEvent.change(field(), { target: { value: `code for ${id}` } });
+      fireEvent.click(screen.getByText("Submit"));
+      expect(invoke).toHaveBeenLastCalledWith("ssh_kbd_interactive_response", {
+        id,
+        responses: [`code for ${id}`],
+      });
+    }
+    // A notice without a question counts as nothing entered.
+    fireEvent.click(screen.getByText("Submit"));
+    expect(invoke).toHaveBeenCalledTimes(2);
+    fireEvent.click(screen.getByText("Cancel"));
+    expect(invoke).toHaveBeenLastCalledWith("ssh_kbd_interactive_response", {
+      id: "s3",
+      responses: null,
+    });
+    now += 500;
+    fireEvent.click(screen.getByText("Submit"));
+    expect(invoke).toHaveBeenLastCalledWith("ssh_kbd_interactive_response", {
+      id: "s4",
+      responses: [],
+    });
   });
 
   it("sends a cancel as no answers at all", () => {

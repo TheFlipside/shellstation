@@ -1,6 +1,7 @@
 import React, { useCallback, useLayoutEffect, useRef } from "react";
 import { Trans, useTranslation } from "react-i18next";
 import { hostAsWritten } from "../displayText";
+import { useJustShown } from "../hooks/useJustShown";
 import { DialogKeys } from "./DialogKeys";
 
 /** What known_hosts has on record for the host (`HostKeyStatus` in Rust). */
@@ -29,12 +30,6 @@ interface HostVerifyDialogProps {
   request: HostVerifyRequest;
   onRespond: (sessionId: string, accept: boolean) => void;
 }
-
-/**
- * How long a prompt takes no Accept after it has come up, in milliseconds:
- * longer than the second click of a double click takes.
- */
-const SETTLE_MS = 500;
 
 /** Title, explanation and closing question for each status but "new". */
 const WARNINGS = {
@@ -80,17 +75,13 @@ export function HostVerifyDialog({ request, onRespond }: HostVerifyDialogProps):
   const handleReject = useCallback(() => {
     onRespond(request.sessionId, false);
   }, [onRespond, request.sessionId]);
-  // The prompt for the next host comes up where the last one was, at the
-  // click or the Enter that answered it. The second click of a double click
-  // must not accept a key that no one has seen.
-  const shownAt = useRef(Infinity);
-  useLayoutEffect(() => {
-    shownAt.current = performance.now();
-  }, [request.sessionId]);
+  // The second click of a double click on the prompt before must not accept
+  // a key that no one has seen.
+  const justShown = useJustShown(request.sessionId);
   const handleAccept = useCallback(() => {
-    if (performance.now() - shownAt.current < SETTLE_MS) return;
+    if (justShown()) return;
     onRespond(request.sessionId, true);
-  }, [onRespond, request.sessionId]);
+  }, [justShown, onRespond, request.sessionId]);
   const warning = warningFor(request.status);
   // DialogKeys takes Enter before a focused button sees it, so a focused
   // button in this dialog gets the click. Otherwise Enter accepts only a

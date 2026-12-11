@@ -96,6 +96,8 @@ All notable changes to this project are documented in this file.
 
   Covered by new tests of the prompts in the window (`TerminalTabs.prompts.test.tsx`) and, in the backend, of the wait for an answer and of the connect timeout, also against a server in the test. Not tried in the app itself.
 
+- **A double click on Submit in a login prompt no longer answers the next prompt.** Listed under **Known issues** until now. The next login prompt comes up right where the last one was, so the second click, or an Enter pressed twice, sent it an empty answer, and that host's login failed or asked again. For the first half second a login prompt now takes no answer in which nothing has been entered. What is entered is sent however soon it comes, as a pasted one-time code, and so is an empty answer after that time. Covered by new tests in `KbdInteractiveDialog.test.tsx`. Not tried in the app itself.
+
 ### Known issues
 
 Issues that are still to be addressed. Those that are kept as they are, by decision or because the app cannot prevent them, and are not to be fixed, are in `KNOWN_ISSUES.md`; a mention of **Known issues** in an earlier entry of this file can be to one that is there now.
@@ -106,7 +108,7 @@ Issues that are still to be addressed. Those that are kept as they are, by decis
 
 - While a host key prompt or a login prompt is open, nothing is read from the host: russh waits for the answer before it goes on with the connection. So a host that hangs up meanwhile, as many do when a login takes long, is not noticed. The prompt stays open, for 60 seconds at the most, and an answer ends in an error. For the same reason a login that is cancelled, or whose time is up, sends the host no disconnect message, and the app waits 3 seconds for the connection to close before it says that the session failed; the connection is closed after that. Pre-existing; found while fixing the prompts whose time is up (see **Fixed**).
 
-- A double click on **Submit** in a login prompt can answer the next one as well, which comes up in the same place: that host gets an empty answer, and its login fails or asks again. Nothing typed for another host is sent, since each prompt starts empty. A host key prompt takes no such second click (see **Fixed**). Pre-existing; found by the pre-commit audit of the prompts whose time is up.
+- A double click on **Cancel** in a login prompt, or on **Reject** in a host key prompt, can end the next prompt of its kind as well, which comes up in the same place, and so can Escape pressed twice. That session then fails with a message and has to be opened again. No key is trusted by it and nothing is sent to a host. A second click on **Accept** or **Submit** does nothing (see **Fixed**). Pre-existing; found while fixing the double click on **Submit**.
 
 - The 60 seconds of a host key prompt or a login prompt run from when it is sent to the window, also while it waits there for other prompts to be answered. Where several sessions ask at the same time, one can thus have little time left when it is shown, or fail without having been shown. Its session then fails with a message and has to be opened again. Pre-existing; it was part of the known issue about prompts that stayed open (see **Fixed**).
 
