@@ -490,26 +490,63 @@ const RLS_TABLES: [&str; 4] = ["folders", "sessions", MAPPING_TABLES[0], MAPPING
 /// see [`setup_postgres_rls`].
 const MIGRATIONS_TABLE: &str = "_sqlx_migrations";
 
-/// What anyone but its owner holds on [`MIGRATIONS_TABLE`] beyond reading
-/// it, as a subquery with a row for each: `grantee` is who, with 0 for
-/// everyone, `privilege_type` what, and `col` the column where it is held on
-/// one column alone, which the server keeps apart from what is held on the
-/// table. A table or column that nobody was granted anything on has no list
-/// to go through.
-fn migrations_table_writers() -> String {
-    let table = format!("'{MIGRATIONS_TABLE}'::pg_catalog.regclass::pg_catalog.oid");
+/// The tables of the central database that the app does not use. They are
+/// there because the migrations are shared with `SQLite`: in `PostgreSQL`
+/// mode each user's local database has the ones that are read and written
+/// (`CredentialDbState`, `LoginSequenceDbState`), in every version there has
+/// been. They have no row-level security, so whoever held privileges on them
+/// could read and change what anyone put there, and a row in `credentials`
+/// refers to a session: its foreign key, which is checked without row-level
+/// security, told whether a session of that ID exists, and kept it from being
+/// deleted while the transaction was open. Nobody but their owner therefore
+/// holds anything on them; see [`setup_postgres_rls`]. A later version may
+/// drop them, so one that is not there is as it should be.
+///
+/// `highlight_profiles` is not one of them: a first start reads it, and
+/// versions before 0.40.0 keep their profiles in it.
+const UNUSED_TABLES: [&str; 3] = ["credentials", "credential_profiles", "login_sequences"];
+
+/// The tables on which [`setup_postgres_rls`] revokes what others than their
+/// owner hold: all of it, or, on [`MIGRATIONS_TABLE`], what goes beyond
+/// reading.
+fn owner_only_tables() -> impl Iterator<Item = &'static str> {
+    std::iter::once(MIGRATIONS_TABLE).chain(UNUSED_TABLES)
+}
+
+/// The `oid` of one of [`owner_only_tables`]. Where one of
+/// [`UNUSED_TABLES`] is not there it is NULL, and nothing is asked of that
+/// table; without [`MIGRATIONS_TABLE`] the statement fails.
+fn owner_only_table_oid(table: &str) -> String {
+    if table == MIGRATIONS_TABLE {
+        format!("'{table}'::pg_catalog.regclass::pg_catalog.oid")
+    } else {
+        format!("pg_catalog.to_regclass('{table}')::pg_catalog.oid")
+    }
+}
+
+/// What anyone but its owner holds on one of [`owner_only_tables`] that they
+/// should not, as a subquery with a row for each: `grantee` is who, with 0
+/// for everyone, `privilege_type` what, and `col` the column where it is held
+/// on one column alone, which the server keeps apart from what is held on
+/// the table. A table or column that nobody was granted anything on has no
+/// list to go through.
+fn held_by_others(table: &str) -> String {
+    let oid = owner_only_table_oid(table);
+    let but_reading = if table == MIGRATIONS_TABLE {
+        " AND a.privilege_type <> 'SELECT'"
+    } else {
+        ""
+    };
     format!(
         "(SELECT a.grantee, a.privilege_type, NULL::pg_catalog.name AS col \
             FROM pg_catalog.pg_class c, pg_catalog.aclexplode(c.relacl) a \
-           WHERE c.oid = {table} \
-             AND a.grantee <> c.relowner AND a.privilege_type <> 'SELECT' \
+           WHERE c.oid = {oid} AND a.grantee <> c.relowner{but_reading} \
           UNION ALL \
           SELECT a.grantee, a.privilege_type, t.attname \
             FROM pg_catalog.pg_class c \
             JOIN pg_catalog.pg_attribute t ON t.attrelid = c.oid, \
                  pg_catalog.aclexplode(t.attacl) a \
-           WHERE c.oid = {table} \
-             AND a.grantee <> c.relowner AND a.privilege_type <> 'SELECT')"
+           WHERE c.oid = {oid} AND a.grantee <> c.relowner{but_reading})"
     )
 }
 
@@ -1074,46 +1111,45 @@ async fn setup_postgres_rls(pool: &sqlx::PgPool) -> Result<(), String> {
     let mut failed: Vec<String> = Vec::new();
 
     // The table of applied migrations is the owning role's to write and
-    // everyone else's to read (`MIGRATIONS_TABLE`). The admin guide's grants
-    // for regular roles are on all tables of the schema, and until this step
-    // existed they included writing to this one, so whatever anyone but its
-    // owner holds beyond `SELECT`, on the table or on one of its columns, is
+    // everyone else's to read (`MIGRATIONS_TABLE`), and the tables the app
+    // does not use are no one else's at all (`UNUSED_TABLES`). The admin
+    // guide's grants for regular roles are on all tables of the schema, and
+    // until this step existed they included these, so whatever anyone but
+    // the owner holds beyond that, on the table or on one of its columns, is
     // revoked, at every start, together with what a role that could pass
-    // its grant on has passed on. A
-    // privilege is named as the server names it, so one that a later version
-    // adds is revoked as well. Nothing is revoked where nothing is held, so
-    // a start that finds the table as it should be takes no lock on it. A
-    // `REVOKE` locks it as a reader does: it holds up no one, and waits only
-    // for a lock against every other use, on which it gives up like any
-    // other step.
-    let writers = migrations_table_writers();
-    let read_only = format!(
-        "DO $$ DECLARE held record; BEGIN \
-             FOR held IN \
-                 SELECT DISTINCT w.grantee, w.privilege_type, w.col FROM {writers} w \
-             LOOP \
-                 EXECUTE pg_catalog.format( \
-                     'REVOKE %s%s ON {MIGRATIONS_TABLE} FROM %s CASCADE', \
-                     held.privilege_type, \
-                     CASE WHEN held.col IS NULL THEN '' \
-                          ELSE pg_catalog.format(' (%I)', held.col) END, \
-                     CASE WHEN held.grantee = 0::pg_catalog.oid THEN 'PUBLIC' \
-                          ELSE pg_catalog.format('%I', \
-                              (SELECT r.rolname FROM pg_catalog.pg_roles r \
-                               WHERE r.oid = held.grantee)) END); \
-             END LOOP; \
-         END $$"
-    );
-    if let Err(failure) = rls_setup_step(
-        pool,
-        &format!("privileges on {MIGRATIONS_TABLE}"),
-        &read_only,
-    )
-    .await
-    {
-        failed.push(failure.message);
-        if failure.ends == RlsStepEnds::Setup {
-            return Err(failed.join("; "));
+    // its grant on has passed on. A privilege is named as the server names
+    // it, so one that a later version adds is revoked as well. Nothing is
+    // revoked where nothing is held, so a start that finds the table as it
+    // should be takes no lock on it. A `REVOKE` locks it as a reader does:
+    // it holds up no one, and waits only for a lock against every other use,
+    // on which it gives up like any other step. Deleting a session still
+    // deletes its row in `credentials`, whoever deletes it: the server does
+    // that as the table's owner.
+    for table in owner_only_tables() {
+        let held = held_by_others(table);
+        let revoke = format!(
+            "DO $$ DECLARE held record; BEGIN \
+                 FOR held IN \
+                     SELECT DISTINCT w.grantee, w.privilege_type, w.col FROM {held} w \
+                 LOOP \
+                     EXECUTE pg_catalog.format( \
+                         'REVOKE %s%s ON {table} FROM %s CASCADE', \
+                         held.privilege_type, \
+                         CASE WHEN held.col IS NULL THEN '' \
+                              ELSE pg_catalog.format(' (%I)', held.col) END, \
+                         CASE WHEN held.grantee = 0::pg_catalog.oid THEN 'PUBLIC' \
+                              ELSE pg_catalog.format('%I', \
+                                  (SELECT r.rolname FROM pg_catalog.pg_roles r \
+                                   WHERE r.oid = held.grantee)) END); \
+                 END LOOP; \
+             END $$"
+        );
+        if let Err(failure) = rls_setup_step(pool, &format!("privileges on {table}"), &revoke).await
+        {
+            failed.push(failure.message);
+            if failure.ends == RlsStepEnds::Setup {
+                return Err(failed.join("; "));
+            }
         }
     }
 
@@ -1510,8 +1546,9 @@ struct RlsGap {
 /// anyone but the owning role holds on the functions' schema, so the check
 /// asks whether anyone does. The same goes for the table of applied
 /// migrations ([`MIGRATIONS_TABLE`]), on which the setup leaves everyone but
-/// its owner no more than reading: the check asks whether anyone holds more,
-/// and whether the table is the owning role's.
+/// its owner no more than reading, and for the tables the app does not use
+/// ([`UNUSED_TABLES`]), on which it leaves them nothing: the check asks
+/// whether anyone holds more, and whether the tables are the owning role's.
 ///
 /// An empty answer says that the setup's parts are there, not that nothing
 /// else is. What a policy of the setup's name says is not read, and neither
@@ -1654,25 +1691,25 @@ async fn check_postgres_rls(pool: &sqlx::PgPool) -> Result<Vec<RlsGap>, String> 
         ));
     }
 
-    // The table of applied migrations is the owning role's, and no one else
-    // holds more on it than reading it.
-    asked.push((
-        Some(MIGRATIONS_TABLE),
-        format!("table {MIGRATIONS_TABLE}, which is not the owning role's"),
-        format!(
-            "EXISTS (SELECT 1 FROM pg_catalog.pg_class c \
-                     WHERE c.oid = {} AND c.relowner = {owning_role})",
-            oid(MIGRATIONS_TABLE)
-        ),
-    ));
-    asked.push((
-        Some(MIGRATIONS_TABLE),
-        format!("privileges on {MIGRATIONS_TABLE}"),
-        format!(
-            "NOT EXISTS (SELECT 1 FROM {} w)",
-            migrations_table_writers()
-        ),
-    ));
+    // The table of applied migrations and the tables the app does not use
+    // are the owning role's, and no one else holds more on them than reading
+    // the first. An unused one that is not there is as it should be.
+    for table in owner_only_tables() {
+        asked.push((
+            Some(table),
+            format!("table {table}, which is not the owning role's"),
+            format!(
+                "NOT EXISTS (SELECT 1 FROM pg_catalog.pg_class c \
+                             WHERE c.oid = {} AND c.relowner <> {owning_role})",
+                owner_only_table_oid(table)
+            ),
+        ));
+        asked.push((
+            Some(table),
+            format!("privileges on {table}"),
+            format!("NOT EXISTS (SELECT 1 FROM {} w)", held_by_others(table)),
+        ));
+    }
 
     // Each question has an answer; one that came back without would be a
     // part that is not in place. A table that is not there fails the whole
@@ -1705,13 +1742,13 @@ async fn check_postgres_rls(pool: &sqlx::PgPool) -> Result<Vec<RlsGap>, String> 
 }
 
 /// What the window is told of `gaps`: the tables they are on, in the order
-/// of [`RLS_TABLES`] and with [`MIGRATIONS_TABLE`] after them, and whether
+/// of [`RLS_TABLES`] and with [`owner_only_tables`] after them, and whether
 /// the trigger functions are among them.
 fn rls_gaps_status(gaps: &[RlsGap]) -> commands::RlsSetupStatus {
     commands::RlsSetupStatus::Incomplete {
         tables: RLS_TABLES
             .into_iter()
-            .chain([MIGRATIONS_TABLE])
+            .chain(owner_only_tables())
             .filter(|table| gaps.iter().any(|gap| gap.table == Some(*table)))
             .map(str::to_string)
             .collect(),
@@ -4076,7 +4113,9 @@ mod tests {
         };
         assert_eq!(app.bulk_edit_sessions(top, edit).await, Ok(2));
 
-        // What the central database keeps of earlier versions.
+        // The tables of the central database that the app does not use: only
+        // the role that owns them gets to them (`UNUSED_TABLES`).
+        let unused = PostgresProvider::new(owner.clone());
         let credential = Credential {
             id,
             session_id: target,
@@ -4084,11 +4123,11 @@ mod tests {
             auth_type: "password".to_string(),
             keychain_ref: "ref".to_string(),
         };
-        app.upsert_credential(credential.clone()).await.unwrap();
-        app.upsert_credential(credential).await.unwrap();
-        assert!(app.get_credential(target).await.unwrap().is_some());
-        assert_eq!(app.list_all_credentials().await.unwrap().len(), 1);
-        app.delete_credential(target).await.unwrap();
+        unused.upsert_credential(credential.clone()).await.unwrap();
+        unused.upsert_credential(credential).await.unwrap();
+        assert!(unused.get_credential(target).await.unwrap().is_some());
+        assert_eq!(unused.list_all_credentials().await.unwrap().len(), 1);
+        unused.delete_credential(target).await.unwrap();
 
         let profile = NewCredentialProfile {
             name: "key".to_string(),
@@ -4096,18 +4135,19 @@ mod tests {
             username: "admin".to_string(),
             key_path: "id".to_string(),
         };
-        let profile = app.create_credential_profile(profile).await.unwrap().id;
+        let profile = unused.create_credential_profile(profile).await.unwrap().id;
         let update = UpdateCredentialProfile {
             name: Some("other".to_string()),
             ..UpdateCredentialProfile::default()
         };
-        app.update_credential_profile(profile, update)
+        unused
+            .update_credential_profile(profile, update)
             .await
             .unwrap();
-        assert_eq!(app.list_credential_profiles().await.unwrap().len(), 1);
-        let found = app.get_credential_profile(profile).await.unwrap();
+        assert_eq!(unused.list_credential_profiles().await.unwrap().len(), 1);
+        let found = unused.get_credential_profile(profile).await.unwrap();
         assert_eq!(found.unwrap().name, "other");
-        app.delete_credential_profile(profile).await.unwrap();
+        unused.delete_credential_profile(profile).await.unwrap();
 
         let highlight = NewHighlightProfile {
             name: "colours".to_string(),
@@ -4148,16 +4188,19 @@ mod tests {
                 append_cr: true,
             }],
         };
-        let sequence = app.create_login_sequence(sequence).await.unwrap().id;
+        let sequence = unused.create_login_sequence(sequence).await.unwrap().id;
         let update = UpdateLoginSequence {
             name: Some("other".to_string()),
             ..UpdateLoginSequence::default()
         };
-        app.update_login_sequence(sequence, update).await.unwrap();
-        assert_eq!(app.list_login_sequences().await.unwrap().len(), 1);
-        let found = app.get_login_sequence(sequence).await.unwrap();
+        unused
+            .update_login_sequence(sequence, update)
+            .await
+            .unwrap();
+        assert_eq!(unused.list_login_sequences().await.unwrap().len(), 1);
+        let found = unused.get_login_sequence(sequence).await.unwrap();
         assert_eq!(found.unwrap().name, "other");
-        app.delete_login_sequence(sequence).await.unwrap();
+        unused.delete_login_sequence(sequence).await.unwrap();
 
         app.delete_session(target).await.unwrap();
         app.delete_folder(top).await.unwrap();
@@ -7850,20 +7893,28 @@ mod tests {
         // policies and row-level security four times. None of it is there
         // in another version's shape, and nothing is there that is to go.
         // And the grant above, as the admin guide had it, lets the two users
-        // write to the table of applied migrations.
+        // write to the table of applied migrations, and to the tables the
+        // app does not use.
         let gaps = check_postgres_rls(&user).await.unwrap();
-        assert_eq!(gaps.len(), 5 + 2 + 2 + 7 + 8 + 4 + 1, "{gaps:?}");
+        assert_eq!(gaps.len(), 5 + 2 + 2 + 7 + 8 + 4 + 4, "{gaps:?}");
         assert!(gaps.iter().all(|gap| !gap.what.contains(", which is")));
-        assert_eq!(
-            gaps.last().map(|gap| gap.what.as_str()),
-            Some("privileges on _sqlx_migrations")
-        );
+        let granted_on_all_tables = [
+            "privileges on _sqlx_migrations",
+            "privileges on credentials",
+            "privileges on credential_profiles",
+            "privileges on login_sequences",
+        ];
+        assert!(gaps
+            .iter()
+            .map(|gap| gap.what.as_str())
+            .skip(gaps.len() - 4)
+            .eq(granted_on_all_tables));
         assert_eq!(
             rls_gaps_status(&gaps),
             RlsSetupStatus::Incomplete {
                 tables: RLS_TABLES
                     .into_iter()
-                    .chain([MIGRATIONS_TABLE])
+                    .chain(owner_only_tables())
                     .map(str::to_string)
                     .collect(),
                 functions: true,
@@ -8161,8 +8212,25 @@ mod tests {
                     "GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public \
                      TO {alice}, {bob}"
                 )],
-                vec!["privileges on _sqlx_migrations"],
+                granted_on_all_tables.to_vec(),
                 vec![],
+            ),
+            // Anything at all on a table the app does not use, reading one
+            // column included.
+            (
+                vec![format!("GRANT SELECT ON login_sequences TO {bob}")],
+                vec!["privileges on login_sequences"],
+                vec![],
+            ),
+            (
+                vec!["GRANT SELECT (username) ON credentials TO PUBLIC".into()],
+                vec!["privileges on credentials"],
+                vec![],
+            ),
+            (
+                vec![format!("ALTER TABLE credential_profiles OWNER TO {bob}")],
+                vec!["table credential_profiles, which is not the owning role's"],
+                vec![format!("ALTER TABLE credential_profiles OWNER TO {admin}")],
             ),
             // On one column alone, which the server keeps apart from what is
             // held on the table.
@@ -8221,12 +8289,81 @@ mod tests {
         assert!(pg_migrations_up_to_date(&user).await.unwrap());
         // Nor lock it against anyone who reads it, which takes more than
         // reading it oneself.
-        let mut locking = user.begin().await.unwrap();
-        let locked = sqlx::query("LOCK TABLE _sqlx_migrations IN ACCESS EXCLUSIVE MODE")
-            .execute(&mut *locking)
-            .await;
-        assert!(refused(locked, "permission denied"));
-        locking.rollback().await.unwrap();
+        // A table the app does not use it cannot lock at all.
+        for lock in [
+            "LOCK TABLE _sqlx_migrations IN ACCESS EXCLUSIVE MODE",
+            "LOCK TABLE credentials IN ACCESS SHARE MODE",
+        ] {
+            let mut locking = user.begin().await.unwrap();
+            let locked = sqlx::query(lock).execute(&mut *locking).await;
+            assert!(refused(locked, "permission denied"), "{lock}");
+            locking.rollback().await.unwrap();
+        }
+
+        // The tables the app does not use are closed to a regular user. A
+        // row in `credentials` told whether the session it names exists, by
+        // the foreign key's answer, and held it while it was written.
+        for sql in [
+            "INSERT INTO credentials (id, session_id, username, auth_type, keychain_ref) \
+             VALUES ('c', 's', '', 'password', '')",
+            "SELECT id FROM credentials",
+            "DELETE FROM credentials",
+            "SELECT name FROM credential_profiles",
+            "UPDATE credential_profiles SET name = 'x'",
+            "SELECT steps FROM login_sequences",
+            "UPDATE login_sequences SET steps = '[]'",
+        ] {
+            assert!(
+                refused(pg_exec(&user, sql).await, "permission denied"),
+                "{sql}"
+            );
+        }
+        // A session of the user's own that has a row there, from before, can
+        // still be deleted by them, and the row goes with it.
+        for sql in [
+            "INSERT INTO folders (id, name, owner) VALUES ('f', 'f', current_user)",
+            "INSERT INTO sessions (id, folder_id, name, hostname, username, owner) \
+             VALUES ('s', 'f', 's', 'h', '', current_user)",
+        ] {
+            pg_exec(&user, sql).await.unwrap();
+        }
+        pg_exec(
+            &server,
+            "INSERT INTO credentials (id, session_id, username, auth_type, keychain_ref) \
+             VALUES ('c', 's', '', 'password', '')",
+        )
+        .await
+        .unwrap();
+        pg_exec(&user, "DELETE FROM sessions WHERE id = 's'")
+            .await
+            .unwrap();
+        pg_exec(&user, "DELETE FROM folders WHERE id = 'f'")
+            .await
+            .unwrap();
+        assert_eq!(pg_count(&server, "SELECT count(*) FROM sessions").await, 0);
+        assert_eq!(
+            pg_count(&server, "SELECT count(*) FROM credentials").await,
+            0
+        );
+
+        // A later version may drop them: one that is not there is nothing
+        // missing, and the setup gets past it.
+        pg_exec(&server, "ALTER TABLE login_sequences RENAME TO gone")
+            .await
+            .unwrap();
+        assert_eq!(missing(&user).await, Vec::<String>::new());
+        setup_postgres_rls(&owner).await.unwrap();
+        pg_exec(&server, "ALTER TABLE gone RENAME TO login_sequences")
+            .await
+            .unwrap();
+        // Without the table of applied migrations the check has no answer.
+        pg_exec(&server, "ALTER TABLE _sqlx_migrations RENAME TO gone")
+            .await
+            .unwrap();
+        assert!(check_postgres_rls(&user).await.is_err());
+        pg_exec(&server, "ALTER TABLE gone RENAME TO _sqlx_migrations")
+            .await
+            .unwrap();
 
         // Nor does a start need to: one that finds every migration applied
         // leaves a checksum alone that differs by its line endings, and the

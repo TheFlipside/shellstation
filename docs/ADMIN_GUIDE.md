@@ -71,6 +71,8 @@ GRANT USAGE ON SCHEMA public TO shellstation_users;
 GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO shellstation_users;
 -- The table of applied migrations is the admin role's to write (section 5)
 REVOKE INSERT, UPDATE, DELETE ON _sqlx_migrations FROM shellstation_users;
+-- ShellStation does not use these three (section 5)
+REVOKE ALL PRIVILEGES ON credentials, credential_profiles, login_sequences FROM shellstation_users;
 GRANT USAGE ON ALL SEQUENCES IN SCHEMA public TO shellstation_users;
 ALTER DEFAULT PRIVILEGES FOR ROLE shellstation_admin IN SCHEMA public
     GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO shellstation_users;
@@ -110,6 +112,8 @@ GRANT USAGE ON SCHEMA public TO jdoe;
 GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO jdoe;
 -- The table of applied migrations is the admin role's to write (section 5)
 REVOKE INSERT, UPDATE, DELETE ON _sqlx_migrations FROM jdoe;
+-- ShellStation does not use these three (section 5)
+REVOKE ALL PRIVILEGES ON credentials, credential_profiles, login_sequences FROM jdoe;
 GRANT USAGE ON ALL SEQUENCES IN SCHEMA public TO jdoe;
 
 -- Ensure future tables (from migrations) are also accessible
@@ -155,6 +159,8 @@ REVOKE CREATE ON SCHEMA public FROM shellstation_users;
 REVOKE ALL PRIVILEGES ON ALL TABLES IN SCHEMA public FROM shellstation_users;
 GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO shellstation_users;
 REVOKE INSERT, UPDATE, DELETE ON public._sqlx_migrations FROM shellstation_users;
+REVOKE ALL PRIVILEGES ON public.credentials, public.credential_profiles, public.login_sequences
+    FROM shellstation_users;
 REVOKE ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA public FROM shellstation_users;
 GRANT USAGE ON ALL SEQUENCES IN SCHEMA public TO shellstation_users;
 
@@ -409,7 +415,7 @@ No other role can apply a migration: PostgreSQL leaves altering a table to its o
 
 So when a release's notes mention a change to the RLS setup, start one instance with the owning role's credentials once after updating. Until you do, the change is not in effect for anyone. For the release that adds these triggers, that means any user can still take over, move or delete other users' shared items. For the release that leaves shared items to their owner (below), it means any user can still rewrite them. For the release that keeps a jump host with its session's owner (below), it means a statement of a user's own can still name another user's session as a jump host; ShellStation itself already refuses to set one, and to connect through one.
 
-**The check at each start:** ShellStation does not take the setup for granted. At every start, whichever role it is, it looks in the catalog for what its version's setup applies: row-level security on the four tables, the policies, the triggers and the functions they call, the constraint on visibility, and the primary key of the two mapping tables ([DESIGN.md §4.5.2](DESIGN.md#452-permission-model)). It also looks whether anyone but the owning role has been granted something on the schema of the trigger functions, or more than reading on the table of applied migrations, both of which the owning role's start revokes. Where something is missing, or a trigger function is not the one that version creates, a notice in the window says so and names the tables concerned. It stays until the user dismisses it and is back at every start while it applies, and the application log of that start lists every part as an error.
+**The check at each start:** ShellStation does not take the setup for granted. At every start, whichever role it is, it looks in the catalog for what its version's setup applies: row-level security on the four tables, the policies, the triggers and the functions they call, the constraint on visibility, and the primary key of the two mapping tables ([DESIGN.md §4.5.2](DESIGN.md#452-permission-model)). It also looks whether anyone but the owning role has been granted something on the schema of the trigger functions, more than reading on the table of applied migrations, or anything on the three tables ShellStation does not use (below), all of which the owning role's start revokes. Where something is missing, or a trigger function is not the one that version creates, a notice in the window says so and names the tables concerned. It stays until the user dismisses it and is back at every start while it applies, and the application log of that start lists every part as an error.
 
 Every user of the database sees that notice, so expect to hear of it in two cases. After a release that changes the setup, until the owning role has started it once: start one instance with the owning role's credentials, and the users are no longer told from their next start on. And after a start of the owning role whose setup did not finish, such as one that gave up on a lock (section 7): its own window shows the notice too, and its next start that gets through applies the rest. A user on an older version than the one the owning role last started is told as well, since the trigger functions are then a later version's; that user updates. If the check itself fails, the window says that it could not check, and the application log says why.
 
@@ -432,6 +438,20 @@ WHERE t.tgname IN ('folders_keep_owner', 'sessions_keep_owner',
 ```
 
 If any is missing or differs, start an instance with the owning role's credentials.
+
+**The tables ShellStation does not use (from the release that closes them):** The database has the tables `credentials`, `credential_profiles` and `login_sequences`, which ShellStation neither reads nor writes there: each user's are in that user's local database. They have no row-level security, and the grants of section 2 used to include them, so every user could read and change what anyone had put there. From this release on, the owning role's start takes back everything that was granted to other roles on them. Until it has started once, the window of each user on this release names the tables on which there are such grants in the notice above, which the grants of section 2 put on all three. A start of the owning role cannot take a table back that belongs to another role, which the notice names as well: a superuser gives it back with `ALTER TABLE name OWNER TO shellstation_admin`. Nor does it remove a trigger that a user with the grants of Option B put on one of the tables, which runs with the admin role's rights when a session's row in `credentials` is deleted along with the session; step 2 of section 2.3 finds those. The notice also comes back after a `GRANT … ON ALL TABLES IN SCHEMA public`, as for a new user, unless the `REVOKE` beside it in section 2 is run as well. If tools of your own use these tables, give them tables of their own. A backup role of your own that was granted `SELECT` on the tables one by one loses it on these three, and `pg_dump` then stops at them; a superuser, as in section 6, or a member of `pg_read_all_data` still reads them.
+
+ShellStation deletes nothing in them. No release has written to them, so they should be empty; a row in one was put there by someone's own statement, or came with other data. To look, and to empty them if you want to, run this as the owning role or a superuser:
+
+```sql
+SELECT (SELECT count(*) FROM credentials) AS credentials,
+       (SELECT count(*) FROM credential_profiles) AS credential_profiles,
+       (SELECT count(*) FROM login_sequences) AS login_sequences;
+
+DELETE FROM credentials;
+DELETE FROM credential_profiles;
+DELETE FROM login_sequences;
+```
 
 **The schema of the trigger functions (from the release that adds it):** The functions the triggers call are kept in a schema of their own, `shellstation_rls`, which the owning role's start creates and which belongs to that role ([DESIGN.md §4.5.1](DESIGN.md#451-how-rls-works)). Regular users need no privilege on it, and should be given none: what anyone but the owning role has been granted on it is revoked at each start of the owning role. Creating it takes `CREATE` on the database, which section 1 grants the admin role. If the admin role does not have it, the application log of its start says `permission denied for database`, and the triggers stay as they were; create the schema once as a superuser, and start the admin role again:
 
@@ -595,7 +615,7 @@ RLS policies, constraints, and the migration tracking table are included in the 
 
 ## 7. Locks Held by a User
 
-Every user of the database can hold a lock that other users' changes need, on purpose or not. A user can lock a whole table with the same privileges ShellStation itself needs, so those cannot be taken away. Single items a user can lock only where they are the user's own, with one exception: a row of a user's own that refers to another user's session keeps that session from being deleted, though not from being changed, while the transaction that wrote it is open. Such a row is a mapping for it, or a row in the central `credentials` table, which the app does not use and which has no row-level security. Naming it as a jump host does this only for a session that named it before the database refused that (section 5), and where the trigger that refuses it is not installed yet or does not hold the user (one with the grants of Option B, section 2.3). A transaction left open in `psql` or another tool does the same without meaning to, and so does a client that has stopped responding in the middle of a change. See [DESIGN.md §4.5.3](DESIGN.md#453-locks) for what ShellStation does about it.
+Every user of the database can hold a lock that other users' changes need, on purpose or not. A user can lock a whole table with the same privileges ShellStation itself needs, so those cannot be taken away. Single items a user can lock only where they are the user's own, with one exception: a row of a user's own that refers to another user's session keeps that session from being deleted, though not from being changed, while the transaction that wrote it is open. Such a row is a mapping for it, or, until the owning role has started the release that closes that table (section 5), a row in the central `credentials` table. Naming it as a jump host does this only for a session that named it before the database refused that (section 5), and where the trigger that refuses it is not installed yet or does not hold the user (one with the grants of Option B, section 2.3). A transaction left open in `psql` or another tool does the same without meaning to, and so does a client that has stopped responding in the middle of a change. See [DESIGN.md §4.5.3](DESIGN.md#453-locks) for what ShellStation does about it.
 
 **What users see.** A change that needs a lock someone else holds fails after 5 seconds. ShellStation says that another change to the same data in the database is not finished yet, and the change can be tried again. The server's own message, such as `canceling statement due to lock timeout`, is in that user's application log, where application logging is on. If a whole table is locked, the session tree does not load, for anyone and whoever owns the items, and ShellStation shows an error instead of waiting. Before this release it waited without end in both cases.
 
