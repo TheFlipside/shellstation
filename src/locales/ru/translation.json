@@ -565,6 +565,11 @@
   },
   "kbdInteractive": {
     "title": "Аутентификация Keyboard-Interactive",
+    "host": "Вход на <1>{{host}}:{{port}}</1>",
+    "user": "Имя пользователя: <1>{{user}}</1>",
+    "fromHost": "Текст в рамке написан этим хостом, а не ShellStation. Введённые данные отправляются этому хосту.",
+    "hostText": "Текст от хоста",
+    "answer": "Ответ {{number}}",
     "submit": "Отправить",
     "cancel": "Отмена"
   },

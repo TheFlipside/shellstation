@@ -565,6 +565,11 @@
   },
   "kbdInteractive": {
     "title": "Authentification Keyboard-Interactive",
+    "host": "Connexion à <1>{{host}}:{{port}}</1>",
+    "user": "Nom d'utilisateur : <1>{{user}}</1>",
+    "fromHost": "Le texte encadré provient de cet hôte, et non de ShellStation. Ce que vous saisissez est envoyé à cet hôte.",
+    "hostText": "Texte de l'hôte",
+    "answer": "Réponse {{number}}",
     "submit": "Envoyer",
     "cancel": "Annuler"
   },

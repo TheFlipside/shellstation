@@ -565,6 +565,11 @@
   },
   "kbdInteractive": {
     "title": "Keyboard-Interactive Kimlik Doğrulama",
+    "host": "<1>{{host}}:{{port}}</1> sunucusunda oturum açma",
+    "user": "Kullanıcı adı: <1>{{user}}</1>",
+    "fromHost": "Çerçeveli metni ShellStation değil, bu sunucu yazdı. Girdikleriniz bu sunucuya gönderilir.",
+    "hostText": "Sunucudan gelen metin",
+    "answer": "Yanıt {{number}}",
     "submit": "Gönder",
     "cancel": "İptal"
   },

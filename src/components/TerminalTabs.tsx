@@ -30,6 +30,9 @@ async function disconnectSession(id: string, type: SessionType): Promise<void> {
   }
 }
 
+/** A login prompt with its number, which tells it from every other one. */
+type NumberedKbdRequest = KbdInteractiveRequest & { number: number };
+
 interface TerminalTabsProps {
   uiScale: number;
 }
@@ -190,10 +193,11 @@ export function TerminalTabs({ uiScale }: TerminalTabsProps): React.JSX.Element 
   } | null>(null);
   const [hostVerifyRequest, setHostVerifyRequest] = useState<HostVerifyRequest | null>(null);
   const verifyQueueRef = useRef<HostVerifyRequest[]>([]);
-  const [kbdInteractiveRequest, setKbdInteractiveRequest] = useState<KbdInteractiveRequest | null>(
+  const [kbdInteractiveRequest, setKbdInteractiveRequest] = useState<NumberedKbdRequest | null>(
     null,
   );
-  const kbdInteractiveQueueRef = useRef<KbdInteractiveRequest[]>([]);
+  const kbdInteractiveQueueRef = useRef<NumberedKbdRequest[]>([]);
+  const kbdInteractiveCountRef = useRef(0);
 
   const createLocalTab = useCallback(async () => {
     try {
@@ -263,7 +267,7 @@ export function TerminalTabs({ uiScale }: TerminalTabsProps): React.JSX.Element 
   }, []);
 
   const handleKbdInteractiveResponse = useCallback(
-    (sessionId: string, responses: string[]) => {
+    (sessionId: string, responses: string[] | null) => {
       showNextKbdRequest();
       invoke("ssh_kbd_interactive_response", { id: sessionId, responses }).catch(noop);
     },
@@ -515,12 +519,14 @@ export function TerminalTabs({ uiScale }: TerminalTabsProps): React.JSX.Element 
 
     listen<KbdInteractiveRequest>("ssh-kbd-interactive", (event) => {
       if (cancelled) return;
+      kbdInteractiveCountRef.current += 1;
+      const request = { ...event.payload, number: kbdInteractiveCountRef.current };
       setKbdInteractiveRequest((current) => {
         if (current !== null) {
-          kbdInteractiveQueueRef.current.push(event.payload);
+          kbdInteractiveQueueRef.current.push(request);
           return current;
         }
-        return event.payload;
+        return request;
       });
     })
       .then((fn) => {
@@ -698,7 +704,11 @@ export function TerminalTabs({ uiScale }: TerminalTabsProps): React.JSX.Element 
         />
       )}
       {kbdInteractiveRequest && (
+        // A new dialog for each request, also for the next of one session:
+        // it holds what is typed, and one that stayed for a queued request
+        // had the password for the host before in its field.
         <KbdInteractiveDialog
+          key={kbdInteractiveRequest.number}
           request={kbdInteractiveRequest}
           onRespond={handleKbdInteractiveResponse}
         />

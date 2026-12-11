@@ -8,6 +8,7 @@ import { describe, expect, it } from "vitest";
 import {
   PATH_SEPARATOR_CHAR,
   hostAsWritten,
+  hostTextAsWritten,
   listedName,
   messageAsWritten,
   nameAndHostAsWritten,
@@ -173,6 +174,49 @@ describe("typedAsWritten", () => {
   it("cuts a user name that is longer than the app lets one be", () => {
     expect(typedAsWritten("u".repeat(255))).toBe("u".repeat(255));
     expect(typedAsWritten("u".repeat(256))).toBe(`${"u".repeat(255)}…`);
+  });
+});
+
+describe("hostTextAsWritten", () => {
+  it("leaves a login's ordinary texts as they are", () => {
+    for (const text of [
+      "Password:",
+      "CORP\\admin's password:",
+      "Mot de passe" + String.fromCodePoint(0xa0) + ":",
+      "ワンタイムパスワード:",
+      "Enter a passcode or select one:\n\n 1. Push to XXX-1234\n 2. Phone call\n\nOption (1-2):",
+    ]) {
+      expect(hostTextAsWritten(text, 1000)).toBe(text);
+    }
+  });
+
+  it("writes out what would change how the text displays", () => {
+    const rlo = String.fromCodePoint(0x202e);
+    const bell = String.fromCodePoint(7);
+    const tag = String.fromCodePoint(0xe0041);
+    expect(hostTextAsWritten(`a${rlo}b${bell}c${tag}d`, 100)).toBe(
+      "a\\u{202E}b\\u{0007}c\\u{E0041}d",
+    );
+  });
+
+  it("keeps line breaks of any kind, and one empty line in a row", () => {
+    expect(hostTextAsWritten("\r\n\n a\r\nb\rc \t\n\n \n\n\nd\n\n", 100)).toBe(" a\nb\nc\n\nd");
+  });
+
+  it("is empty where nothing shows, and says where it was cut", () => {
+    expect(hostTextAsWritten("", 10)).toBe("");
+    expect(hostTextAsWritten(" \n\t ", 10)).toBe("");
+    expect(hostTextAsWritten(String.fromCodePoint(0x2800), 10)).toBe("");
+    expect(hostTextAsWritten("0123456789ab", 10)).toBe("0123456789…");
+    // What the cut left out is not passed over in silence.
+    expect(hostTextAsWritten(" ".repeat(50) + "Password:", 10)).toBe("…");
+  });
+
+  it("goes through a long text in the time its start takes", () => {
+    const long = " ".repeat(4 * 1024 * 1024);
+    const started = performance.now();
+    for (let n = 0; n < 100; n++) hostTextAsWritten(long, 4000);
+    expect(performance.now() - started).toBeLessThan(2000);
   });
 });
 

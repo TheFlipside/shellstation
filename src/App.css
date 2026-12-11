@@ -630,6 +630,62 @@ body,
   overflow: hidden;
 }
 
+/* A host or user name in a sentence of the dialog's: wrapped however long it
+   is, and not wider than the dialog. */
+.dialog-quoted-value {
+  overflow-wrap: anywhere;
+}
+
+/* A dialog whose first lines and buttons stay where they are while what is
+   between them scrolls, so that nothing there can scroll them out of sight.
+   In a window too low for that, the dialog scrolls as a whole. */
+.dialog-fixed-ends,
+.dialog-fixed-ends > form {
+  display: flex;
+  flex-direction: column;
+}
+
+.dialog-fixed-ends > *,
+.dialog-fixed-ends > form > * {
+  flex-shrink: 0;
+}
+
+.dialog-fixed-ends > form {
+  flex-shrink: 1;
+  min-height: 100px;
+}
+
+.dialog-fixed-ends > form > .dialog-scrolled-middle {
+  flex-shrink: 1;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+/* Text a remote host wrote, in a frame that is no field's. It scrolls where
+   it is long, so that no text of the host's takes the dialog for itself, and
+   what reaches over a line, such as marks stacked on a letter, ends at the
+   frame. Each line has its own direction. */
+.dialog-host-text {
+  flex-shrink: 0;
+  max-height: min(160px, 25vh / var(--ui-zoom, 1));
+  margin-bottom: 12px;
+  background: transparent;
+  border-style: dashed;
+  border-color: var(--color-overlay0);
+  overflow: auto;
+  line-height: 1.5;
+  unicode-bidi: plaintext;
+}
+
+/* The question over the field for its answer. A question of a two-factor
+   login lists what there is to choose from. */
+.dialog-field label.dialog-host-question {
+  max-height: min(240px, 35vh / var(--ui-zoom, 1));
+  margin-bottom: 0;
+  font-size: 13px;
+  color: var(--color-text);
+}
+
 /* Such a value where it is another than the user last confirmed. */
 .dialog-given-changed {
   border-color: var(--color-red);

@@ -98,9 +98,46 @@ impl From<&russh::keys::PublicKey> for KnownKey {
 #[serde(rename_all = "camelCase")]
 pub struct KbdInteractivePayload {
     pub session_id: String,
+    /// The host that asks, as it was connected to: the target or a jump
+    /// host. Everything from `name` on is the host's own text, which says
+    /// nothing reliable about who asks.
+    pub host: String,
+    pub port: u16,
+    /// The user the login is for.
+    pub username: String,
     pub name: String,
     pub instructions: String,
     pub prompts: Vec<KbdInteractivePrompt>,
+}
+
+/// How many questions one keyboard-interactive request may ask: as many as
+/// OpenSSH's server takes answers to. A login asks one or two. A request is
+/// the host's, and one packet has room for some 50,000 empty questions, each
+/// of which would be a field of the prompt.
+const MAX_KBD_INTERACTIVE_PROMPTS: usize = 100;
+
+/// How many requests with nothing in them are answered for one login. A
+/// server sends one or two; the user sees nothing of them, so no one but this
+/// ends a login whose host sends them on and on.
+const MAX_EMPTY_KBD_INTERACTIVE_ROUNDS: u8 = 10;
+
+/// Refuse a request with more questions than
+/// [`MAX_KBD_INTERACTIVE_PROMPTS`].
+fn check_kbd_interactive_prompts(count: usize) -> Result<(), String> {
+    if count > MAX_KBD_INTERACTIVE_PROMPTS {
+        return Err(format!(
+            "Keyboard-interactive auth failed: the server asked {count} questions at once \
+             (at most {MAX_KBD_INTERACTIVE_PROMPTS} are answered)"
+        ));
+    }
+    Ok(())
+}
+
+/// Whether a keyboard-interactive request has nothing for the user: no
+/// question and no text. OpenSSH's server sends one once PAM has accepted the
+/// answers, and waits for an empty answer to it (RFC 4256 §3.2).
+fn is_empty_kbd_interactive(name: &str, instructions: &str, prompts: usize) -> bool {
+    prompts == 0 && name.trim().is_empty() && instructions.trim().is_empty()
 }
 
 /// A single prompt within a keyboard-interactive authentication request.
@@ -548,6 +585,7 @@ pub async fn establish_ssh_connection(
             &username,
             &auth_method,
             &auth_credential,
+            (&host, port),
             &id,
             &app_handle,
             &kbd_interactive_senders,
@@ -765,7 +803,7 @@ fn cleanup_verify_sender(senders: &HostVerifySenders, id: &str) {
 }
 
 /// Remove a pending keyboard-interactive sender from the map. Called on error
-/// paths (emit failure, timeout, channel drop) to prevent leaked entries.
+/// paths (emit failure, timeout) to prevent leaked entries.
 fn cleanup_kbd_interactive_sender(senders: &KbdInteractiveSenders, id: &str) {
     if let Ok(mut map) = senders.lock() {
         map.remove(id);
@@ -2868,6 +2906,7 @@ async fn connect_with_hops(
             &first_hop.username,
             &first_hop.auth_method,
             &first_hop.auth_credential,
+            (&first_hop.host, first_hop.port),
             &hop_id,
             app_handle,
             kbd_interactive_senders,
@@ -2934,6 +2973,7 @@ async fn connect_with_hops(
             &hop.username,
             &hop.auth_method,
             &hop.auth_credential,
+            (&hop.host, hop.port),
             &hop_id,
             app_handle,
             kbd_interactive_senders,
@@ -3006,12 +3046,16 @@ async fn connect_with_hops(
 }
 
 /// Authenticate an SSH handle using the specified method.
+///
+/// `server` is the host and port of the server the handle is connected to,
+/// which a keyboard-interactive prompt names.
 #[allow(clippy::too_many_arguments)]
 async fn authenticate_handle(
     handle: &mut client::Handle<SshHandler>,
     username: &str,
     auth_method: &str,
     auth_credential: &str,
+    server: (&str, u16),
     session_id: &str,
     app_handle: &AppHandle,
     kbd_interactive_senders: &KbdInteractiveSenders,
@@ -3089,9 +3133,9 @@ async fn authenticate_handle(
             return authenticate_keyboard_interactive(
                 handle,
                 username,
+                server,
                 session_id,
-                app_handle,
-                kbd_interactive_senders,
+                |payload| ask_in_window(payload, app_handle, kbd_interactive_senders),
             )
             .await;
         }
@@ -3105,18 +3149,58 @@ async fn authenticate_handle(
     Ok(())
 }
 
-/// Keyboard-interactive authentication loop.
+/// The user's answers to a keyboard-interactive request.
 ///
-/// Emits `ssh-kbd-interactive` events with prompt details to the frontend,
-/// awaits user responses via oneshot channels, and relays them back to the
-/// server. Supports multiple prompt rounds.
-async fn authenticate_keyboard_interactive(
-    handle: &mut client::Handle<SshHandler>,
-    username: &str,
-    session_id: &str,
+/// Emits an `ssh-kbd-interactive` event with the request to the frontend and
+/// awaits the answers via a oneshot channel. Fails where the user cancels or
+/// does not answer within a minute.
+async fn ask_in_window(
+    payload: KbdInteractivePayload,
     app_handle: &AppHandle,
     kbd_interactive_senders: &KbdInteractiveSenders,
-) -> Result<(), String> {
+) -> Result<Zeroizing<Vec<String>>, String> {
+    let session_id = payload.session_id.as_str();
+    let (tx, rx) = oneshot::channel::<Zeroizing<Vec<String>>>();
+    kbd_interactive_senders
+        .lock()
+        .map_err(|e| format!("Kbd-interactive sender lock poisoned: {e}"))?
+        .insert(session_id.to_string(), tx);
+
+    app_handle
+        .emit("ssh-kbd-interactive", &payload)
+        .map_err(|e| {
+            cleanup_kbd_interactive_sender(kbd_interactive_senders, session_id);
+            format!("Failed to emit kbd-interactive event: {e}")
+        })?;
+
+    // Await user input with 60-second timeout.
+    tokio::time::timeout(std::time::Duration::from_mins(1), rx)
+        .await
+        .map_err(|_| {
+            cleanup_kbd_interactive_sender(kbd_interactive_senders, session_id);
+            "Keyboard-interactive authentication timed out (60s)".to_string()
+        })?
+        // The sender was dropped: by the user's Cancel, or with the page the
+        // prompt was in.
+        .map_err(|_| "Keyboard-interactive authentication cancelled".to_string())
+}
+
+/// Keyboard-interactive authentication loop.
+///
+/// Hands each request of the server to `ask` and sends the answers it
+/// returns. Supports multiple prompt rounds. A round with nothing in it is
+/// answered without `ask`. `server` is the host and port that ask.
+async fn authenticate_keyboard_interactive<H, Asked>(
+    handle: &mut client::Handle<H>,
+    username: &str,
+    server: (&str, u16),
+    session_id: &str,
+    ask: impl Fn(KbdInteractivePayload) -> Asked,
+) -> Result<(), String>
+where
+    H: client::Handler,
+    Asked: std::future::Future<Output = Result<Zeroizing<Vec<String>>, String>>,
+{
     debug!(session_id = %session_id, "Starting keyboard-interactive authentication");
 
     let mut response = handle
@@ -3129,6 +3213,7 @@ async fn authenticate_keyboard_interactive(
 
     debug!(session_id = %session_id, response = ?std::mem::discriminant(&response), "keyboard-interactive initial response");
 
+    let mut empty_rounds = 0u8;
     loop {
         match response {
             KeyboardInteractiveAuthResponse::Success => {
@@ -3152,59 +3237,41 @@ async fn authenticate_keyboard_interactive(
                     prompt_count = prompts.len(),
                     "Keyboard-interactive prompt round received"
                 );
+                check_kbd_interactive_prompts(prompts.len())?;
 
-                let payload = KbdInteractivePayload {
-                    session_id: session_id.to_string(),
-                    name: name.clone(),
-                    instructions: instructions.clone(),
-                    prompts: prompts
-                        .iter()
-                        .map(|p| KbdInteractivePrompt {
-                            prompt: p.prompt.clone(),
-                            echo: p.echo,
-                        })
-                        .collect(),
+                let mut responses = if is_empty_kbd_interactive(&name, &instructions, prompts.len())
+                {
+                    empty_rounds += 1;
+                    if empty_rounds > MAX_EMPTY_KBD_INTERACTIVE_ROUNDS {
+                        return Err("Keyboard-interactive auth failed: \
+                             the server kept sending requests with nothing in them"
+                            .to_string());
+                    }
+                    Zeroizing::default()
+                } else {
+                    ask(KbdInteractivePayload {
+                        session_id: session_id.to_string(),
+                        host: server.0.to_string(),
+                        port: server.1,
+                        username: username.to_string(),
+                        name,
+                        instructions,
+                        prompts: prompts
+                            .into_iter()
+                            .map(|p| KbdInteractivePrompt {
+                                prompt: p.prompt,
+                                echo: p.echo,
+                            })
+                            .collect(),
+                    })
+                    .await?
                 };
-
-                // Create a oneshot channel for the frontend response.
-                let (tx, rx) = oneshot::channel::<Zeroizing<Vec<String>>>();
-                kbd_interactive_senders
-                    .lock()
-                    .map_err(|e| format!("Kbd-interactive sender lock poisoned: {e}"))?
-                    .insert(session_id.to_string(), tx);
-
-                // Emit event to frontend.
-                app_handle
-                    .emit("ssh-kbd-interactive", &payload)
-                    .map_err(|e| {
-                        cleanup_kbd_interactive_sender(kbd_interactive_senders, session_id);
-                        format!("Failed to emit kbd-interactive event: {e}")
-                    })?;
-
-                // Await user input with 60-second timeout.
-                let responses = tokio::time::timeout(std::time::Duration::from_mins(1), rx)
-                    .await
-                    .map_err(|_| {
-                        cleanup_kbd_interactive_sender(kbd_interactive_senders, session_id);
-                        "Keyboard-interactive authentication timed out (60s)".to_string()
-                    })?
-                    .map_err(|_| {
-                        cleanup_kbd_interactive_sender(kbd_interactive_senders, session_id);
-                        "Keyboard-interactive prompt cancelled".to_string()
-                    })?;
-
-                // Empty responses = user cancelled.
-                if responses.is_empty() && !prompts.is_empty() {
-                    return Err("Keyboard-interactive authentication cancelled".to_string());
-                }
 
                 debug!(
                     session_id = %session_id,
                     response_count = responses.len(),
                     "Sending keyboard-interactive responses"
                 );
-
-                let mut responses = responses;
                 response = handle
                     .authenticate_keyboard_interactive_respond(std::mem::take(&mut *responses))
                     .await
@@ -3247,6 +3314,7 @@ async fn authenticate_keyboard_interactive_with_password(
                 );
             }
             KeyboardInteractiveAuthResponse::InfoRequest { prompts, .. } => {
+                check_kbd_interactive_prompts(prompts.len())?;
                 round += 1;
                 if round > MAX_ROUNDS {
                     return Err(
@@ -5835,6 +5903,164 @@ mod tests {
             let _ = ended_tx.send(());
         });
         (addr, ended_rx)
+    }
+
+    /// A server that sends each of `rounds` as a keyboard-interactive
+    /// request, the name, the instructions and the questions, and accepts
+    /// the login after the last. It records the answers it gets.
+    struct AskingServer {
+        rounds: VecDeque<(&'static str, &'static str, Vec<&'static str>)>,
+        asked: bool,
+        answers: Arc<std::sync::Mutex<Vec<Vec<String>>>>,
+    }
+
+    impl russh::server::Handler for AskingServer {
+        type Error = russh::Error;
+
+        fn auth_keyboard_interactive<'a>(
+            &'a mut self,
+            _: &str,
+            _: &str,
+            response: Option<russh::server::Response<'a>>,
+        ) -> impl std::future::Future<Output = Result<russh::server::Auth, Self::Error>> + Send
+        {
+            if self.asked {
+                let got = response
+                    .into_iter()
+                    .flatten()
+                    .map(|answer| String::from_utf8(answer.to_vec()).unwrap())
+                    .collect();
+                self.answers.lock().unwrap().push(got);
+            }
+            self.asked = true;
+            let next = match self.rounds.pop_front() {
+                None => russh::server::Auth::Accept,
+                Some((name, instructions, prompts)) => russh::server::Auth::Partial {
+                    name: name.into(),
+                    instructions: instructions.into(),
+                    prompts: prompts.into_iter().map(|p| (p.into(), false)).collect(),
+                },
+            };
+            std::future::ready(Ok(next))
+        }
+    }
+
+    /// What a login at a server with `rounds` ended with, the requests the
+    /// user was shown, and the answers the server got. The user answers each
+    /// question with `answer`, or cancels where it is none.
+    async fn login_with_rounds(
+        rounds: Vec<(&'static str, &'static str, Vec<&'static str>)>,
+        answer: Option<&str>,
+    ) -> (
+        Result<(), String>,
+        Vec<KbdInteractivePayload>,
+        Vec<Vec<String>>,
+    ) {
+        let answers = Arc::default();
+        let server = AskingServer {
+            rounds: rounds.into(),
+            asked: false,
+            answers: Arc::clone(&answers),
+        };
+        let (addr, _ended) = spawn_test_server(server).await;
+        let mut handle = client::connect(Arc::new(client::Config::default()), addr, TestClient)
+            .await
+            .unwrap();
+        let shown = std::sync::Mutex::new(Vec::new());
+        let result = authenticate_keyboard_interactive(
+            &mut handle,
+            "jdoe",
+            ("device.example", 2222),
+            "s1",
+            |payload| {
+                let reply = answer
+                    .map(|a| Zeroizing::new(vec![a.to_string(); payload.prompts.len()]))
+                    .ok_or_else(|| "cancelled".to_string());
+                shown.lock().unwrap().push(payload);
+                std::future::ready(reply)
+            },
+        )
+        .await;
+        let answers = answers.lock().unwrap().clone();
+        (result, shown.into_inner().unwrap(), answers)
+    }
+
+    #[tokio::test]
+    async fn a_login_prompt_names_the_host_that_asks() {
+        let (result, shown, answers) = login_with_rounds(
+            vec![("Bank", "Welcome", vec!["Password: ", "Code: "])],
+            Some("x"),
+        )
+        .await;
+        assert_eq!(result, Ok(()));
+        assert_eq!(answers, [["x", "x"]]);
+        let [prompt] = &shown[..] else {
+            panic!("{} prompts", shown.len());
+        };
+        assert_eq!(prompt.session_id, "s1");
+        assert_eq!(
+            (prompt.host.as_str(), prompt.port),
+            ("device.example", 2222)
+        );
+        assert_eq!(prompt.username, "jdoe");
+        assert_eq!(prompt.name, "Bank");
+        assert_eq!(prompt.instructions, "Welcome");
+        let questions: Vec<_> = prompt.prompts.iter().map(|p| p.prompt.as_str()).collect();
+        assert_eq!(questions, ["Password: ", "Code: "]);
+    }
+
+    #[tokio::test]
+    async fn a_request_with_nothing_in_it_is_answered_unseen() {
+        // As OpenSSH's server sends one after the password, with PAM.
+        let (result, shown, answers) = login_with_rounds(
+            vec![("", "", vec!["Password: "]), ("", " ", vec![])],
+            Some("x"),
+        )
+        .await;
+        assert_eq!(result, Ok(()));
+        assert_eq!(shown.len(), 1);
+        assert_eq!(answers, [vec!["x".to_string()], vec![]]);
+    }
+
+    #[tokio::test]
+    async fn a_request_that_only_shows_a_text_is_shown_and_can_be_cancelled() {
+        let text = || vec![("", "Maintenance at noon", vec![])];
+        let (result, shown, answers) = login_with_rounds(text(), Some("x")).await;
+        assert_eq!(result, Ok(()));
+        assert_eq!(shown.len(), 1);
+        assert_eq!(answers, [Vec::<String>::new()]);
+
+        let (result, _, answers) = login_with_rounds(text(), None).await;
+        assert_eq!(result, Err("cancelled".to_string()));
+        assert!(answers.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_login_of_empty_requests_without_end_is_given_up() {
+        let max = usize::from(MAX_EMPTY_KBD_INTERACTIVE_ROUNDS);
+        let (result, _, _) = login_with_rounds(vec![("", "", vec![]); max], None).await;
+        assert_eq!(result, Ok(()));
+
+        let (result, shown, answers) =
+            login_with_rounds(vec![("", "", vec![]); max + 1], None).await;
+        assert!(result.unwrap_err().contains("nothing in them"));
+        assert!(shown.is_empty());
+        assert_eq!(answers.len(), max);
+    }
+
+    #[tokio::test]
+    async fn a_request_with_too_many_questions_is_refused() {
+        let ask = |count| vec![("", "", vec![""; count])];
+        let (result, shown, _) =
+            login_with_rounds(ask(MAX_KBD_INTERACTIVE_PROMPTS), Some("x")).await;
+        assert_eq!(result, Ok(()));
+        assert_eq!(shown.len(), 1);
+
+        let (result, shown, answers) =
+            login_with_rounds(ask(MAX_KBD_INTERACTIVE_PROMPTS + 1), Some("x")).await;
+        assert!(result.unwrap_err().contains("101 questions"));
+        assert!(shown.is_empty());
+        assert!(answers.is_empty());
     }
 
     const ENDED_WITHIN: std::time::Duration = std::time::Duration::from_secs(5);

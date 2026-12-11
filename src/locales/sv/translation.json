@@ -565,6 +565,11 @@
   },
   "kbdInteractive": {
     "title": "Keyboard-Interactive-autentisering",
+    "host": "Inloggning på <1>{{host}}:{{port}}</1>",
+    "user": "Användarnamn: <1>{{user}}</1>",
+    "fromHost": "Den inramade texten är skriven av värden, inte av ShellStation. Det du anger skickas till värden.",
+    "hostText": "Text från värden",
+    "answer": "Svar {{number}}",
     "submit": "Skicka",
     "cancel": "Avbryt"
   },

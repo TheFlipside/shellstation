@@ -565,6 +565,11 @@
   },
   "kbdInteractive": {
     "title": "Keyboard-Interactive-Authentifizierung",
+    "host": "Anmeldung an <1>{{host}}:{{port}}</1>",
+    "user": "Benutzername: <1>{{user}}</1>",
+    "fromHost": "Der eingerahmte Text stammt von diesem Host, nicht von ShellStation. Ihre Eingaben werden an diesen Host gesendet.",
+    "hostText": "Text des Hosts",
+    "answer": "Antwort {{number}}",
     "submit": "Absenden",
     "cancel": "Abbrechen"
   },

@@ -565,6 +565,11 @@
   },
   "kbdInteractive": {
     "title": "Uwierzytelnianie Keyboard-Interactive",
+    "host": "Logowanie do <1>{{host}}:{{port}}</1>",
+    "user": "Nazwa użytkownika: <1>{{user}}</1>",
+    "fromHost": "Tekst w ramce pochodzi od tego hosta, a nie od ShellStation. Wprowadzone dane są wysyłane do tego hosta.",
+    "hostText": "Tekst od hosta",
+    "answer": "Odpowiedź {{number}}",
     "submit": "Wyślij",
     "cancel": "Anuluj"
   },

@@ -209,13 +209,17 @@ pub async fn ssh_disconnect(
 
 /// Respond to a pending keyboard-interactive authentication prompt.
 ///
+/// No `responses` is the user's Cancel, which ends the login. It is told
+/// apart from an empty list, the answer to a request that only shows a text
+/// and asks nothing, so that Cancel ends the login there as well.
+///
 /// Same deadlock-avoidance pattern as `ssh_host_verify_response`: uses
 /// `std::sync::Mutex` instead of the manager's `tokio::Mutex`.
 #[tauri::command]
 pub async fn ssh_kbd_interactive_response(
     state: State<'_, SshState>,
     id: String,
-    responses: Vec<String>,
+    responses: Option<Vec<String>>,
 ) -> Result<(), String> {
     let mut senders = state
         .kbd_interactive_senders
@@ -224,6 +228,10 @@ pub async fn ssh_kbd_interactive_response(
     let sender = senders
         .remove(&id)
         .ok_or_else(|| format!("No pending kbd-interactive prompt for session {id}"))?;
+    let Some(responses) = responses else {
+        // Dropping the sender tells the login, which waits for it.
+        return Ok(());
+    };
     sender
         .send(Zeroizing::new(responses))
         .map_err(|_| "Kbd-interactive channel closed".to_string())

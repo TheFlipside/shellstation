@@ -565,6 +565,11 @@
   },
   "kbdInteractive": {
     "title": "キーボードインタラクティブ認証",
+    "host": "<1>{{host}}:{{port}}</1> へのログイン",
+    "user": "ユーザー名: <1>{{user}}</1>",
+    "fromHost": "枠内のテキストは ShellStation ではなく、このホストが書いたものです。入力した内容はこのホストに送信されます。",
+    "hostText": "ホストからのテキスト",
+    "answer": "回答 {{number}}",
     "submit": "送信",
     "cancel": "キャンセル"
   },

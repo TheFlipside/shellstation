@@ -565,6 +565,11 @@
   },
   "kbdInteractive": {
     "title": "键盘交互认证",
+    "host": "登录 <1>{{host}}:{{port}}</1>",
+    "user": "用户名：<1>{{user}}</1>",
+    "fromHost": "框内文字由该主机而非 ShellStation 编写。您输入的内容将发送到该主机。",
+    "hostText": "来自主机的文字",
+    "answer": "回答 {{number}}",
     "submit": "提交",
     "cancel": "取消"
   },

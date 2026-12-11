@@ -251,6 +251,43 @@ export function pathNameAsWritten(text: string, maxChars: number): string {
   return written + (more ? "…" : "");
 }
 
+/** A line feed and a tab, the two control characters a text of lines keeps. */
+const LINES_AND_TABS = new Set(["\n", "\t"]);
+
+/**
+ * A text of several lines as a remote host sent it, for showing in a frame
+ * of its own, such as the question of a login prompt: each of the characters
+ * of `DISPLAY_CONTROL_RE`, and the invisible ones that text seldom needs
+ * ([`isInvisibleSeldomNeeded`]), is written out as its code point, and the
+ * text is cut after `maxChars` characters, with an ellipsis.
+ *
+ * The line breaks stay, since a host writes lists and paragraphs with them,
+ * but no more than one empty line in a row, and none at the start or the
+ * end: a run of them would push what follows out of sight. A text with
+ * nothing in it that shows comes back empty.
+ *
+ * The text can still say anything, also what the app would say. It is the
+ * frame, and what the app writes beside it, that tells the two apart.
+ */
+export function hostTextAsWritten(text: string, maxChars: number): string {
+  const [shown, more] = cut(text, maxChars);
+  const lines: string[] = [];
+  for (const line of shown.split(/\r\n|\r|\n/)) {
+    const ended = line.trimEnd();
+    if (ended !== "" || (lines.length > 0 && lines[lines.length - 1] !== "")) lines.push(ended);
+  }
+  if (lines[lines.length - 1] === "") lines.pop();
+  const kept = lines.join("\n");
+  const written = kept
+    .replace(DISPLAY_CONTROL_RE, (ch) => (LINES_AND_TABS.has(ch) ? ch : codePointWritten(ch)))
+    .replace(NOT_PLAIN_ASCII_RE, (ch) =>
+      isInvisibleSeldomNeeded(ch.codePointAt(0) ?? 0) ? codePointWritten(ch) : ch,
+    );
+  // The blank Braille pattern is a symbol, but shows as nothing.
+  const shows = SHOWS_RE.test(written.replace(/\u2800/g, ""));
+  return (shows ? written : "") + (more ? "…" : "");
+}
+
 /** The longest host the app's own commands take, in characters at the most. */
 const MAX_HOST_CHARS = 255;
 
