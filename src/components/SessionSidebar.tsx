@@ -243,12 +243,13 @@ export function SessionSidebar(): React.JSX.Element {
   // Replaces a less reliable `requestAnimationFrame` pattern that could
   // fire before React's render finished.
   // A row: in the search results an item can be listed twice (`selectedIn`).
-  const [pendingScroll, setPendingScroll] = useState<{ id: string; of: string | null } | null>(
-    null,
+  const [pendingScroll, setPendingScroll] = useState<ResultRow | null>(null);
+  const setPendingScrollId = useCallback(
+    (type: ResultRow["type"], id: string, of: string | null = null): void => {
+      setPendingScroll({ type, id, of });
+    },
+    [],
   );
-  const setPendingScrollId = useCallback((id: string, of: string | null = null): void => {
-    setPendingScroll({ id, of });
-  }, []);
   // Initial capture is intentional. Refs survive StrictMode's mount/remount,
   // so the double-effect run is idempotent: the second run sees the same
   // `searchResults` and short-circuits the `wasFiltered && !isFiltered`
@@ -426,7 +427,7 @@ export function SessionSidebar(): React.JSX.Element {
   // also for the same row twice, without the state being put back.
   useEffect(() => {
     if (!pendingScroll) return;
-    scrollRowIntoView(pendingScroll.id, pendingScroll.of);
+    scrollRowIntoView(pendingScroll.type, pendingScroll.id, pendingScroll.of);
   }, [pendingScroll]);
 
   // When the search input is cleared, the tree (which had been replaced by
@@ -437,10 +438,10 @@ export function SessionSidebar(): React.JSX.Element {
     const wasFiltered = prevSearchResultsRef.current !== null;
     const isFiltered = searchResults !== null;
     prevSearchResultsRef.current = searchResults;
-    if (wasFiltered && !isFiltered && selectedItemId) {
-      setPendingScrollId(selectedItemId);
+    if (wasFiltered && !isFiltered && selectedItemId && selectedItemType) {
+      setPendingScrollId(selectedItemType, selectedItemId);
     }
-  }, [searchResults, selectedItemId, setPendingScrollId]);
+  }, [searchResults, selectedItemId, selectedItemType, setPendingScrollId]);
 
   // Everything by the folder it is in, for the tree and for what a folder
   // lists that a search found.
@@ -467,7 +468,7 @@ export function SessionSidebar(): React.JSX.Element {
         .then(() => {
           if (dropped.parentId !== null) expandFolder(dropped.parentId);
           selectItem(dropped.item.id, dropped.item.type);
-          setPendingScrollId(dropped.item.id);
+          setPendingScrollId(dropped.item.type, dropped.item.id);
         })
         .catch((err: unknown) => {
           // The drop was carried out, and only the tree that shows it is
@@ -517,7 +518,7 @@ export function SessionSidebar(): React.JSX.Element {
   const showRow = useCallback(
     (row: ResultRow): void => {
       selectItem(row.id, row.type, row.of);
-      scrollRowIntoView(row.id, row.of);
+      scrollRowIntoView(row.type, row.id, row.of);
     },
     [selectItem],
   );
@@ -594,7 +595,7 @@ export function SessionSidebar(): React.JSX.Element {
               if (above >= 0) {
                 const row = rows[above];
                 selectItem(row.id, row.type, row.of);
-                setPendingScrollId(row.id, row.of);
+                setPendingScrollId(row.type, row.id, row.of);
               } else {
                 clearSelection();
               }
@@ -1247,7 +1248,7 @@ export function SessionSidebar(): React.JSX.Element {
           .then(() => {
             if (parentId) {
               selectItem(parentId, "folder");
-              setPendingScrollId(parentId);
+              setPendingScrollId("folder", parentId);
             }
           })
           .catch(toastFailure);
@@ -1303,7 +1304,7 @@ export function SessionSidebar(): React.JSX.Element {
         )
           .then(() => {
             selectItem(data.folderId, "folder");
-            setPendingScrollId(data.folderId);
+            setPendingScrollId("folder", data.folderId);
           })
           .catch(toastFailure);
       } else if (sessionDialog.sessionId) {
@@ -1633,7 +1634,7 @@ export function SessionSidebar(): React.JSX.Element {
             <div className="sidebar-empty">{t("sidebar.empty")}</div>
           )}
           {showSharedFolder && (
-            <div role="group">
+            <>
               <div
                 className="tree-item tree-folder"
                 style={{ "--tree-depth": 0 } as React.CSSProperties}
@@ -1703,7 +1704,7 @@ export function SessionSidebar(): React.JSX.Element {
                     <span className="tree-meta">{hostAsWritten(s.hostname)}</span>
                   </div>
                 ))}
-            </div>
+            </>
           )}
         </div>
       </DndContext>

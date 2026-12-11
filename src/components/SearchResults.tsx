@@ -10,7 +10,7 @@ import {
   listedName,
   pathNameAsWritten,
 } from "../displayText";
-import { LISTED_APART_ID, SessionTree, treeRowId, type TreeIndex } from "./SessionTree";
+import { LISTED_APART_ID, SessionTree, treeRowId, treeRows, type TreeIndex } from "./SessionTree";
 import { FolderIcon, SharedFolderIcon, SessionIconComponent } from "./SessionIcons";
 
 /** What stands between the names of a folder's path. */
@@ -120,9 +120,6 @@ export interface ResultRow {
  * that was found with what it lists, and then the sessions that were found.
  * It is what `SearchResults` renders, row for row, for the arrow keys, which
  * go by what is listed and not by the tree.
- *
- * What a folder lists is gone through without a function that calls itself,
- * since folders can be nested to any depth.
  */
 export function resultRows(
   foundFolders: readonly Folder[],
@@ -132,44 +129,18 @@ export function resultRows(
   expandedFolderIds: ReadonlySet<string>,
 ): ResultRow[] {
   const found = new Set(foundFolders.map((f) => f.id));
-  // The folders whose content is listed already, as in `flattenVisibleItems`.
-  const opened = new Set<string>();
   const rows: ResultRow[] = [];
   for (const folder of foundFolders) {
     rows.push({ id: folder.id, type: "folder", of: null });
     if (closedFolderIds.has(folder.id)) continue;
-    // The rows still to come, the next one last.
-    const pending: ResultRow[] = [];
-    pushContent(pending, folder.id, folder.id, index);
-    for (let next = pending.pop(); next !== undefined; next = pending.pop()) {
-      rows.push(next);
-      // A folder that was found is listed by its name here, and is not
-      // opened: its content is under its row of its own.
-      if (
-        next.type === "folder" &&
-        !found.has(next.id) &&
-        expandedFolderIds.has(next.id) &&
-        !opened.has(next.id)
-      ) {
-        opened.add(next.id);
-        pushContent(pending, next.id, folder.id, index);
-      }
+    // A folder that was found is listed by its name here, and is not opened:
+    // its content is under its row of its own.
+    for (const { type, item } of treeRows(folder.id, index, expandedFolderIds, found)) {
+      rows.push({ id: item.id, type, of: folder.id });
     }
   }
   for (const session of foundSessions) rows.push({ id: session.id, type: "session", of: null });
   return rows;
-}
-
-/** Puts what `parentId` lists onto `pending`, its first row last: folders, then sessions. */
-function pushContent(pending: ResultRow[], parentId: string, of: string, index: TreeIndex): void {
-  const sessions = index.sessions.get(parentId) ?? [];
-  for (let i = sessions.length - 1; i >= 0; i--) {
-    pending.push({ id: sessions[i].id, type: "session", of });
-  }
-  const folders = index.folders.get(parentId) ?? [];
-  for (let i = folders.length - 1; i >= 0; i--) {
-    pending.push({ id: folders[i].id, type: "folder", of });
-  }
 }
 
 /**
@@ -223,8 +194,7 @@ export function SearchResults({
   const { t } = useTranslation();
   const { selectedItemId, selectedItemType, selectedIn, selectItem } = useSessionStore();
   // An item at its row of its own; the same item can be listed in a folder's
-  // content as well, where its row is selected apart from this one. These
-  // rows have no `data-result-of`, by which `rowSelector` tells them apart.
+  // content as well, where its row is selected apart from this one.
   const selected = selectedIn === null ? selectedItemId : null;
   const byId = useMemo(() => new Map(folders.map((f) => [f.id, f])), [folders]);
   const foundIds = useMemo(() => new Set(foundFolders.map((f) => f.id)), [foundFolders]);
@@ -242,7 +212,7 @@ export function SearchResults({
         const isSelected = selected === folder.id && selectedItemType === "folder";
         const path = folderPath(folder, byId);
         return (
-          <div key={folder.id}>
+          <React.Fragment key={folder.id}>
             <div
               id={treeRowId("folder", folder.id, null)}
               className={`tree-item tree-folder${isSelected ? " tree-item-selected" : ""}`}
@@ -305,7 +275,7 @@ export function SearchResults({
                 result={resultOf.get(folder.id) ?? { of: folder.id, found: foundIds }}
               />
             )}
-          </div>
+          </React.Fragment>
         );
       })}
       {foundSessions.map((s) => (

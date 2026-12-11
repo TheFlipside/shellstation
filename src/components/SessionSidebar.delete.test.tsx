@@ -197,6 +197,16 @@ describe("after a delete in the tree", () => {
     expect(scrollIntoView.mock.contexts[0]).toBe(copies("a2")[0]);
   });
 
+  it("the row scrolled to is the session's, not that of a folder with its ID", async () => {
+    // The folder's row comes first, as one of another user's can.
+    stored = { ...stored, folders: [folder("a2"), ...stored.folders] };
+    await renderSidebar(["alpha"]);
+    const scrollIntoView = vi.spyOn(Element.prototype, "scrollIntoView");
+    await deleteWithKey(copies("a3")[0]);
+    const scrolledTo = scrollIntoView.mock.contexts[0] as HTMLElement;
+    expect([scrolledTo.dataset.itemType, scrolledTo.dataset.itemId]).toEqual(["session", "a2"]);
+  });
+
   it("it is so from the context menu as well", async () => {
     await renderSidebar(["alpha"]);
     fireEvent.contextMenu(copies("a2")[0]);

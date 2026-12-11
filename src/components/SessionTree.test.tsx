@@ -7,9 +7,13 @@
  * rows of a tree whose props are the same are not rendered with the sidebar
  * around them. Each row is counted by its call of `useDraggable`, which it
  * makes once for each render.
+ *
+ * And how the rows are put on the page: one after the other, however deep the
+ * folders are in each other, since a page nested as deep as they are ends
+ * React, and with it the window.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { act, render } from "@testing-library/react";
+import { act, render, screen } from "@testing-library/react";
 import { DndContext } from "@dnd-kit/core";
 import * as dndKit from "@dnd-kit/core";
 import { useSessionStore, type Folder, type Session } from "../stores/sessionStore";
@@ -167,6 +171,15 @@ describe("the rows of the session tree", () => {
     expect(takeRendered()).toEqual(["folder-B"]);
   });
 
+  it("keeps a row's element when a folder above it opens or closes", () => {
+    const row = document.querySelector('[data-item-id="C-3"]');
+    act(() => {
+      useSessionStore.getState().collapseFolder("A");
+    });
+    expect(row).not.toBeNull();
+    expect(document.querySelector('[data-item-id="C-3"]')).toBe(row);
+  });
+
   it("renders the dragged row, and none of the others, when an item is picked up", () => {
     act(() => {
       drag.setState({ dragged: { type: "session", id: "A-4" } });
@@ -174,8 +187,60 @@ describe("the rows of the session tree", () => {
     expect(takeRendered()).toEqual(["session-A-4"]);
   });
 
+  it("renders a dragged folder and what it lists, to dim them, and no other row", () => {
+    act(() => {
+      drag.setState({ dragged: { type: "folder", id: "B" } });
+    });
+    const listed = Array.from({ length: 10 }, (_, i) => `session-B-${String(i)}`);
+    expect(takeRendered()).toEqual(["folder-B", ...listed]);
+    setMark(drag, { kind: "into", folderId: "A" });
+    expect(takeRendered()).toEqual(["folder-A"]);
+  });
+
   it("renders no row when only what is around the tree changes", () => {
     rerender(<Tree drag={drag} label="second" />);
     expect(takeRendered()).toEqual([]);
+  });
+});
+
+describe("a chain of folders that are all open", () => {
+  // Nested as the folders are, this ran out of stack at 500.
+  const DEEP = 2000;
+  const links = Array.from({ length: DEEP }, (_, i) =>
+    folder(`link-${String(i)}`, i === 0 ? null : `link-${String(i - 1)}`),
+  );
+  const last = session("at-the-end", `link-${String(DEEP - 1)}`);
+  const deep = indexTree(links, [last]);
+
+  it("is shown one row after the other, each with its depth", () => {
+    act(() => {
+      useSessionStore.setState({ expandedFolderIds: new Set(links.map((f) => f.id)) });
+    });
+    rerender(
+      <DndContext>
+        <div role="tree">
+          <SessionTree
+            parentId={null}
+            depth={0}
+            index={deep}
+            onContextMenu={noop}
+            onSessionDoubleClick={noop}
+          />
+        </div>
+      </DndContext>,
+    );
+    const tree = screen.getByRole("tree");
+    expect(tree.childElementCount).toBe(DEEP + 1);
+    const end = tree.lastElementChild as HTMLElement;
+    expect(end.dataset.itemId).toBe(last.id);
+    expect(end.style.getPropertyValue("--tree-depth")).toBe(String(DEEP));
+    expect(end.getAttribute("aria-level")).toBe(String(DEEP + 1));
+
+    // A folder in the middle closes: what is below it goes, and it stays.
+    act(() => {
+      useSessionStore.getState().collapseFolder("link-999");
+    });
+    expect(tree.childElementCount).toBe(1000);
+    expect(tree.lastElementChild?.getAttribute("aria-expanded")).toBe("false");
   });
 });

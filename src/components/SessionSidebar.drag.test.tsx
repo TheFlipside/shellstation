@@ -665,11 +665,13 @@ describe("dragging in the sidebar's tree", () => {
     expect(row("lab-1").style.opacity).toBe("");
 
     pickUp("Lab");
-    // The folder's row and its content are in one dimmed box.
-    expect(row("Lab").parentElement?.style.opacity).toBe("0.4");
-    expect(row("Lab").parentElement?.contains(row("lab-1"))).toBe(true);
+    const dimmed = Array.from(document.querySelectorAll<HTMLElement>("[data-item-id]"))
+      .filter((item) => item.style.opacity === "0.4")
+      .map((item) => item.dataset.itemId);
+    expect(dimmed).toEqual(["Lab", "Racks", "lab-1", "lab-2", "lab-3"]);
     fireEvent.keyDown(document, { code: "Escape", key: "Escape" });
-    expect(row("Lab").parentElement?.style.opacity).toBe("");
+    expect(row("Lab").style.opacity).toBe("");
+    expect(row("lab-1").style.opacity).toBe("");
   });
 
   it("goes by what is under the pointer at the release, not at the last move", async () => {

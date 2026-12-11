@@ -1774,8 +1774,9 @@ body,
   border-radius: 1px;
   background: var(--color-blue);
   pointer-events: none;
-  /* Above the row beside this one, which the line reaches into. A row is no
-     stacking context of its own, or the line would stay under that row. */
+  /* Above the row beside this one, which the line reaches into. The
+     row that has the line is no stacking context of its own, as a dimmed one
+     is, or the line would stay under that row. */
   z-index: 1;
 }
 
