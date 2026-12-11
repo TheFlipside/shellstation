@@ -588,7 +588,8 @@
     "cancel": "Annuler",
     "save": "Enregistrer",
     "closeAllNotifications": "Tout fermer ({{count}})",
-    "databaseBusy": "Une autre modification des mêmes données dans la base de données n'est pas encore terminée. Veuillez réessayer dans un instant."
+    "databaseBusy": "Une autre modification des mêmes données dans la base de données n'est pas encore terminée. Veuillez réessayer dans un instant.",
+    "databaseStopped": "La base de données a interrompu cette requête, le plus souvent parce qu'elle prenait trop de temps. Veuillez réessayer et prévenir l'administrateur de la base de données si cela se reproduit."
   },
   "userIdent": {
     "promptTitle": "Définir l'identité utilisateur",

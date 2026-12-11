@@ -588,7 +588,8 @@
     "cancel": "Annulla",
     "save": "Salva",
     "closeAllNotifications": "Chiudi tutte ({{count}})",
-    "databaseBusy": "Un'altra modifica agli stessi dati nel database non è ancora terminata. Riprova tra un momento."
+    "databaseBusy": "Un'altra modifica agli stessi dati nel database non è ancora terminata. Riprova tra un momento.",
+    "databaseStopped": "Il database ha interrotto questa richiesta, quasi sempre perché richiedeva troppo tempo. Riprova e avvisa l'amministratore del database se continua a succedere."
   },
   "userIdent": {
     "promptTitle": "Imposta identità utente",

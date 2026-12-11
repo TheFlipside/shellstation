@@ -588,7 +588,8 @@
     "cancel": "Cancelar",
     "save": "Guardar",
     "closeAllNotifications": "Cerrar todas ({{count}})",
-    "databaseBusy": "Otro cambio en los mismos datos de la base de datos aún no ha terminado. Inténtelo de nuevo en un momento."
+    "databaseBusy": "Otro cambio en los mismos datos de la base de datos aún no ha terminado. Inténtelo de nuevo en un momento.",
+    "databaseStopped": "La base de datos ha detenido esta solicitud, casi siempre porque tardaba demasiado. Inténtelo de nuevo y avise al administrador de la base de datos si sigue ocurriendo."
   },
   "userIdent": {
     "promptTitle": "Establecer identidad de usuario",

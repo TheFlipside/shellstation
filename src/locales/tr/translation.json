@@ -588,7 +588,8 @@
     "cancel": "İptal",
     "save": "Kaydet",
     "closeAllNotifications": "Tümünü kapat ({{count}})",
-    "databaseBusy": "Veritabanındaki aynı veriler üzerinde başka bir değişiklik henüz tamamlanmadı. Lütfen birazdan yeniden deneyin."
+    "databaseBusy": "Veritabanındaki aynı veriler üzerinde başka bir değişiklik henüz tamamlanmadı. Lütfen birazdan yeniden deneyin.",
+    "databaseStopped": "Veritabanı bu isteği durdurdu; bunun nedeni çoğunlukla isteğin çok uzun sürmesidir. Lütfen yeniden deneyin, sorun sürerse veritabanı yöneticinize bildirin."
   },
   "userIdent": {
     "promptTitle": "Kullanıcı kimliğini ayarla",

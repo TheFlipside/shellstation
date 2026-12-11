@@ -588,7 +588,8 @@
     "cancel": "Anuluj",
     "save": "Zapisz",
     "closeAllNotifications": "Zamknij wszystkie ({{count}})",
-    "databaseBusy": "Inna zmiana tych samych danych w bazie danych nie została jeszcze zakończona. Spróbuj ponownie za chwilę."
+    "databaseBusy": "Inna zmiana tych samych danych w bazie danych nie została jeszcze zakończona. Spróbuj ponownie za chwilę.",
+    "databaseStopped": "Baza danych przerwała to żądanie, najczęściej dlatego, że trwało zbyt długo. Spróbuj ponownie, a jeśli to się powtarza, powiadom administratora bazy danych."
   },
   "userIdent": {
     "promptTitle": "Ustaw tożsamość użytkownika",

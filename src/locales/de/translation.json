@@ -588,7 +588,8 @@
     "cancel": "Abbrechen",
     "save": "Speichern",
     "closeAllNotifications": "Alle schließen ({{count}})",
-    "databaseBusy": "Eine andere Änderung an denselben Daten in der Datenbank ist noch nicht abgeschlossen. Bitte versuchen Sie es gleich noch einmal."
+    "databaseBusy": "Eine andere Änderung an denselben Daten in der Datenbank ist noch nicht abgeschlossen. Bitte versuchen Sie es gleich noch einmal.",
+    "databaseStopped": "Die Datenbank hat diese Anfrage abgebrochen, meist weil sie zu lange gedauert hat. Bitte versuchen Sie es noch einmal und wenden Sie sich an Ihren Datenbankadministrator, wenn es weiterhin passiert."
   },
   "userIdent": {
     "promptTitle": "Benutzeridentität festlegen",

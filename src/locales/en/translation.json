@@ -589,7 +589,8 @@
     "cancel": "Cancel",
     "save": "Save",
     "closeAllNotifications": "Close all ({{count}})",
-    "databaseBusy": "Another change to the same data in the database is not finished yet. Please try again in a moment."
+    "databaseBusy": "Another change to the same data in the database is not finished yet. Please try again in a moment.",
+    "databaseStopped": "The database stopped this request, most often because it took too long. Please try again, and tell your database administrator if it keeps happening."
   },
   "userIdent": {
     "promptTitle": "Set User Identity",

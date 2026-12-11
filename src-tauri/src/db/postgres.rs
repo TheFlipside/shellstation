@@ -116,12 +116,20 @@ where
         sqlx::query_scalar("SELECT pg_catalog.current_setting('server_encoding')")
             .fetch_one(executor)
             .await
-            .map_err(failed("Failed to read the database's encoding"))?;
+            .map_err(|e| encoding_not_read(&e))?;
     if encoding.eq_ignore_ascii_case("SQL_ASCII") {
         Err(SQL_ASCII_REFUSED.to_string())
     } else {
         Ok(())
     }
+}
+
+/// The error of [`refuse_sql_ascii`] where the encoding could not be read,
+/// with the server's text and not the app's own words for it ([`failed`]): a
+/// start, which is what asks, goes by that text for what it tells the user
+/// (`sanitize_pg_error`), and shows nothing else of it.
+fn encoding_not_read(e: &sqlx::Error) -> String {
+    format!("Failed to read the database's encoding: {e}")
 }
 
 /// What the user is told of a statement that another transaction kept from
@@ -134,23 +142,39 @@ where
 pub(crate) const LOCK_HELD: &str =
     "Another change to the same data in the database is not finished yet. Please try again in a moment.";
 
-/// Whether `e` is the server's word that a statement gave up on a lock
+/// What the user is told of a statement that the server ended before it was
+/// done, likewise. That is one that took longer than the `statement_timeout`
+/// of [`SESSION_TIMEOUTS`], or than a shorter one of the server's, waiting
+/// for a lock included; or one that an administrator cancelled. The server
+/// has one code for all of these, so the sentence is one that fits each.
+pub(crate) const STATEMENT_STOPPED: &str =
+    "The database stopped this request, most often because it took too long. Please try again, and tell your database administrator if it keeps happening.";
+
+/// The app's own words for an error of the server's, where it has some:
+/// [`LOCK_HELD`] for a statement that gave up on a lock
 /// (`lock_not_available`, at the `lock_timeout` of [`SESSION_TIMEOUTS`]) or was
 /// ended because it and another each waited for the other
-/// (`deadlock_detected`). By the code, as the text is in the server's
-/// language.
-fn lock_was_held(e: &sqlx::Error) -> bool {
-    matches!(e, sqlx::Error::Database(db) if matches!(db.code().as_deref(), Some("55P03" | "40P01")))
+/// (`deadlock_detected`), and [`STATEMENT_STOPPED`] for `query_canceled`. By
+/// the code, as the text is in the server's language.
+fn own_words(e: &sqlx::Error) -> Option<&'static str> {
+    let sqlx::Error::Database(db) = e else {
+        return None;
+    };
+    match db.code().as_deref() {
+        Some("55P03" | "40P01") => Some(LOCK_HELD),
+        Some("57014") => Some(STATEMENT_STOPPED),
+        _ => None,
+    }
 }
 
-/// The message for the user of a statement that failed, under `what`. For one
-/// that could not get a lock it is [`LOCK_HELD`], and the server's text goes
-/// to the application log.
+/// The message for the user of a statement that failed, under `what`. Where
+/// the app has words of its own for it ([`own_words`]) it is those, and the
+/// server's text goes to the application log.
 pub(crate) fn failed(what: &'static str) -> impl Fn(sqlx::Error) -> String {
     move |e| {
-        if lock_was_held(&e) {
+        if let Some(words) = own_words(&e) {
             tracing::warn!("{what}: {e}");
-            format!("{what}: {LOCK_HELD}")
+            format!("{what}: {words}")
         } else {
             format!("{what}: {e}")
         }
@@ -2717,7 +2741,7 @@ mod tests {
     }
 
     #[test]
-    fn a_held_lock_is_told_by_its_code() {
+    fn a_held_lock_and_a_stopped_statement_are_told_by_their_codes() {
         let told = |code| {
             let e = sqlx::Error::Database(Box::new(ServerError(code)));
             failed("Failed to rename folder")(e)
@@ -2725,14 +2749,21 @@ mod tests {
         for code in ["55P03", "40P01"] {
             assert_eq!(told(code), format!("Failed to rename folder: {LOCK_HELD}"));
         }
-        // A statement that took too long, and a constraint: as the server
-        // says it.
-        for code in ["57014", "23505"] {
-            let text = told(code);
-            assert!(text.starts_with("Failed to rename folder: "), "{text}");
-            assert!(text.ends_with("storniere Anfrage"), "{text}");
+        assert_eq!(
+            told("57014"),
+            format!("Failed to rename folder: {STATEMENT_STOPPED}")
+        );
+        // Anything else, such as a constraint: as the server says it.
+        let text = told("23505");
+        assert!(text.starts_with("Failed to rename folder: "), "{text}");
+        assert!(text.ends_with("storniere Anfrage"), "{text}");
+        // A start reads the server's text itself.
+        for code in ["55P03", "57014"] {
+            let e = sqlx::Error::Database(Box::new(ServerError(code)));
+            assert!(encoding_not_read(&e).ends_with("storniere Anfrage"));
         }
-        assert!(!failed("Failed to get session")(sqlx::Error::RowNotFound).contains(LOCK_HELD));
+        let text = failed("Failed to get session")(sqlx::Error::RowNotFound);
+        assert!(!text.contains(LOCK_HELD) && !text.contains(STATEMENT_STOPPED));
     }
 
     /// `own_folders_below` for folders written as `child<parent`, with `-`

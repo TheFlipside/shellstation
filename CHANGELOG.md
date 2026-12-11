@@ -149,6 +149,8 @@ All notable changes to this project are documented in this file.
 
   Pre-existing. Covered by the test against PostgreSQL of what a start finds missing (`rls_setup_check_finds_what_is_missing` in `src-tauri/src/lib.rs`). Not tried in the app itself.
 
+- **A request that the database stops says so in the app's language.** Listed under **Known issues** until now. In PostgreSQL mode the server ends a statement that takes longer than a minute, or than its own limit where that is shorter, and the window showed the server's message for it, such as `Failed to list sessions: … canceling statement due to statement timeout`, in English or in the server's language. It now says that the database stopped the request, most often because it took too long, to try again, and to tell the database administrator if it keeps happening. The server's code for this is the same where an administrator cancels the statement, and where it waited for a lock and the server's limit is shorter than the 5 seconds the app waits for one, so the sentence is one that fits all three. The server's message is in the application log, where application logging is on. What a start says where the database could not be used is as before. Pre-existing. Covered by tests in the backend and the window, and against a PostgreSQL server in the test of held locks (`held_locks_do_not_hang_others` in `src-tauri/src/lib.rs`). Not tried in the app itself.
+
 ### Known issues
 
 Issues that are still to be addressed. Those that are kept as they are, by decision or because the app cannot prevent them, and are not to be fixed, are in `KNOWN_ISSUES.md`; a mention of **Known issues** in an earlier entry of this file can be to one that is there now.
@@ -212,9 +214,9 @@ Issues that are still to be addressed. Those that are kept as they are, by decis
 
   Found by the pre-commit audit of the system-wide `known_hosts` change, and narrowed by the fix under **Fixed** of 0.40.0.
 
-- In PostgreSQL mode, a statement that the server ends because it took too long, after a minute or the server's own limit, still shows the server's message, such as `canceling statement due to statement timeout`, in English or in the server's language. That can be a held lock as well, where the server's limit for a statement is shorter than the 5 seconds the app waits for a lock. The server's code does not tell the two apart, and trying again helps only with the lock. Pre-existing; found while giving held locks a message of their own (see **Fixed**).
-
 - In PostgreSQL mode the app can need several times the memory of what it reads of other users' folders and sessions, which is at most 16 MiB and 64 MiB of text. It holds that text more than once, as rows, as the window's data and as JSON between the two. Pre-existing; found by the pre-commit audit of the row limits.
+
+- In PostgreSQL mode, a start that cannot use the database tells what went wrong by the server's text, and knows it in English only: a refused password, a lock or a time limit that an update of the database ran into, a table or database that is not there. A server set to another language (`lc_messages`) says these in that language, and the banner then says only that the database could not be used and to see the application log, which says no more, or to check the settings. The server has a code for each, which does not depend on its language. Pre-existing; found while giving stopped requests a message of their own (see **Fixed**), by reading the code, and not tried against such a server.
 
 ## 0.50.0 - 2026-12-09
 

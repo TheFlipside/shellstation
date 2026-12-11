@@ -588,7 +588,8 @@
     "cancel": "Cancelar",
     "save": "Salvar",
     "closeAllNotifications": "Fechar todas ({{count}})",
-    "databaseBusy": "Outra alteração dos mesmos dados no banco de dados ainda não terminou. Tente novamente em instantes."
+    "databaseBusy": "Outra alteração dos mesmos dados no banco de dados ainda não terminou. Tente novamente em instantes.",
+    "databaseStopped": "O banco de dados interrompeu esta solicitação, geralmente porque ela demorou demais. Tente novamente e avise o administrador do banco de dados se isso continuar acontecendo."
   },
   "userIdent": {
     "promptTitle": "Definir identidade do usuário",

@@ -588,7 +588,8 @@
     "cancel": "Avbryt",
     "save": "Spara",
     "closeAllNotifications": "Stäng alla ({{count}})",
-    "databaseBusy": "En annan ändring av samma data i databasen är inte klar ännu. Försök igen om en stund."
+    "databaseBusy": "En annan ändring av samma data i databasen är inte klar ännu. Försök igen om en stund.",
+    "databaseStopped": "Databasen avbröt den här begäran, oftast för att den tog för lång tid. Försök igen och kontakta databasadministratören om det fortsätter att hända."
   },
   "userIdent": {
     "promptTitle": "Ställ in användaridentitet",

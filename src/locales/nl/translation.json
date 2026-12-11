@@ -588,7 +588,8 @@
     "cancel": "Annuleren",
     "save": "Opslaan",
     "closeAllNotifications": "Alles sluiten ({{count}})",
-    "databaseBusy": "Een andere wijziging van dezelfde gegevens in de database is nog niet voltooid. Probeer het zo meteen opnieuw."
+    "databaseBusy": "Een andere wijziging van dezelfde gegevens in de database is nog niet voltooid. Probeer het zo meteen opnieuw.",
+    "databaseStopped": "De database heeft deze aanvraag afgebroken, meestal omdat die te lang duurde. Probeer het opnieuw en meld het aan uw databasebeheerder als het blijft gebeuren."
   },
   "userIdent": {
     "promptTitle": "Gebruikersidentiteit instellen",

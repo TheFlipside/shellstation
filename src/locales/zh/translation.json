@@ -588,7 +588,8 @@
     "cancel": "取消",
     "save": "保存",
     "closeAllNotifications": "全部关闭 ({{count}})",
-    "databaseBusy": "数据库中对相同数据的另一项更改尚未完成。请稍后重试。"
+    "databaseBusy": "数据库中对相同数据的另一项更改尚未完成。请稍后重试。",
+    "databaseStopped": "数据库中止了此请求，通常是因为耗时过长。请重试；如果问题持续出现，请告知数据库管理员。"
   },
   "userIdent": {
     "promptTitle": "设置用户身份",

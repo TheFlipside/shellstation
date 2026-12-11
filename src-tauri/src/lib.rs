@@ -6384,6 +6384,22 @@ mod tests {
             format!("Failed to rename folder: {}", db::postgres::LOCK_HELD)
         );
         assert_eq!(alice_db.list_folders().await.unwrap().len(), 3);
+        // Where a statement's own limit is the shorter one, the server ends
+        // it for that, with a code that does not say it waited for a lock.
+        pg_exec(&alice_pool, "SET statement_timeout = '100ms'")
+            .await
+            .unwrap();
+        let renamed = alice_db.rename_folder(of_alice, "again").await;
+        assert_eq!(
+            renamed.unwrap_err(),
+            format!(
+                "Failed to rename folder: {}",
+                db::postgres::STATEMENT_STOPPED
+            )
+        );
+        pg_exec(&alice_pool, "SET statement_timeout = '60s'")
+            .await
+            .unwrap();
         held.rollback().await.unwrap();
         alice_db.rename_folder(of_alice, "again").await.unwrap();
 
