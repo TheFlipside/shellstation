@@ -435,9 +435,14 @@ export function FolderLoginDialog({
           profile: i === 0 && s.protocol === "telnet" ? "" : done[x.id].profile,
           sequence: i === 0 ? done[x.id].sequence : "",
         }));
-        // Nothing is confirmed where nothing is assigned, as in My Login.
-        if (!assigned.some((a) => a.profile || a.sequence)) continue;
         try {
+          // Nothing is confirmed where nothing is assigned, and what was
+          // confirmed of the session is forgotten, as in My Login.
+          if (!assigned.some((a) => a.profile || a.sequence)) {
+            await invoke("session_login_forget", { sessionId: s.id });
+            nowConfirmed.asTarget[s.id] = undefined;
+            continue;
+          }
           await invoke("session_login_confirm", {
             sessions: shown.map((x, i) => ({
               id: x.id,

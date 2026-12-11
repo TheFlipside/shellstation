@@ -548,29 +548,68 @@ impl PinFile {
 /// room for tens of thousands; a file beyond it is not one the app wrote.
 const MAX_PIN_FILE_BYTES: u64 = 16 * 1024 * 1024;
 
-/// What reading the file came to.
-enum Read {
-    /// What it holds; nothing where there is no file, or where it is not a
-    /// file the app wrote.
-    Pins(PinFile),
-    /// It is there and could not be read this time, as while another
-    /// program holds it.
-    Failed(String),
+/// The size of the file and the time it was last written, by which a use
+/// tells whether it has changed since it was read, and on Unix which file it
+/// is: every write replaces the file with a new one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Stamp {
+    len: u64,
+    modified: std::time::SystemTime,
+    /// The device and the inode, on Unix.
+    file: Option<(u64, u64)>,
+}
+
+impl Stamp {
+    fn of(meta: &std::fs::Metadata) -> Option<Self> {
+        #[cfg(unix)]
+        let file = {
+            use std::os::unix::fs::MetadataExt as _;
+            Some((meta.dev(), meta.ino()))
+        };
+        #[cfg(not(unix))]
+        let file = None;
+        meta.modified().ok().map(|modified| Self {
+            len: meta.len(),
+            modified,
+            file,
+        })
+    }
+}
+
+/// What was read of the file last.
+#[derive(Default)]
+struct Cache {
+    /// The file's stamp when it was read: `None` where there was no file,
+    /// where it has none, and after this instance wrote it, so that the next
+    /// use reads it again.
+    stamp: Option<Stamp>,
+    pins: PinFile,
+    /// Why it could not be read the last time, so that the log says it once.
+    failure: Option<String>,
 }
 
 /// The pins, and the file they are kept in.
 ///
-/// The file is read the first time a pin is asked for. One that is missing
-/// holds no pins, and neither does one that is not what the app writes:
-/// every session then has to be confirmed again, which asks more of the user
-/// and gives nothing away. One that is there but cannot be read this time
-/// holds none for now either, and is read again the next time; until it can
-/// be read, nothing is confirmed, since writing the file then would drop
-/// what it holds. It is written whole, to a new file that replaces the old
-/// one, and for its owner alone.
+/// Each use of a pin looks at the file, and reads it again where its size or
+/// the time it was last written has changed, so that what another instance
+/// of the app has confirmed or forgotten counts here too. One that is
+/// missing holds no pins, and neither does one that is not what the app
+/// writes: every session then has to be confirmed again, which asks more of
+/// the user and gives nothing away. One that is there but cannot be read
+/// this time holds none for now either, and nothing is confirmed until it
+/// can be read, since writing the file then would drop what it holds. A
+/// change is made to the file as it is then, and written whole, to a new
+/// file that replaces the old one, and for its owner alone. Two instances
+/// that change it at the same moment can still drop one of the two changes.
+/// On Windows, where a file is told apart by its size and the time it was
+/// last written alone, a change of another instance's that leaves the file
+/// of the same size within the time the file system tells apart is not
+/// seen, and can be dropped, until the file changes again.
 pub struct LoginPinState {
     path: PathBuf,
-    pins: Mutex<Option<PinFile>>,
+    /// Held while the file is read and written, so that two changes of this
+    /// instance do not drop each other.
+    cache: Mutex<Cache>,
 }
 
 impl LoginPinState {
@@ -578,25 +617,53 @@ impl LoginPinState {
     pub fn new(path: PathBuf) -> Self {
         Self {
             path,
-            pins: Mutex::new(None),
+            cache: Mutex::new(Cache::default()),
         }
     }
 
-    fn read(&self) -> Read {
+    /// The pins as the file holds them now, or why it could not be read.
+    fn current<'a>(&self, cache: &'a mut Cache) -> Result<&'a PinFile, String> {
         use std::io::Read as _;
-        let file = match std::fs::File::open(&self.path) {
-            Ok(file) => file,
+        match std::fs::metadata(&self.path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Read::Pins(PinFile::default())
+                *cache = Cache::default();
+                return Ok(&cache.pins);
             }
-            Err(e) => return Read::Failed(e.to_string()),
-        };
-        let mut contents = Vec::new();
-        // One byte more than is taken, to tell a file of exactly that size
-        // from a longer one.
-        if let Err(e) = file.take(MAX_PIN_FILE_BYTES + 1).read_to_end(&mut contents) {
-            return Read::Failed(e.to_string());
+            Ok(meta) if cache.stamp.is_some() && Stamp::of(&meta) == cache.stamp => {
+                cache.failure = None;
+                return Ok(&cache.pins);
+            }
+            _ => {}
         }
+        let read = std::fs::File::open(&self.path).and_then(|file| {
+            // The stamp of what is read, from the file that is read.
+            let stamp = file.metadata().ok().as_ref().and_then(Stamp::of);
+            let mut contents = Vec::new();
+            // One byte more than is taken, to tell a file of exactly that
+            // size from a longer one.
+            file.take(MAX_PIN_FILE_BYTES + 1)
+                .read_to_end(&mut contents)
+                .map(|_| (stamp, contents))
+        });
+        let (stamp, contents) = match read {
+            Ok(read) => read,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                *cache = Cache::default();
+                return Ok(&cache.pins);
+            }
+            Err(e) => {
+                let why = e.to_string();
+                // Whatever the file is when it can be read again, it is read.
+                cache.stamp = None;
+                if cache.failure.as_deref() != Some(why.as_str()) {
+                    tracing::warn!(
+                        "Could not read the file of confirmed sessions; nothing counts as confirmed until it can be read: {why}"
+                    );
+                    cache.failure = Some(why.clone());
+                }
+                return Err(why);
+            }
+        };
         let parsed = if contents.len() as u64 > MAX_PIN_FILE_BYTES {
             Err("it is too large".to_string())
         } else {
@@ -610,33 +677,35 @@ impl LoginPinState {
                     }
                 })
         };
-        Read::Pins(parsed.unwrap_or_else(|e| {
+        let pins = parsed.unwrap_or_else(|e| {
             tracing::warn!(
                 "The file of confirmed sessions is not one this version writes; sessions of other users have to be confirmed again: {e}"
             );
             PinFile::default()
-        }))
+        });
+        *cache = Cache {
+            stamp,
+            pins,
+            failure: None,
+        };
+        Ok(&cache.pins)
     }
 
-    /// Run `f` on the pins. Where the file could not be read this time, `f`
-    /// gets none and `unread` says why; the file is read again next time.
-    fn with_pins<T>(&self, f: impl FnOnce(&mut PinFile, Option<&str>) -> T) -> Result<T, String> {
-        let mut pins = self
-            .pins
+    /// Run `f` on the pins as the file holds them now. Where it could not be
+    /// read, `f` gets none and `unread` says why.
+    fn with_pins<T>(&self, f: impl FnOnce(&PinFile, Option<&str>) -> T) -> Result<T, String> {
+        let mut cache = self.held()?;
+        Ok(match self.current(&mut cache) {
+            Ok(pins) => f(pins, None),
+            Err(why) => f(&PinFile::default(), Some(&why)),
+        })
+    }
+
+    /// What was read of the file, held for as long as it is used.
+    fn held(&self) -> Result<std::sync::MutexGuard<'_, Cache>, String> {
+        self.cache
             .lock()
-            .map_err(|e| format!("Confirmed sessions lock poisoned: {e}"))?;
-        if let Some(pins) = pins.as_mut() {
-            return Ok(f(pins, None));
-        }
-        match self.read() {
-            Read::Pins(read) => Ok(f(pins.insert(read), None)),
-            Read::Failed(why) => {
-                tracing::warn!(
-                    "Could not read the file of confirmed sessions; nothing counts as confirmed until it can be read: {why}"
-                );
-                Ok(f(&mut PinFile::default(), Some(&why)))
-            }
-        }
+            .map_err(|e| format!("Confirmed sessions lock poisoned: {e}"))
     }
 
     /// What the user confirmed of a session.
@@ -679,15 +748,38 @@ impl LoginPinState {
         target: (Uuid, SessionPin),
         jump_hosts: Vec<(Uuid, JumpHostPin)>,
     ) -> Result<(), String> {
-        self.with_pins(|pins, unread| {
-            if let Some(why) = unread {
-                return Err(format!(
-                    "Nothing was saved: what you confirmed before could not be read ({why}). Try again."
-                ));
-            }
-            let mut next = pins.clone();
+        self.change(|next| {
             next.sessions.insert(target.0, target.1);
             next.jump_hosts.extend(jump_hosts);
+            true
+        })
+    }
+
+    /// Forget what the user confirmed of `id` as the session connected to,
+    /// once nothing of theirs is assigned to it any more. Kept, it would
+    /// count again for the same profile and sequence should they be assigned
+    /// to the session once more in another way than through the dialog,
+    /// which confirms: by a statement of the user's own, or by the claim of
+    /// a mapping from before mappings had an owner. What was confirmed of it
+    /// as a jump host stays: it is for the sessions that go through it.
+    pub fn forget(&self, id: Uuid) -> Result<(), String> {
+        self.change(|next| next.sessions.remove(&id).is_some())
+    }
+
+    /// Make `change` to the pins of the file as it is now, and write that
+    /// down where `change` says it changed something. Where the file cannot
+    /// be read or written, nothing changes.
+    fn change(&self, change: impl FnOnce(&mut PinFile) -> bool) -> Result<(), String> {
+        let mut cache = self.held()?;
+        let mut next = match self.current(&mut cache) {
+            Ok(pins) => pins.clone(),
+            Err(why) => {
+                return Err(format!(
+                    "Nothing was saved: what you confirmed before could not be read ({why}). Try again."
+                ))
+            }
+        };
+        if change(&mut next) {
             let contents = serde_json::to_vec_pretty(&next)
                 .map_err(|e| format!("Failed to write down what was confirmed: {e}"))?;
             self.path
@@ -695,9 +787,15 @@ impl LoginPinState {
                 .map_or(Ok(()), crate::private_fs::create_private_dir)
                 .and_then(|()| crate::private_fs::write_private_file(&self.path, &contents))
                 .map_err(|e| format!("Failed to write down what was confirmed: {e}"))?;
-            *pins = next;
-            Ok(())
-        })?
+            // Read again at the next use: another instance may write it
+            // before its stamp could be taken here.
+            *cache = Cache {
+                stamp: None,
+                pins: next,
+                failure: None,
+            };
+        }
+        Ok(())
     }
 }
 
@@ -1373,6 +1471,119 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn what_another_instance_confirmed_stays() {
+        let (dir, pins) = store();
+        let core = session("core");
+        let edge = session("edge");
+        // Both have read the file, which has nothing yet.
+        let other = LoginPinState::new(dir.file());
+        assert_eq!(pins.confirmed(core.id).unwrap(), Confirmed::default());
+        assert_eq!(other.confirmed(core.id).unwrap(), Confirmed::default());
+        other
+            .confirm((core.id, SessionPin::of(&core, Assigned::NONE)), Vec::new())
+            .unwrap();
+        pins.confirm((edge.id, SessionPin::of(&edge, Assigned::NONE)), Vec::new())
+            .unwrap();
+        let after = LoginPinState::new(dir.file());
+        assert_eq!(after.confirmed(core.id).unwrap(), as_target(&core));
+        assert_eq!(after.confirmed(edge.id).unwrap(), as_target(&edge));
+        // And each goes by what the other wrote.
+        assert_eq!(pins.confirmed(core.id).unwrap(), as_target(&core));
+        assert_eq!(other.confirmed(edge.id).unwrap(), as_target(&edge));
+        // Also by what it forgot.
+        other.forget(edge.id).unwrap();
+        assert!(pins
+            .check(&edge, UsedAs::Target, Assigned::NONE, true)
+            .is_err());
+    }
+
+    #[test]
+    fn the_file_is_read_again_where_it_changed() {
+        let (dir, pins) = store();
+        let core = session("core");
+        pins.confirm((core.id, SessionPin::of(&core, Assigned::NONE)), Vec::new())
+            .unwrap();
+        let mut moved = core.clone();
+        moved.port = 23;
+        assert!(pins
+            .check(&core, UsedAs::Target, Assigned::NONE, true)
+            .is_ok());
+        let path = dir.file();
+        let written = std::fs::metadata(&path).unwrap().modified().unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text.matches("\"port\": 22").count(), 1, "{text}");
+        let touched = |text: &str, at: std::time::SystemTime| {
+            std::fs::write(&path, text).unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(at)
+                .unwrap();
+        };
+        // The same size and time, in the same file: what was read is used,
+        // and the file is not read again.
+        touched(&text.replace("\"port\": 22", "\"port\": 23"), written);
+        assert!(pins
+            .check(&core, UsedAs::Target, Assigned::NONE, true)
+            .is_ok());
+        // Another time alone is a change.
+        touched(
+            &text.replace("\"port\": 22", "\"port\": 23"),
+            written + std::time::Duration::from_secs(2),
+        );
+        assert!(pins
+            .check(&core, UsedAs::Target, Assigned::NONE, true)
+            .is_err());
+        assert!(pins
+            .check(&moved, UsedAs::Target, Assigned::NONE, true)
+            .is_ok());
+        // So is another size alone.
+        touched(&text.replace("\"port\": 22", "\"port\": 2222"), written);
+        assert!(pins
+            .check(&moved, UsedAs::Target, Assigned::NONE, true)
+            .is_err());
+    }
+
+    #[test]
+    fn a_session_whose_assignments_are_cleared_is_forgotten() {
+        let (dir, pins) = store();
+        let core = session("core");
+        let bastion = session("bastion");
+        let profile = Assigned {
+            credential_profile_id: Some(Uuid::new_v4()),
+            login_sequence_id: None,
+        };
+        pins.confirm(
+            (core.id, SessionPin::of(&core, profile)),
+            vec![(bastion.id, JumpHostPin::of(&bastion, None))],
+        )
+        .unwrap();
+        // The same as a jump host it stays confirmed as.
+        pins.confirm(
+            (bastion.id, SessionPin::of(&bastion, Assigned::NONE)),
+            Vec::new(),
+        )
+        .unwrap();
+        assert!(pins.check(&core, UsedAs::Target, profile, true).is_ok());
+
+        pins.forget(core.id).unwrap();
+        pins.forget(bastion.id).unwrap();
+        // The profile, assigned again in some other way, is not used.
+        assert!(pins.check(&core, UsedAs::Target, profile, true).is_err());
+        let again = LoginPinState::new(dir.file());
+        assert!(again.check(&core, UsedAs::Target, profile, true).is_err());
+        assert_eq!(again.confirmed(bastion.id).unwrap(), as_jump_host(&bastion));
+        // A session that was never confirmed has nothing to forget, and the
+        // file is not written for it.
+        let written = std::fs::metadata(dir.file()).unwrap().modified().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        pins.forget(Uuid::new_v4()).unwrap();
+        let now = std::fs::metadata(dir.file()).unwrap().modified().unwrap();
+        assert_eq!(written, now);
+    }
+
+    #[test]
     fn a_file_the_app_did_not_write_holds_nothing_confirmed() {
         let (dir, pins) = store();
         let core = session("core");
@@ -1480,7 +1691,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn what_cannot_be_written_down_is_not_remembered() {
+    fn what_cannot_be_written_down_or_read_is_not_confirmed() {
         let (dir, pins) = store();
         let core = session("core");
         let other = session("other");
@@ -1496,16 +1707,20 @@ pub(crate) mod tests {
                 Vec::new(),
             )
             .unwrap_err();
+        // Where the directory is a file, a system says that there is no
+        // file in it (Windows), and the write fails, or that it cannot be
+        // read (Linux, macOS).
         assert!(
-            error.starts_with("Failed to write down what was confirmed"),
+            error.starts_with("Failed to write down what was confirmed")
+                || error.starts_with("Nothing was saved"),
             "{error}"
         );
         assert!(pins
             .check(&other, UsedAs::Target, Assigned::NONE, true)
             .is_err());
-        // What was confirmed before is still remembered.
+        // What counts is what the file holds, which went with its directory.
         assert!(pins
             .check(&core, UsedAs::Target, Assigned::NONE, true)
-            .is_ok());
+            .is_err());
     }
 }

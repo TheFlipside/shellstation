@@ -10,7 +10,7 @@
  * assigned waits to be confirmed.
  */
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { invoke } from "@tauri-apps/api/core";
 import { SessionLoginDialog } from "./SessionLoginDialog";
 import type { Session } from "../stores/sessionStore";
@@ -153,6 +153,10 @@ function backend(
     if (cmd === "session_login_confirmed") {
       const ids = (args as { sessionIds: string[] }).sessionIds;
       return Promise.resolve(ids.map((id) => pins[id] ?? null));
+    }
+    if (cmd === "session_login_forget") {
+      Reflect.deleteProperty(pins, (args as { sessionId: string }).sessionId);
+      return Promise.resolve(null);
     }
     if (cmd === "session_login_confirm") {
       // The first as the session the dialog is for, the others as jump hosts.
@@ -894,8 +898,56 @@ describe("SessionLoginDialog", () => {
     expect(writes()).toEqual([
       ["set_session_credential", { sessionId: TARGET, credentialProfileId: null }],
     ]);
-    // Nothing is assigned any more, so there is nothing to confirm.
+    // Nothing is assigned any more, so there is nothing to confirm, and
+    // what was confirmed of the session is forgotten after the write.
     expect(confirmations()).toEqual([]);
+    expect(commands().slice(-2)).toEqual(["set_session_credential", "session_login_forget"]);
+    expect(vi.mocked(invoke).mock.lastCall?.[1]).toEqual({ sessionId: TARGET });
+  });
+
+  it("forgets what was confirmed of a session where everything is cleared", async () => {
+    const pins: Record<string, Pin> = {};
+    backend({ [`sequence:${TARGET}`]: SEQUENCE }, undefined, pins);
+    const onClose = open(session(), [session()]);
+    await waitFor(() => {
+      expect(saveButton()).toBeEnabled();
+    });
+    // Confirmed with the sequence first.
+    fireEvent.click(saveButton());
+    await waitFor(() => {
+      expect(onClose).toHaveBeenCalledTimes(1);
+    });
+    expect(pins[TARGET]).toMatchObject({ login_sequence_id: SEQUENCE });
+    cleanup();
+
+    const closed = open(session(), [session()]);
+    await waitFor(() => {
+      expect(saveButton()).toBeEnabled();
+    });
+    pick("sld-loginseq", "session.loginSequenceNone");
+    fireEvent.click(saveButton());
+    await waitFor(() => {
+      expect(closed).toHaveBeenCalledTimes(1);
+    });
+    expect(pins[TARGET]).toBeUndefined();
+  });
+
+  it("keeps the dialog open where what was confirmed cannot be forgotten", async () => {
+    backend({ [`profile:${TARGET}`]: PROFILE_A }, "session_login_forget");
+    const onClose = open(session(), [session()]);
+    await waitFor(() => {
+      expect(saveButton()).toBeEnabled();
+    });
+    pick("sld-profile", "session.credentialProfileNone");
+    fireEvent.click(saveButton());
+    expect(await screen.findByText("session_login_forget failed")).toBeInTheDocument();
+    expect(onClose).not.toHaveBeenCalled();
+    // The profile was cleared before, and is not written again.
+    fireEvent.click(saveButton());
+    await waitFor(() => {
+      expect(commands().filter((c) => c === "session_login_forget")).toHaveLength(2);
+    });
+    expect(writes()).toHaveLength(1);
   });
 
   it("says so where a jump host of the session cannot be used", async () => {

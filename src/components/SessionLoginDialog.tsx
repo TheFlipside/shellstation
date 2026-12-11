@@ -288,8 +288,15 @@ export function SessionLoginDialog({
       }
       // Then what the user saw, and what they picked. Nothing is confirmed
       // where nothing is assigned: clearing an assignment needs no look at
-      // the session, and nothing is used then.
-      if (Object.values(picked.profiles).some(Boolean) || picked.loginSequence) {
+      // the session, and nothing is used then. What was confirmed of it is
+      // forgotten, so that it does not count again for the same picks,
+      // assigned once more in some other way.
+      if (!Object.values(picked.profiles).some(Boolean) && !picked.loginSequence) {
+        await invoke("session_login_forget", { sessionId: target.id });
+        const now: Record<string, Before | undefined> = { ...confirmed };
+        now[target.id] = undefined;
+        setConfirmed(now);
+      } else {
         const shown = [target, ...chain.hops];
         await invoke("session_login_confirm", {
           sessions: shown.map((s, i) => ({

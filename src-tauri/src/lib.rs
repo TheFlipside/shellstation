@@ -2872,6 +2872,7 @@ pub fn run() {
             // What the user confirmed of another user's session (multi-user)
             commands::session_login_confirm,
             commands::session_login_confirmed,
+            commands::session_login_forget,
             // Database config & migration
             commands::app_restart,
             commands::db_get_config,

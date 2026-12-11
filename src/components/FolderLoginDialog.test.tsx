@@ -123,6 +123,11 @@ function backend(
         ids.map((id, i) => pins[`${i === 0 ? "target" : "hop"}:${id}`] ?? null),
       );
     }
+    if (cmd === "session_login_forget") {
+      if (refuse.has(sessionId)) return Promise.reject(new Error("cannot forget"));
+      Reflect.deleteProperty(pins, `target:${sessionId}`);
+      return Promise.resolve(null);
+    }
     if (cmd === "session_login_confirm") {
       const sent = (
         args as {
@@ -385,6 +390,39 @@ describe("FolderLoginDialog", () => {
     expect(calls("set_session_login_sequence")).toEqual([]);
     expect(Object.keys(confirmations())).toEqual([same.id]);
     expect(pins[`target:${moved.id}`].hostname).toBe("a.corp");
+  });
+
+  it("forgets what was confirmed of a session whose assignments are cleared", async () => {
+    const top = folder(TOP, null, "core");
+    const cleared = session();
+    const refused = session();
+    const pins: Pins = {
+      [`target:${cleared.id}`]: pinOf(cleared, false, PROFILE_B, null),
+      [`target:${refused.id}`]: pinOf(refused, false, PROFILE_B, null),
+      [`hop:${cleared.id}`]: pinOf(cleared, true, PROFILE_B, null),
+    };
+    const stored: Record<string, string> = {
+      [`profile:${cleared.id}`]: PROFILE_B,
+      [`profile:${refused.id}`]: PROFILE_B,
+    };
+    backend(stored, new Set([refused.id]), pins);
+    const onClose = open(top, [top], [cleared, refused]);
+    await loaded();
+    expect(box("fld-check-all").checked).toBe(true);
+    pick("fld-profile", "session.credentialProfileNone");
+    fireEvent.click(saveButton());
+    // The one that could not be forgotten is named, and the dialog stays.
+    expect(await screen.findByText(/cannot forget/)).toBeInTheDocument();
+    expect(onClose).not.toHaveBeenCalled();
+    expect(stored).toEqual({
+      [`profile:${cleared.id}`]: "",
+      [`profile:${refused.id}`]: "",
+    });
+    expect(confirmations()).toEqual({});
+    // Forgotten as the session connected to, and kept as a jump host.
+    expect(pins[`target:${cleared.id}`]).toBeUndefined();
+    expect(pins[`hop:${cleared.id}`]).toBeDefined();
+    expect(pins[`target:${refused.id}`]).toBeDefined();
   });
 
   it("says next to Save how many checked sessions changed or were never confirmed", async () => {

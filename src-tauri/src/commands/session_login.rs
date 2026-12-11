@@ -265,6 +265,18 @@ pub async fn session_login_confirm(
     )
 }
 
+/// Forget what the user confirmed of a session as the one connected to, once
+/// the dialog has cleared everything the user assigned to it; see
+/// [`LoginPinState::forget`]. It reads nothing of the session, which can
+/// have changed since or be gone: forgetting asks for no look at it.
+#[tauri::command]
+pub async fn session_login_forget(
+    pins: State<'_, LoginPinState>,
+    session_id: String,
+) -> Result<(), String> {
+    pins.forget(parse_uuid(&session_id)?)
+}
+
 /// Whether each session but the last names the next as its jump host.
 fn is_chain(sessions: &[Session]) -> bool {
     sessions
