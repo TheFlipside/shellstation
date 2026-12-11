@@ -802,20 +802,115 @@ fn cleanup_verify_sender(senders: &HostVerifySenders, id: &str) {
     }
 }
 
-/// Remove a pending keyboard-interactive sender from the map. Called on error
-/// paths (emit failure, timeout) to prevent leaked entries.
+/// Remove a pending keyboard-interactive sender from the map. Called where
+/// its prompt ends without an answer, to prevent leaked entries.
 fn cleanup_kbd_interactive_sender(senders: &KbdInteractiveSenders, id: &str) {
     if let Ok(mut map) = senders.lock() {
         map.remove(id);
     }
 }
 
+/// How long the user has to answer a prompt, from when it is sent to the
+/// window. It may have to wait there for others to be answered first.
+const PROMPT_TIMEOUT: std::time::Duration = std::time::Duration::from_mins(1);
+
+/// Why a prompt got no answer.
+#[derive(Debug, PartialEq, Eq)]
+enum NoAnswer {
+    /// Its time ran out.
+    TimedOut,
+    /// Its sender was dropped: by the user's Cancel, with the page the prompt
+    /// was in, or before an update is installed.
+    Dropped,
+}
+
+/// Wait up to `limit` for the answer to a prompt that is in the window.
+///
+/// `ended` runs where the wait is over without one. It is to take the prompt
+/// back: an answer given from then on goes nowhere. That includes the user's
+/// Cancel, whose prompt the window has closed already and so finds gone.
+async fn await_answer<T>(
+    answer: oneshot::Receiver<T>,
+    limit: std::time::Duration,
+    ended: impl FnOnce(),
+) -> Result<T, NoAnswer> {
+    let why = match tokio::time::timeout(limit, answer).await {
+        Ok(Ok(answer)) => return Ok(answer),
+        Ok(Err(_)) => NoAnswer::Dropped,
+        Err(_) => NoAnswer::TimedOut,
+    };
+    ended();
+    Err(why)
+}
+
+/// Tell the window that nothing waits for the prompts of `session_id` any
+/// more.
+fn tell_prompt_ended(app_handle: &AppHandle, session_id: &str) {
+    if let Err(e) = app_handle.emit("ssh-prompt-ended", session_id) {
+        warn!(session_id, error = %e, "Failed to emit prompt ended event");
+    }
+}
+
+/// What `connecting` comes to, or an error once `deadline` has passed.
+///
+/// The deadline is for the network. A connect also asks the user about a host
+/// key, and the time they take to compare a fingerprint does not count:
+/// while `asking` is true the clock stands still. Such a prompt has a limit
+/// of its own, [`PROMPT_TIMEOUT`].
+async fn timeout_beside_prompt<T>(
+    mut deadline: tokio::time::Instant,
+    mut asking: watch::Receiver<bool>,
+    connecting: impl std::future::Future<Output = T>,
+) -> Result<T, tokio::time::error::Elapsed> {
+    /// Waits until `asking` is `value`; false where its sender is gone.
+    async fn becomes(asking: &mut watch::Receiver<bool>, value: bool) -> bool {
+        asking.wait_for(|now| *now == value).await.is_ok()
+    }
+
+    tokio::pin!(connecting);
+    loop {
+        tokio::select! {
+            biased;
+            done = &mut connecting => return Ok(done),
+            true = becomes(&mut asking, true) => {}
+            // Looked at last, so a prompt that has just come up is not cut
+            // off.
+            Err(elapsed) = tokio::time::timeout_at(deadline, std::future::pending::<()>()) => {
+                return Err(elapsed);
+            }
+        }
+        let asked_at = tokio::time::Instant::now();
+        tokio::select! {
+            biased;
+            done = &mut connecting => return Ok(done),
+            answered = becomes(&mut asking, false) => {
+                deadline += asked_at.elapsed();
+                if !answered {
+                    // The check is gone with its prompt open, so no other
+                    // prompt comes.
+                    return tokio::time::timeout_at(deadline, connecting).await;
+                }
+            }
+        }
+    }
+}
+
+/// The error with which a host key check ends where the user did not answer
+/// in time, for [`sanitize_ssh_error`] to tell it from a key that was
+/// refused.
+const HOST_KEY_UNANSWERED: &str = "host key prompt not answered";
+
 /// Sanitize SSH error messages to avoid leaking internal network topology.
 /// The raw error is already logged server-side; user-facing messages are generic.
 fn sanitize_ssh_error(raw: &str) -> String {
     debug!(raw_error = %raw, "Sanitizing SSH error for user display");
     let lower = raw.to_lowercase();
-    if lower.contains("connection refused") {
+    if lower.contains(HOST_KEY_UNANSWERED) {
+        format!(
+            "SSH connection failed: the host key was not accepted within {} seconds",
+            PROMPT_TIMEOUT.as_secs()
+        )
+    } else if lower.contains("connection refused") {
         "SSH connection failed: connection refused".to_string()
     } else if lower.contains("timed out") || lower.contains("timeout") {
         "SSH connection failed: connection timed out".to_string()
@@ -2782,6 +2877,7 @@ async fn connect_with_hops(
         let target_checked = next_checked(&mut checked)?;
         let config = ssh_config(keepalive_interval_secs, keepalive_max, legacy_algorithms);
         let (verify_tx, verify_rx) = oneshot::channel::<bool>();
+        let (asking, is_asking) = watch::channel(false);
         verify_senders
             .lock()
             .map_err(|e| format!("Verify sender lock poisoned: {e}"))?
@@ -2794,6 +2890,7 @@ async fn connect_with_hops(
             address,
             app_handle: app_handle.clone(),
             verify_rx: Arc::new(Mutex::new(Some(verify_rx))),
+            asking,
         };
 
         trace!(
@@ -2803,8 +2900,9 @@ async fn connect_with_hops(
             timeout_secs = connect_timeout_secs,
             "TCP connect attempt"
         );
-        let handle = tokio::time::timeout_at(
+        let handle = timeout_beside_prompt(
             first_deadline,
+            is_asking,
             connect_checked(config, target_host, target_port, target_checked, handler),
         )
         .await
@@ -2854,6 +2952,7 @@ async fn connect_with_hops(
     let config = ssh_config(keepalive_interval_secs, keepalive_max, legacy_algorithms);
     let hop_id = format!("{session_id}-hop0");
     let (verify_tx, verify_rx) = oneshot::channel::<bool>();
+    let (asking, is_asking) = watch::channel(false);
     verify_senders
         .lock()
         .map_err(|e| format!("Verify sender lock poisoned: {e}"))?
@@ -2866,11 +2965,13 @@ async fn connect_with_hops(
         address,
         app_handle: app_handle.clone(),
         verify_rx: Arc::new(Mutex::new(Some(verify_rx))),
+        asking,
     };
 
     trace!(session_id, hop = 0, host = %first_hop.host, port = first_hop.port, timeout_secs = connect_timeout_secs, "TCP connect attempt to first hop");
-    let first_handle = tokio::time::timeout_at(
+    let first_handle = timeout_beside_prompt(
         first_deadline,
+        is_asking,
         connect_checked(
             config,
             &first_hop.host,
@@ -2932,6 +3033,7 @@ async fn connect_with_hops(
         let config = ssh_config(keepalive_interval_secs, keepalive_max, legacy_algorithms);
         let hop_id = format!("{session_id}-hop{i}");
         let (verify_tx, verify_rx) = oneshot::channel::<bool>();
+        let (asking, is_asking) = watch::channel(false);
         verify_senders
             .lock()
             .map_err(|e| format!("Verify sender lock poisoned: {e}"))?
@@ -2944,10 +3046,12 @@ async fn connect_with_hops(
             address: None,
             app_handle: app_handle.clone(),
             verify_rx: Arc::new(Mutex::new(Some(verify_rx))),
+            asking,
         };
 
-        let hop_handle = tokio::time::timeout(
-            connect_timeout,
+        let hop_handle = timeout_beside_prompt(
+            tokio::time::Instant::now() + connect_timeout,
+            is_asking,
             client::connect_stream(config, stream, handler),
         )
         .await
@@ -3003,6 +3107,7 @@ async fn connect_with_hops(
     let stream = tunnel.into_stream();
     let config = ssh_config(keepalive_interval_secs, keepalive_max, legacy_algorithms);
     let (verify_tx, verify_rx) = oneshot::channel::<bool>();
+    let (asking, is_asking) = watch::channel(false);
     verify_senders
         .lock()
         .map_err(|e| format!("Verify sender lock poisoned: {e}"))?
@@ -3015,10 +3120,12 @@ async fn connect_with_hops(
         address: None,
         app_handle: app_handle.clone(),
         verify_rx: Arc::new(Mutex::new(Some(verify_rx))),
+        asking,
     };
 
-    let target_handle = tokio::time::timeout(
-        connect_timeout,
+    let target_handle = timeout_beside_prompt(
+        tokio::time::Instant::now() + connect_timeout,
+        is_asking,
         client::connect_stream(config, stream, handler),
     )
     .await
@@ -3153,7 +3260,8 @@ async fn authenticate_handle(
 ///
 /// Emits an `ssh-kbd-interactive` event with the request to the frontend and
 /// awaits the answers via a oneshot channel. Fails where the user cancels or
-/// does not answer within a minute.
+/// does not answer within [`PROMPT_TIMEOUT`]; the window is then told that
+/// the prompt has ended (`ssh-prompt-ended`).
 async fn ask_in_window(
     payload: KbdInteractivePayload,
     app_handle: &AppHandle,
@@ -3173,23 +3281,27 @@ async fn ask_in_window(
             format!("Failed to emit kbd-interactive event: {e}")
         })?;
 
-    // Await user input with 60-second timeout.
-    tokio::time::timeout(std::time::Duration::from_mins(1), rx)
-        .await
-        .map_err(|_| {
-            cleanup_kbd_interactive_sender(kbd_interactive_senders, session_id);
-            "Keyboard-interactive authentication timed out (60s)".to_string()
-        })?
-        // The sender was dropped: by the user's Cancel, or with the page the
-        // prompt was in.
-        .map_err(|_| "Keyboard-interactive authentication cancelled".to_string())
+    await_answer(rx, PROMPT_TIMEOUT, || {
+        cleanup_kbd_interactive_sender(kbd_interactive_senders, session_id);
+        tell_prompt_ended(app_handle, session_id);
+    })
+    .await
+    .map_err(|e| match e {
+        NoAnswer::TimedOut => format!(
+            "Keyboard-interactive authentication timed out: no answer within {} seconds",
+            PROMPT_TIMEOUT.as_secs()
+        ),
+        NoAnswer::Dropped => "Keyboard-interactive authentication cancelled".to_string(),
+    })
 }
 
 /// Keyboard-interactive authentication loop.
 ///
 /// Hands each request of the server to `ask` and sends the answers it
 /// returns. Supports multiple prompt rounds. A round with nothing in it is
-/// answered without `ask`. `server` is the host and port that ask.
+/// answered without `ask`. `server` is the host and port that ask. While
+/// `ask` runs, russh reads nothing from the server, so one that hangs up
+/// meanwhile shows only at the answer.
 async fn authenticate_keyboard_interactive<H, Asked>(
     handle: &mut client::Handle<H>,
     username: &str,
@@ -3349,6 +3461,9 @@ pub(crate) struct SshHandler {
     app_handle: AppHandle,
     /// Shared receiver for the TOFU verification response from the frontend.
     verify_rx: Arc<Mutex<Option<oneshot::Receiver<bool>>>>,
+    /// Whether the user is being asked about the key, for the connect's own
+    /// timeout ([`timeout_beside_prompt`]).
+    asking: watch::Sender<bool>,
 }
 
 impl client::Handler for SshHandler {
@@ -3470,6 +3585,23 @@ impl client::Handler for SshHandler {
             ),
         }
 
+        // The user's response comes via the oneshot channel.
+        let rx = {
+            let mut guard = self.verify_rx.lock().await;
+            guard.take()
+        };
+        let Some(mut rx) = rx else {
+            error!(session_id = %self.session_id, "No verification receiver available");
+            return Ok(false);
+        };
+        // The connect may have timed out during the check above. Its prompt
+        // would have ended before it is shown. Nor is there an answer to a
+        // question that has not been asked.
+        if !matches!(rx.try_recv(), Err(oneshot::error::TryRecvError::Empty)) {
+            debug!(session_id = %self.session_id, "Connect is over, not asking about the host key");
+            return Ok(false);
+        }
+
         // Emit verification request to the frontend.
         let payload = HostVerifyPayload {
             session_id: self.session_id.clone(),
@@ -3483,6 +3615,9 @@ impl client::Handler for SshHandler {
             known_keys: known.iter().map(KnownKey::from).collect(),
         };
 
+        // Before the prompt is out, so that the connect's timeout cannot run
+        // out on a prompt that is just coming up.
+        self.asking.send_replace(true);
         self.app_handle
             .emit("ssh-host-verify", &payload)
             .map_err(|e| {
@@ -3490,27 +3625,22 @@ impl client::Handler for SshHandler {
                 russh::Error::Disconnect
             })?;
 
-        // Await user response via the oneshot channel, with a 60-second timeout.
-        let rx = {
-            let mut guard = self.verify_rx.lock().await;
-            guard.take()
-        };
+        let answer = await_answer(rx, PROMPT_TIMEOUT, || {
+            tell_prompt_ended(&self.app_handle, &self.session_id);
+        })
+        .await;
+        self.asking.send_replace(false);
 
-        let accepted = if let Some(rx) = rx {
-            match tokio::time::timeout(std::time::Duration::from_mins(1), rx).await {
-                Ok(Ok(answer)) => answer,
-                Ok(Err(_)) => {
-                    warn!(session_id = %self.session_id, "Host verification channel dropped");
-                    false
-                }
-                Err(_) => {
-                    warn!(session_id = %self.session_id, "Host verification timed out after 60s");
-                    false
-                }
+        let accepted = match answer {
+            Ok(answer) => answer,
+            Err(NoAnswer::Dropped) => {
+                warn!(session_id = %self.session_id, "Host verification channel dropped");
+                false
             }
-        } else {
-            error!(session_id = %self.session_id, "No verification receiver available");
-            false
+            Err(NoAnswer::TimedOut) => {
+                warn!(session_id = %self.session_id, "Host verification timed out");
+                return Err(std::io::Error::other(HOST_KEY_UNANSWERED).into());
+            }
         };
 
         if accepted {
@@ -5772,6 +5902,16 @@ mod tests {
     }
 
     #[test]
+    fn ssh_error_host_key_unanswered() {
+        // As russh hands the handler's error on.
+        let e = russh::Error::from(std::io::Error::other(HOST_KEY_UNANSWERED));
+        assert_eq!(
+            sanitize_ssh_error(&e.to_string()),
+            "SSH connection failed: the host key was not accepted within 60 seconds"
+        );
+    }
+
+    #[test]
     fn ssh_error_timeout() {
         assert!(sanitize_ssh_error("connection timed out").contains("timed out"));
         assert!(sanitize_ssh_error("read timeout after 30s").contains("timed out"));
@@ -5903,6 +6043,139 @@ mod tests {
             let _ = ended_tx.send(());
         });
         (addr, ended_rx)
+    }
+
+    /// What [`await_answer`] gives for a prompt that is answered, whose
+    /// sender is dropped, or neither, and how often it took the prompt back.
+    async fn answer_to_prompt(act: impl FnOnce(oneshot::Sender<u8>)) -> (Result<u8, NoAnswer>, u8) {
+        let (tx, rx) = oneshot::channel();
+        act(tx);
+        let mut ended = 0;
+        let limit = std::time::Duration::from_millis(50);
+        let answer = await_answer(rx, limit, || ended += 1).await;
+        (answer, ended)
+    }
+
+    #[tokio::test]
+    async fn a_prompt_is_taken_back_unless_it_is_answered() {
+        assert_eq!(answer_to_prompt(|tx| tx.send(7).unwrap()).await, (Ok(7), 0));
+        assert_eq!(
+            answer_to_prompt(drop).await,
+            (Err(NoAnswer::Dropped), 1),
+            "cancelled"
+        );
+        let mut kept = None;
+        assert_eq!(
+            answer_to_prompt(|tx| kept = Some(tx)).await,
+            (Err(NoAnswer::TimedOut), 1),
+            "timed out"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_connect_timeout_stands_still_while_the_user_is_asked() {
+        let ms = std::time::Duration::from_millis;
+        let deadline = || tokio::time::Instant::now() + ms(200);
+
+        // No prompt: the deadline holds.
+        let (_asking, is_asking) = watch::channel(false);
+        assert!(
+            timeout_beside_prompt(deadline(), is_asking, std::future::pending::<()>())
+                .await
+                .is_err()
+        );
+
+        // A prompt of twice the timeout, and a connect that then goes on.
+        let (asking, is_asking) = watch::channel(false);
+        let connecting = async {
+            asking.send_replace(true);
+            tokio::time::sleep(ms(400)).await;
+            asking.send_replace(false);
+            tokio::time::sleep(ms(20)).await;
+            7
+        };
+        let result = timeout_beside_prompt(deadline(), is_asking, connecting).await;
+        assert_eq!(result.ok(), Some(7));
+
+        // After the prompt what was left of the timeout runs on.
+        let (asking, is_asking) = watch::channel(false);
+        let answered = std::cell::Cell::new(None);
+        let connecting = async {
+            asking.send_replace(true);
+            tokio::time::sleep(ms(400)).await;
+            asking.send_replace(false);
+            answered.set(Some(tokio::time::Instant::now()));
+            std::future::pending::<()>().await;
+        };
+        assert!(timeout_beside_prompt(deadline(), is_asking, connecting)
+            .await
+            .is_err());
+        let left = answered.get().unwrap().elapsed();
+        assert!(left >= ms(20), "{left:?}");
+
+        // A check that is gone with its prompt open stops no clock.
+        let (asking, is_asking) = watch::channel(true);
+        drop(asking);
+        assert!(
+            timeout_beside_prompt(deadline(), is_asking, std::future::pending::<()>())
+                .await
+                .is_err()
+        );
+    }
+
+    /// Asks the user about the host key, as [`SshHandler`] does, who answers
+    /// after a while or not at all.
+    struct AskingClient {
+        asking: watch::Sender<bool>,
+        answer: Option<std::time::Duration>,
+    }
+
+    impl client::Handler for AskingClient {
+        type Error = russh::Error;
+
+        async fn check_server_key(
+            &mut self,
+            _: &PublicKeyOrCertificate,
+        ) -> Result<bool, Self::Error> {
+            let Some(after) = self.answer else {
+                return Err(std::io::Error::other(HOST_KEY_UNANSWERED).into());
+            };
+            self.asking.send_replace(true);
+            tokio::time::sleep(after).await;
+            self.asking.send_replace(false);
+            Ok(true)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_host_key_prompt_may_take_longer_than_the_connect_timeout() {
+        let connect = async |answer| {
+            let (addr, _ended) = spawn_test_server(TestServer).await;
+            let (asking, is_asking) = watch::channel(false);
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+            timeout_beside_prompt(
+                deadline,
+                is_asking,
+                connect_checked(
+                    Arc::new(client::Config::default()),
+                    "127.0.0.1",
+                    addr.port(),
+                    Some(vec![addr]),
+                    |_| AskingClient { asking, answer },
+                ),
+            )
+            .await
+            .expect("the connect timed out")
+        };
+        assert!(connect(Some(std::time::Duration::from_secs(3)))
+            .await
+            .is_ok());
+
+        // One that is not answered says so, also through russh.
+        let Err(e) = connect(None).await else {
+            panic!("connected without an answer");
+        };
+        assert!(sanitize_ssh_error(&e.to_string()).contains("not accepted within"));
     }
 
     /// A server that sends each of `rounds` as a keyboard-interactive

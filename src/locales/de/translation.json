@@ -573,6 +573,12 @@
     "submit": "Absenden",
     "cancel": "Abbrechen"
   },
+  "promptEnded": {
+    "title": "Zeit zum Antworten abgelaufen",
+    "host": "Verbindung zu <1>{{host}}:{{port}}</1>",
+    "hostKey": "Es kam keine rechtzeitige Antwort, daher wurde der Verbindungsversuch abgebrochen. Der Hostschlüssel wurde nicht akzeptiert. Verbinden Sie sich erneut, um wieder gefragt zu werden.",
+    "login": "Es kam keine rechtzeitige Antwort, daher wurde der Verbindungsversuch abgebrochen. Nichts von Ihren Eingaben hier wurde gesendet. Verbinden Sie sich erneut, um sich anzumelden."
+  },
   "common": {
     "edit": "Bearbeiten",
     "delete": "Löschen",

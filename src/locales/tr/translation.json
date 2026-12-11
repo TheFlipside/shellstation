@@ -573,6 +573,12 @@
     "submit": "Gönder",
     "cancel": "İptal"
   },
+  "promptEnded": {
+    "title": "Yanıt süresi doldu",
+    "host": "<1>{{host}}:{{port}}</1> bağlantısı",
+    "hostKey": "Zamanında yanıt gelmediği için bağlantı denemesinden vazgeçildi. Sunucu anahtarı kabul edilmedi. Yeniden sorulması için tekrar bağlanın.",
+    "login": "Zamanında yanıt gelmediği için bağlantı denemesinden vazgeçildi. Buraya girdiğiniz hiçbir şey gönderilmedi. Oturum açmak için tekrar bağlanın."
+  },
   "common": {
     "edit": "Düzenle",
     "delete": "Sil",

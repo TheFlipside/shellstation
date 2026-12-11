@@ -573,6 +573,12 @@
     "submit": "Verzenden",
     "cancel": "Annuleren"
   },
+  "promptEnded": {
+    "title": "Tijd om te antwoorden is verstreken",
+    "host": "Verbinding met <1>{{host}}:{{port}}</1>",
+    "hostKey": "Er kwam niet op tijd een antwoord, dus de verbindingspoging is opgegeven. De hostsleutel is niet geaccepteerd. Maak opnieuw verbinding om het opnieuw gevraagd te krijgen.",
+    "login": "Er kwam niet op tijd een antwoord, dus de verbindingspoging is opgegeven. Niets van wat u hier hebt ingevoerd, is verstuurd. Maak opnieuw verbinding om u aan te melden."
+  },
   "common": {
     "edit": "Bewerken",
     "delete": "Verwijderen",

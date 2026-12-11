@@ -573,6 +573,12 @@
     "submit": "Skicka",
     "cancel": "Avbryt"
   },
+  "promptEnded": {
+    "title": "Tiden för att svara är slut",
+    "host": "Anslutning till <1>{{host}}:{{port}}</1>",
+    "hostKey": "Inget svar kom i tid, så anslutningsförsöket avbröts. Värdnyckeln godkändes inte. Anslut igen för att få frågan på nytt.",
+    "login": "Inget svar kom i tid, så anslutningsförsöket avbröts. Inget av det du angav här skickades. Anslut igen för att logga in."
+  },
   "common": {
     "edit": "Redigera",
     "delete": "Ta bort",

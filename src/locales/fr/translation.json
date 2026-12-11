@@ -573,6 +573,12 @@
     "submit": "Envoyer",
     "cancel": "Annuler"
   },
+  "promptEnded": {
+    "title": "Temps de réponse écoulé",
+    "host": "Connexion à <1>{{host}}:{{port}}</1>",
+    "hostKey": "Aucune réponse n'est arrivée à temps, la tentative de connexion a donc été abandonnée. La clé de l'hôte n'a pas été acceptée. Reconnectez-vous pour que la question vous soit posée à nouveau.",
+    "login": "Aucune réponse n'est arrivée à temps, la tentative de connexion a donc été abandonnée. Rien de ce que vous avez saisi ici n'a été envoyé. Reconnectez-vous pour vous identifier."
+  },
   "common": {
     "edit": "Modifier",
     "delete": "Supprimer",

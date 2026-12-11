@@ -30,6 +30,12 @@ interface HostVerifyDialogProps {
   onRespond: (sessionId: string, accept: boolean) => void;
 }
 
+/**
+ * How long a prompt takes no Accept after it has come up, in milliseconds:
+ * longer than the second click of a double click takes.
+ */
+const SETTLE_MS = 500;
+
 /** Title, explanation and closing question for each status but "new". */
 const WARNINGS = {
   changed: {
@@ -74,7 +80,15 @@ export function HostVerifyDialog({ request, onRespond }: HostVerifyDialogProps):
   const handleReject = useCallback(() => {
     onRespond(request.sessionId, false);
   }, [onRespond, request.sessionId]);
+  // The prompt for the next host comes up where the last one was, at the
+  // click or the Enter that answered it. The second click of a double click
+  // must not accept a key that no one has seen.
+  const shownAt = useRef(Infinity);
+  useLayoutEffect(() => {
+    shownAt.current = performance.now();
+  }, [request.sessionId]);
   const handleAccept = useCallback(() => {
+    if (performance.now() - shownAt.current < SETTLE_MS) return;
     onRespond(request.sessionId, true);
   }, [onRespond, request.sessionId]);
   const warning = warningFor(request.status);

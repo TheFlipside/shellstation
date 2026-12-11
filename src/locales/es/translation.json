@@ -573,6 +573,12 @@
     "submit": "Enviar",
     "cancel": "Cancelar"
   },
+  "promptEnded": {
+    "title": "Se acabó el tiempo para responder",
+    "host": "Conexión con <1>{{host}}:{{port}}</1>",
+    "hostKey": "No hubo respuesta a tiempo, por lo que se abandonó el intento de conexión. La clave del host no se aceptó. Vuelva a conectarse para que se le pregunte de nuevo.",
+    "login": "No hubo respuesta a tiempo, por lo que se abandonó el intento de conexión. No se envió nada de lo que introdujo aquí. Vuelva a conectarse para iniciar sesión."
+  },
   "common": {
     "edit": "Editar",
     "delete": "Eliminar",

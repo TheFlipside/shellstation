@@ -573,6 +573,12 @@
     "submit": "Wyślij",
     "cancel": "Anuluj"
   },
+  "promptEnded": {
+    "title": "Czas na odpowiedź minął",
+    "host": "Połączenie z <1>{{host}}:{{port}}</1>",
+    "hostKey": "Odpowiedź nie nadeszła na czas, więc próba połączenia została przerwana. Klucz hosta nie został zaakceptowany. Połącz się ponownie, aby zobaczyć pytanie jeszcze raz.",
+    "login": "Odpowiedź nie nadeszła na czas, więc próba połączenia została przerwana. Nic z wprowadzonych tu danych nie zostało wysłane. Połącz się ponownie, aby się zalogować."
+  },
   "common": {
     "edit": "Edytuj",
     "delete": "Usuń",

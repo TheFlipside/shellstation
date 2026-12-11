@@ -574,6 +574,12 @@
     "submit": "Submit",
     "cancel": "Cancel"
   },
+  "promptEnded": {
+    "title": "Time to Answer Is Up",
+    "host": "Connection to <1>{{host}}:{{port}}</1>",
+    "hostKey": "No answer came in time, so the connection attempt was given up. The host key was not accepted. Connect again to be asked again.",
+    "login": "No answer came in time, so the connection attempt was given up. Nothing you entered here was sent. Connect again to log in."
+  },
   "common": {
     "edit": "Edit",
     "delete": "Delete",

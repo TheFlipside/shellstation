@@ -1,17 +1,18 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { invoke } from "@tauri-apps/api/core";
-import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { useTerminalStore, type SessionType } from "../stores/terminalStore";
 import { sessionTabKind, useSessionStore } from "../stores/sessionStore";
 import { Terminal } from "./Terminal";
 import { QuickConnect, type QuickConnectParams } from "./QuickConnect";
 import { HostVerifyDialog, type HostVerifyRequest } from "./HostVerifyDialog";
 import { KbdInteractiveDialog, type KbdInteractiveRequest } from "./KbdInteractiveDialog";
+import { PromptEndedDialog } from "./PromptEndedDialog";
 import { ConfirmDialog } from "./ConfirmDialog";
 import { ContextMenu, type ContextMenuItem } from "./ContextMenu";
 import { useSettingsStore } from "../stores/settingsStore";
 import { useToastStore } from "../stores/toastStore";
+import { usePromptQueue } from "../hooks/usePromptQueue";
 import { CommandBar } from "./CommandBar";
 import { listedName } from "../displayText";
 import { invokeConnect } from "../page";
@@ -29,9 +30,6 @@ async function disconnectSession(id: string, type: SessionType): Promise<void> {
     await invoke("pty_kill", { id }).catch(noop);
   }
 }
-
-/** A login prompt with its number, which tells it from every other one. */
-type NumberedKbdRequest = KbdInteractiveRequest & { number: number };
 
 interface TerminalTabsProps {
   uiScale: number;
@@ -191,13 +189,9 @@ export function TerminalTabs({ uiScale }: TerminalTabsProps): React.JSX.Element 
     confirmLabel: string;
     onConfirm: () => void;
   } | null>(null);
-  const [hostVerifyRequest, setHostVerifyRequest] = useState<HostVerifyRequest | null>(null);
-  const verifyQueueRef = useRef<HostVerifyRequest[]>([]);
-  const [kbdInteractiveRequest, setKbdInteractiveRequest] = useState<NumberedKbdRequest | null>(
-    null,
-  );
-  const kbdInteractiveQueueRef = useRef<NumberedKbdRequest[]>([]);
-  const kbdInteractiveCountRef = useRef(0);
+  const [hostVerify, showNextHostVerify] = usePromptQueue<HostVerifyRequest>("ssh-host-verify");
+  const [kbdInteractive, showNextKbdInteractive] =
+    usePromptQueue<KbdInteractiveRequest>("ssh-kbd-interactive");
 
   const createLocalTab = useCallback(async () => {
     try {
@@ -247,31 +241,21 @@ export function TerminalTabs({ uiScale }: TerminalTabsProps): React.JSX.Element 
     [addTab, t, addToast, setShowQuickConnect],
   );
 
-  const showNextVerifyRequest = useCallback(() => {
-    const next = verifyQueueRef.current.shift();
-    setHostVerifyRequest(next ?? null);
-  }, []);
-
   const handleHostVerifyResponse = useCallback(
     (sessionId: string, accept: boolean) => {
       // Close the dialog immediately — don't wait for the backend round-trip.
-      showNextVerifyRequest();
+      showNextHostVerify();
       invoke("ssh_host_verify_response", { id: sessionId, accept }).catch(noop);
     },
-    [showNextVerifyRequest],
+    [showNextHostVerify],
   );
-
-  const showNextKbdRequest = useCallback(() => {
-    const next = kbdInteractiveQueueRef.current.shift();
-    setKbdInteractiveRequest(next ?? null);
-  }, []);
 
   const handleKbdInteractiveResponse = useCallback(
     (sessionId: string, responses: string[] | null) => {
-      showNextKbdRequest();
+      showNextKbdInteractive();
       invoke("ssh_kbd_interactive_response", { id: sessionId, responses }).catch(noop);
     },
-    [showNextKbdRequest],
+    [showNextKbdInteractive],
   );
 
   // Tabs being closed. destroyTab awaits the backend teardown before removing
@@ -478,72 +462,6 @@ export function TerminalTabs({ uiScale }: TerminalTabsProps): React.JSX.Element 
     [tabs, t, requestCloseTab, requestCloseMultipleTabs, cloneTab, reconnectTab],
   );
 
-  // Listen for host key verification events from any SSH session.
-  // The `cancelled` flag ensures that if React strict-mode unmounts before the
-  // async `listen()` resolves, the stale listener is cleaned up immediately
-  // instead of leaking (which would cause duplicate events and multi-click bugs).
-  useEffect(() => {
-    let cancelled = false;
-    let unlisten: UnlistenFn | null = null;
-
-    listen<HostVerifyRequest>("ssh-host-verify", (event) => {
-      if (cancelled) return;
-      setHostVerifyRequest((current) => {
-        if (current !== null) {
-          // A dialog is already showing — queue this request.
-          verifyQueueRef.current.push(event.payload);
-          return current;
-        }
-        return event.payload;
-      });
-    })
-      .then((fn) => {
-        if (cancelled) {
-          fn(); // Cleanup already ran — unlisten immediately.
-        } else {
-          unlisten = fn;
-        }
-      })
-      .catch(noop);
-
-    return () => {
-      cancelled = true;
-      unlisten?.();
-    };
-  }, []);
-
-  // Listen for keyboard-interactive authentication prompt events.
-  useEffect(() => {
-    let cancelled = false;
-    let unlisten: UnlistenFn | null = null;
-
-    listen<KbdInteractiveRequest>("ssh-kbd-interactive", (event) => {
-      if (cancelled) return;
-      kbdInteractiveCountRef.current += 1;
-      const request = { ...event.payload, number: kbdInteractiveCountRef.current };
-      setKbdInteractiveRequest((current) => {
-        if (current !== null) {
-          kbdInteractiveQueueRef.current.push(request);
-          return current;
-        }
-        return request;
-      });
-    })
-      .then((fn) => {
-        if (cancelled) {
-          fn();
-        } else {
-          unlisten = fn;
-        }
-      })
-      .catch(noop);
-
-    return () => {
-      cancelled = true;
-      unlisten?.();
-    };
-  }, []);
-
   // Open a local terminal on first mount if the setting is enabled. At the
   // first mount only: with the setting and the tabs as dependencies, turning
   // the setting on later with no tab open would open a shell there and then.
@@ -694,23 +612,42 @@ export function TerminalTabs({ uiScale }: TerminalTabsProps): React.JSX.Element 
           }}
         />
       )}
-      {hostVerifyRequest && (
-        // A new dialog for each request: a queued one must not inherit the
-        // last one's focused Accept button, which Enter would click.
+      {/* A new dialog for each request: a queued one must not inherit the last
+          one's focused Accept button, which Enter would click. The numbers are
+          each queue's own, so the keys name the queue as well. */}
+      {hostVerify && !hostVerify.ended && (
         <HostVerifyDialog
-          key={hostVerifyRequest.sessionId}
-          request={hostVerifyRequest}
+          key={`host-key-${String(hostVerify.number)}`}
+          request={hostVerify.request}
           onRespond={handleHostVerifyResponse}
         />
       )}
-      {kbdInteractiveRequest && (
-        // A new dialog for each request, also for the next of one session:
-        // it holds what is typed, and one that stayed for a queued request
-        // had the password for the host before in its field.
+      {hostVerify?.ended && (
+        <PromptEndedDialog
+          key={`host-key-ended-${String(hostVerify.number)}`}
+          asked="hostKey"
+          host={hostVerify.request.host}
+          port={hostVerify.request.port}
+          onClose={showNextHostVerify}
+        />
+      )}
+      {/* Here also for the next request of one session: the dialog holds what
+          is typed, and one that stayed for a queued request had the password
+          for the host before in its field. */}
+      {kbdInteractive && !kbdInteractive.ended && (
         <KbdInteractiveDialog
-          key={kbdInteractiveRequest.number}
-          request={kbdInteractiveRequest}
+          key={`login-${String(kbdInteractive.number)}`}
+          request={kbdInteractive.request}
           onRespond={handleKbdInteractiveResponse}
+        />
+      )}
+      {kbdInteractive?.ended && (
+        <PromptEndedDialog
+          key={`login-ended-${String(kbdInteractive.number)}`}
+          asked="login"
+          host={kbdInteractive.request.host}
+          port={kbdInteractive.request.port}
+          onClose={showNextKbdInteractive}
         />
       )}
       {tabCtx && (

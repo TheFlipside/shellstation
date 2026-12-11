@@ -573,6 +573,12 @@
     "submit": "Enviar",
     "cancel": "Cancelar"
   },
+  "promptEnded": {
+    "title": "Tempo para responder esgotado",
+    "host": "Conexão com <1>{{host}}:{{port}}</1>",
+    "hostKey": "Nenhuma resposta chegou a tempo, por isso a tentativa de conexão foi abandonada. A chave do host não foi aceita. Conecte-se novamente para que a pergunta seja feita outra vez.",
+    "login": "Nenhuma resposta chegou a tempo, por isso a tentativa de conexão foi abandonada. Nada do que você digitou aqui foi enviado. Conecte-se novamente para iniciar sessão."
+  },
   "common": {
     "edit": "Editar",
     "delete": "Excluir",

@@ -573,6 +573,12 @@
     "submit": "Invia",
     "cancel": "Annulla"
   },
+  "promptEnded": {
+    "title": "Tempo per rispondere scaduto",
+    "host": "Connessione a <1>{{host}}:{{port}}</1>",
+    "hostKey": "Non è arrivata una risposta in tempo, quindi il tentativo di connessione è stato abbandonato. La chiave dell'host non è stata accettata. Connettiti di nuovo per ricevere di nuovo la domanda.",
+    "login": "Non è arrivata una risposta in tempo, quindi il tentativo di connessione è stato abbandonato. Nulla di ciò che hai inserito qui è stato inviato. Connettiti di nuovo per accedere."
+  },
   "common": {
     "edit": "Modifica",
     "delete": "Elimina",

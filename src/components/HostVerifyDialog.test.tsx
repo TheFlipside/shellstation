@@ -6,9 +6,9 @@
  * has another key, a key that could not be checked) only with a click on
  * Accept, so that a keystroke meant for something else cannot trust it.
  * Escape always rejects, and a warning shows the key on record beside the
- * one offered.
+ * one offered. Nothing accepts a key in the first moment it is shown.
  */
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { fireEvent, render, screen } from "@testing-library/react";
 import { HostVerifyDialog, type HostKeyStatus, type HostVerifyRequest } from "./HostVerifyDialog";
 
@@ -39,7 +39,41 @@ const WARNINGS = [
   ["unchecked", []],
 ] as const;
 
+/** What the clock shows. It goes on by a second each time it is read. */
+let now: number;
+let step: number;
+
+beforeEach(() => {
+  now = 0;
+  step = 1000;
+  vi.spyOn(performance, "now").mockImplementation(() => (now += step));
+});
+
 describe("HostVerifyDialog", () => {
+  it.each(["click", "Enter"])("accepts nothing on a second %s right after the first", (how) => {
+    step = 0;
+    const onRespond = vi.fn();
+    const accept = (): void => {
+      if (how === "click") fireEvent.click(screen.getByText("hostVerify.accept"));
+      else fireEvent.keyDown(document.body, { key: "Enter" });
+    };
+    const { rerender } = render(<HostVerifyDialog request={request()} onRespond={onRespond} />);
+    now += 499;
+    accept();
+    expect(onRespond).not.toHaveBeenCalled();
+    now += 1;
+    accept();
+    expect(onRespond).toHaveBeenLastCalledWith("s1", true);
+
+    // The next host's, in its place.
+    rerender(<HostVerifyDialog request={request({ sessionId: "s2" })} onRespond={onRespond} />);
+    accept();
+    expect(onRespond).toHaveBeenCalledTimes(1);
+    // A reject waits for nothing.
+    fireEvent.click(screen.getByText("hostVerify.reject"));
+    expect(onRespond).toHaveBeenLastCalledWith("s2", false);
+  });
+
   it("takes no Enter of a line typed into a terminal for an answer", () => {
     // The prompt appears while a line is typed into a terminal. It takes the
     // focus from the terminal, and then off whatever of its own has it.
