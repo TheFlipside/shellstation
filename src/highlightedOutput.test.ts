@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   HighlightedOutput,
   MAX_SLOW_RULES,
+  MAX_UNREAD,
   MAX_WAITING,
   MAX_WAITING_MS,
   RULE_LIMIT_MS,
@@ -11,6 +12,7 @@ import {
 } from "./highlightedOutput";
 import { useHighlightStore, type HighlightProfile } from "./stores/highlightStore";
 import { useToastStore } from "./stores/toastStore";
+import { NO_CODES, type CodeState } from "./terminalCodes";
 
 vi.mock("./i18n", () => ({
   default: {
@@ -18,6 +20,11 @@ vi.mock("./i18n", () => ({
       `${key}|${values.name}|${values.pattern}`,
   },
 }));
+
+/** Where a session's output is after `text`, told apart by its length. */
+function after(text: string): CodeState {
+  return { ...NO_CODES, params: String(text.length) };
+}
 
 /** A worker that answers when the test says so. */
 class FakeWorker {
@@ -54,7 +61,8 @@ class FakeWorker {
 
   /** Answer the text it was given last, in capitals. */
   finish(): void {
-    this.answer({ kind: "done", text: this.texts[this.texts.length - 1].toUpperCase() });
+    const text = this.texts[this.texts.length - 1];
+    this.answer({ kind: "done", text: text.toUpperCase(), codes: after(text) });
   }
 }
 
@@ -380,6 +388,42 @@ describe("HighlightedOutput", () => {
     output.setProfile(null);
     output.push("two");
     expect(shown).toEqual(["one", "two"]);
+  });
+
+  it("gives the worker what was shown without one since the last text, and where that was", () => {
+    const { output } = shownWith(null);
+    output.push("before");
+    output.push("ended", true);
+    output.setProfile(profile(["a"]));
+    worker().answer({ kind: "ready" });
+    output.push("one");
+    output.push("two");
+    worker().finish();
+    // What the profile before did not get to.
+    output.setProfile(profile(["b"]));
+    output.push("three");
+    worker().answer({ kind: "ready" });
+    const sent = FakeWorker.all
+      .flatMap((w) => w.requests)
+      .flatMap((r) => (r.kind === "text" ? [[r.unread, r.text, r.codes]] : []));
+    expect(sent).toEqual([
+      ["before", "one", NO_CODES],
+      ["", "two", after("one")],
+      ["two", "three", after("one")],
+    ]);
+  });
+
+  it("keeps only the end of what no worker has read", () => {
+    const { output } = shownWith(profile(["a"]));
+    for (let i = 0; i < 40; i++) output.push("x".repeat(MAX_WAITING / 8));
+    output.push("end");
+    output.showAsIs();
+    const kept = (): number => output.nextText()?.unread.length ?? -1;
+    output.push("y");
+    expect(kept()).toBeGreaterThanOrEqual(MAX_UNREAD);
+    expect(kept()).toBeLessThanOrEqual(2 * MAX_UNREAD);
+    expect(output.nextText()?.unread.endsWith("end")).toBe(true);
+    expect(output.nextText()?.codes).toEqual(NO_CODES);
   });
 
   it("drops what waits once the terminal is gone", () => {

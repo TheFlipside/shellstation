@@ -1,7 +1,18 @@
 import type { HighlightRule } from "./stores/highlightStore";
+import {
+  NO_CODES,
+  readCodes,
+  type CodeEffect,
+  type CodeState,
+  type TextStyle,
+} from "./terminalCodes";
 
 /**
  * Applies a highlight profile's rules to terminal output.
+ *
+ * The rules are for what the terminal shows, so they do not see the control
+ * codes in the output, the host's or the engine's own: what each rule
+ * matches is noted first, and the colours are put in at the end.
  *
  * The rules run in the JavaScript engine's regular expressions, which
  * backtrack: what a pattern costs depends on the text, and some never finish
@@ -14,9 +25,15 @@ import type { HighlightRule } from "./stores/highlightStore";
 
 interface CompiledRule {
   regex: RegExp;
-  open: string;
-  close: string;
+  /** The parameters of the code that switches its colour on. */
+  params: string;
+  bold: boolean;
 }
+
+/** A part of the output: visible text, or a code with the host's style after it. */
+type Part =
+  | { kind: "text"; at: number; length: number }
+  | { kind: "code"; code: string; effect: CodeEffect; style: TextStyle };
 
 /**
  * How long the rules of a profile may take together on one text. Once it is
@@ -26,14 +43,18 @@ interface CompiledRule {
 const TEXT_LIMIT_MS = 2_000;
 
 /**
- * How much longer the colour codes may make a text: each match adds about 30
- * characters, and a later rule goes over what an earlier one added, so a few
- * rules that match every character would otherwise multiply a text until
- * memory runs out. A rule that would go past it is left out for that text.
- * The profiles in `tools/highlight_profiles` make output up to 6 times as long.
+ * How much longer the colour codes may make an output: by so many characters
+ * for each of its own, and some more for a short one. An output past it, in
+ * which nearly every character has a colour of its own, is shown without.
  */
 const GROWTH_PER_CHAR = 16;
 const GROWTH_FREE = 4_096;
+
+/**
+ * How many characters a rule may look at a second time, for each of the
+ * text, because its matches reached over borders (`paint`).
+ */
+const AGAIN_PER_CHAR = 64;
 
 function hexToRgb(hex: string): string | null {
   if (!/^#[0-9a-fA-F]{6}$/.test(hex)) return null;
@@ -61,13 +82,7 @@ function compileRule(rule: HighlightRule): CompiledRule | null {
   const rgb = hexToRgb(rule.color);
   const regex = compilePattern(rule.pattern, rule.case_sensitive);
   if (rgb === null || regex === null) return null;
-  const boldPrefix = rule.bold ? "1;" : "";
-  const boldSuffix = rule.bold ? "22;" : "";
-  return {
-    regex,
-    open: `\x1b[${boldPrefix}38;2;${rgb}m`,
-    close: `\x1b[${boldSuffix}39m`,
-  };
+  return { regex, params: `${rule.bold ? "1;" : ""}38;2;${rgb}`, bold: rule.bold };
 }
 
 export class HighlightEngine {
@@ -79,33 +94,150 @@ export class HighlightEngine {
   }
 
   /**
-   * `text` with the colour codes of every rule, in their order. `onRule` is
-   * told of each rule right before it runs, by its place in the profile, so
-   * that whoever waits for this knows which one it waits for.
+   * `text` with the colours of every rule, and where the session's output is
+   * after it. `codes` is where it was before (`readCodes`). `onRule` is told of each rule right
+   * before it runs, by its place in the profile, so that whoever waits for
+   * this knows which one it waits for.
    */
-  process(text: string, onRule?: (index: number) => void): string {
+  process(
+    text: string,
+    codes: CodeState = NO_CODES,
+    onRule?: (index: number) => void,
+  ): { text: string; codes: CodeState } {
     const start = performance.now();
-    const longest = text.length * (1 + GROWTH_PER_CHAR) + GROWTH_FREE;
-    let result = text;
+    const { visible, parts, after } = split(text, codes);
+    /** For each character of `visible`, the rule that colours it, or -1. */
+    const owners = new Int32Array(visible.length).fill(-1);
     for (const [index, rule] of this.rules.entries()) {
       if (rule === null) continue;
       if (performance.now() - start > TEXT_LIMIT_MS) break;
       onRule?.(index);
-      const added = rule.open.length + rule.close.length;
-      let length = result.length;
       try {
-        result = result.replace(rule.regex, (match) => {
-          // Nothing to colour, as where `x*` matches between two characters.
-          if (match === "") return match;
-          length += added;
-          if (length > longest) throw new RangeError("too many matches");
-          return `${rule.open}${match}${rule.close}`;
-        });
+        paint(rule.regex, index, visible, owners);
       } catch {
-        // The rule is left out for this text: it adds too much (above), or
-        // the engine gave up on it, as on a pattern too large to compile.
+        // The engine gave up on the rule, as on a pattern too large to
+        // compile. It is left out for this text.
       }
     }
-    return result;
+    const limit = text.length * (1 + GROWTH_PER_CHAR) + GROWTH_FREE;
+    const result = this.compose(visible, parts, owners, codes.style, limit);
+    return { text: result ?? text, codes: after };
+  }
+
+  /** The output with its colours, or null if it gets longer than `limit`. */
+  private compose(
+    visible: string,
+    parts: Part[],
+    owners: Int32Array,
+    before: TextStyle,
+    limit: number,
+  ): string | null {
+    let result = "";
+    let style = before;
+    let previous: CompiledRule | null = null;
+    for (const part of parts) {
+      if (part.kind === "code") {
+        // Right after a character, a code that repeats it needs to stay there.
+        const repeats = part.effect === "repeats";
+        if (repeats) result += part.code;
+        result += switchCode(previous, null, style);
+        previous = null;
+        if (!repeats) result += part.code;
+        style = part.style;
+        continue;
+      }
+      const end = part.at + part.length;
+      for (let at = part.at; at < end; ) {
+        const owner = owners[at];
+        let next = at + 1;
+        while (next < end && (owners[next] === owner || joinsTheOneBefore(visible[next]))) next++;
+        const rule = owner < 0 ? null : this.rules[owner];
+        result += switchCode(previous, rule, style) + visible.slice(at, next);
+        if (result.length > limit) return null;
+        previous = rule;
+        at = next;
+      }
+    }
+    return result + switchCode(previous, null, style);
+  }
+}
+
+/**
+ * Whether `unit` is shown as one with what is before it, so that no code may
+ * come between them, whatever a pattern matches: the second half of a
+ * character that takes two units, a combining mark, or a joiner.
+ */
+function joinsTheOneBefore(unit: string): boolean {
+  return unit >= "\u0300" && /[\p{M}\u200d]|^[\udc00-\udfff]/u.test(unit);
+}
+
+/** The code between text that `from` colours and text that `to` colours. */
+function switchCode(from: CompiledRule | null, to: CompiledRule | null, host: TextStyle): string {
+  if (from === to) return "";
+  const params: string[] = [];
+  // 22 ends both bold and dim, so what the host has set of them comes back.
+  if (from?.bold && !to?.bold) {
+    params.push("22");
+    if (host.bold) params.push("1");
+    if (host.dim) params.push("2");
+  }
+  params.push(to === null ? host.color || "39" : to.params);
+  return `\x1b[${params.join(";")}m`;
+}
+
+/**
+ * What the terminal shows of `text`, the parts it is made of, and where the
+ * session's output is after it. Where a
+ * code moves the cursor, `visible` has a line feed that is in no part: what
+ * comes after it does not stand beside what came before.
+ */
+function split(
+  text: string,
+  codes: CodeState,
+): { visible: string; parts: Part[]; after: CodeState } {
+  const parts: Part[] = [];
+  let visible = "";
+  let shown = 0;
+  const addText = (end: number): void => {
+    if (end <= shown) return;
+    parts.push({ kind: "text", at: visible.length, length: end - shown });
+    visible += text.slice(shown, end);
+  };
+  const after = readCodes(text, codes, (start, end, effect, style) => {
+    addText(start);
+    shown = end;
+    parts.push({ kind: "code", code: text.slice(start, end), effect, style });
+    if (effect !== "none") visible += "\n";
+  });
+  addText(text.length);
+  return { visible, parts, after };
+}
+
+/**
+ * Note `index` as the owner of what `regex` matches. A match within what one
+ * earlier rule coloured takes that piece over. One that reaches over the
+ * border of an earlier rule's colour is left out, and the search goes on at
+ * that border. On a long line with many borders that could go over the line
+ * once for each, so past `AGAIN_PER_CHAR` it goes on after the match instead.
+ */
+function paint(regex: RegExp, index: number, visible: string, owners: Int32Array): void {
+  let again = visible.length * AGAIN_PER_CHAR;
+  regex.lastIndex = 0;
+  for (let match = regex.exec(visible); match !== null; match = regex.exec(visible)) {
+    const start = match.index;
+    const end = start + match[0].length;
+    if (end === start) {
+      // Nothing to colour, as where `x*` matches between two characters.
+      regex.lastIndex++;
+      continue;
+    }
+    let border = start + 1;
+    while (border < end && owners[border] === owners[start]) border++;
+    if (border === end) {
+      owners.fill(index, start, end);
+    } else if (again > 0) {
+      again -= end - border;
+      regex.lastIndex = border;
+    }
   }
 }

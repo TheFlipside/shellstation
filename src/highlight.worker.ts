@@ -1,4 +1,5 @@
 import { HighlightEngine } from "./highlightEngine";
+import { readCodes } from "./terminalCodes";
 import type { HighlightAnswer, HighlightRequest } from "./highlightedOutput";
 
 /**
@@ -24,6 +25,7 @@ worker.onmessage = ({ data }) => {
   const onRule = (index: number): void => {
     worker.postMessage({ kind: "rule", index });
   };
-  const text = engine ? engine.process(data.text, onRule) : data.text;
-  worker.postMessage({ kind: "done", text });
+  if (engine === null) return;
+  const before = readCodes(data.unread, data.codes);
+  worker.postMessage({ kind: "done", ...engine.process(data.text, before, onRule) });
 };

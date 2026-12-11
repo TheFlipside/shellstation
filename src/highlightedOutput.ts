@@ -7,6 +7,7 @@ import {
   type HighlightRule,
 } from "./stores/highlightStore";
 import { useToastStore } from "./stores/toastStore";
+import { NO_CODES, type CodeState } from "./terminalCodes";
 
 /**
  * Highlights terminal output in workers, one for each profile in use, so that
@@ -15,16 +16,23 @@ import { useToastStore } from "./stores/toastStore";
  * worker is ended, and a new one goes on without the rule.
  */
 
-/** What the window sends a worker: first the rules, then a text at a time. */
+/**
+ * What the window sends a worker: first the rules, then a text at a time.
+ * `unread` is the output right before it that no worker has seen, and `codes`
+ * is where the session's output was before that.
+ */
 export type HighlightRequest =
   | { kind: "rules"; rules: HighlightRule[] }
-  | { kind: "text"; text: string };
+  | { kind: "text"; text: string; unread: string; codes: CodeState };
 
-/** What a worker answers: `rule` comes right before that rule runs. */
+/**
+ * What a worker answers: `rule` comes right before that rule runs, and `done`
+ * says where the session's output is after the text.
+ */
 export type HighlightAnswer =
   | { kind: "ready" }
   | { kind: "rule"; index: number }
-  | { kind: "done"; text: string };
+  | { kind: "done"; text: string; codes: CodeState };
 
 /** How long one rule may take on one text. */
 export const RULE_LIMIT_MS = 1_000;
@@ -49,6 +57,14 @@ const CHECK_MS = 250;
  * waits takes no more memory than this.
  */
 export const MAX_WAITING = 1_048_576;
+
+/**
+ * How much of the latest output that was shown without a worker is kept for
+ * the next one to read, up to twice as much: it is for the codes in it, such
+ * as the colour the host has set. The window does not read them itself, since
+ * nothing would limit the time that takes.
+ */
+export const MAX_UNREAD = 16_384;
 
 /**
  * How long an output may wait for its rules. Past it, it is shown without
@@ -206,13 +222,13 @@ class RulesRunner {
     }
     for (const output of this.turns) {
       this.turns.delete(output);
-      const text = output.nextText();
-      if (text === null) continue;
+      const next = output.nextText();
+      if (next === null) continue;
       this.busy = true;
       this.current = output;
       this.name = output.profileName;
       this.rule = null;
-      this.send({ kind: "text", text });
+      this.send({ kind: "text", ...next });
       this.watch();
       return;
     }
@@ -235,7 +251,7 @@ class RulesRunner {
         this.current = null;
         // Behind the others: a session that puts out a lot does not keep
         // them waiting.
-        if (output?.show(answer.text)) this.turns.add(output);
+        if (output?.show(answer.text, answer.codes)) this.turns.add(output);
         break;
       }
     }
@@ -335,6 +351,10 @@ export class HighlightedOutput {
   private waiting: Waiting[] = [];
   private waitingLength = 0;
   private name = "";
+  /** What was shown since the last text that a worker read, or the end of it. */
+  private unread = "";
+  /** Where the session's output was before `unread`. */
+  private codes = NO_CODES;
 
   constructor(private readonly writeToTerminal: (text: string) => void) {}
 
@@ -367,6 +387,7 @@ export class HighlightedOutput {
   /** Output of the session, or with `asIs` a text of the app's own. */
   push(text: string, asIs = false): void {
     if (this.waiting.length === 0 && (asIs || this.runner === null)) {
+      if (!asIs) this.keepUnread(text);
       this.write(text);
       return;
     }
@@ -382,16 +403,20 @@ export class HighlightedOutput {
   }
 
   /** The text the rules are for next, or null if nothing waits. */
-  nextText(): string | null {
-    return this.waiting.length > 0 ? this.waiting[0].text : null;
+  nextText(): { text: string; unread: string; codes: CodeState } | null {
+    if (this.waiting.length === 0) return null;
+    return { text: this.waiting[0].text, unread: this.unread, codes: this.codes };
   }
 
   /**
    * Show the first text as the rules made it, and what of the app's own came
-   * right after it. Returns whether another text waits.
+   * right after it. `codes` is where the session's output is then. Returns
+   * whether another text waits.
    */
-  show(highlighted: string): boolean {
+  show(highlighted: string, codes: CodeState): boolean {
     this.shift();
+    this.unread = "";
+    this.codes = codes;
     this.write(highlighted);
     while (this.waiting[0]?.asIs) this.write(this.shift());
     return this.waiting.length > 0;
@@ -400,7 +425,12 @@ export class HighlightedOutput {
   /** Show everything that waits, without the rules. */
   showAsIs(): void {
     this.runner?.withdraw(this);
-    while (this.waiting.length > 0) this.write(this.shift());
+    while (this.waiting.length > 0) {
+      const { asIs } = this.waiting[0];
+      const text = this.shift();
+      if (!asIs) this.keepUnread(text);
+      this.write(text);
+    }
   }
 
   /** Show everything that waits if the first of it has waited too long. */
@@ -415,6 +445,13 @@ export class HighlightedOutput {
     this.runner?.detach(this);
     this.runner = null;
     this.runnerKey = null;
+  }
+
+  private keepUnread(text: string): void {
+    this.unread += text;
+    if (this.unread.length <= 2 * MAX_UNREAD) return;
+    this.unread = this.unread.slice(-MAX_UNREAD);
+    this.codes = NO_CODES;
   }
 
   /**
