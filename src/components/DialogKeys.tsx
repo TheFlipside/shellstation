@@ -58,7 +58,8 @@ import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
  * opens, unless it has put it into one of its fields itself: what is behind
  * it does not show as focused, and the first Tab goes to the dialog's first
  * stop. When it closes, the focus goes back to what had it, if nothing else
- * has taken it meanwhile. Escape and Enter typed at the box go to the
+ * has taken it meanwhile, or to the terminal of a tab that came up behind it
+ * (`focusOnceNoDialog`). Escape and Enter typed at the box go to the
  * dialog's claims, so that a prompt can be answered without a click into
  * it, except an Enter in a dialog that took the focus from a terminal, at
  * its box or at nothing, where the dialog may have put the focus since: that
@@ -447,6 +448,42 @@ function giveFocusBack(to: HTMLElement | null): void {
   if (box !== null) focusBox(box, null);
 }
 
+/**
+ * Takes the focus once no dialog is open, in place of what had it before the
+ * dialog: see {@link focusOnceNoDialog}.
+ */
+let waitingForFocus: (() => void) | null = null;
+
+/**
+ * Have `take` take the focus: at once, or, while a dialog is open, when the
+ * last one has closed and the focus goes back. The terminal of a tab that
+ * comes up behind a dialog gets it this way, as it would without one; the
+ * one that asks last is the one shown.
+ */
+export function focusOnceNoDialog(take: () => void): void {
+  if (dialogOpen()) waitingForFocus = take;
+  else take();
+}
+
+/** Forget `take`, which no longer wants the focus, if it is the one that waits. */
+export function forgetFocus(take: () => void): void {
+  if (waitingForFocus === take) waitingForFocus = null;
+}
+
+/**
+ * Give the focus to what waits for it, if no dialog is open and nothing else
+ * has taken it meanwhile. Says whether that is settled, and nothing is to be
+ * given back.
+ */
+function focusWaiting(): boolean {
+  const take = waitingForFocus;
+  if (take === null || dialogOpen()) return false;
+  waitingForFocus = null;
+  const active = document.activeElement;
+  if (active === null || active === document.body || !active.isConnected) take();
+  return true;
+}
+
 const FOCUSABLE =
   "a[href], button, input, select, textarea, [tabindex], [contenteditable=''], [contenteditable='true']";
 
@@ -662,7 +699,7 @@ export function DialogKeys({ onEscape, onEnter }: DialogKeysProps): React.JSX.El
         if (markers.has(marker)) return;
         const back = (): void => {
           if (released?.marker === marker) released = null;
-          giveFocusBack(to);
+          if (!focusWaiting()) giveFocusBack(to);
         };
         if (keysHeld.size > 0) {
           afterKeysUp.push(back);

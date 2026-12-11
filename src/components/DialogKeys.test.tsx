@@ -8,10 +8,10 @@
  * no visible symptom in the UI, so these tests guard the invariant directly.
  */
 import { StrictMode } from "react";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { fireEvent, render, screen } from "@testing-library/react";
 import ReactDOM from "react-dom";
-import { DialogKeys, dialogOpen } from "./DialogKeys";
+import { DialogKeys, dialogOpen, focusOnceNoDialog, forgetFocus } from "./DialogKeys";
 import { UpdateDialog } from "./UpdateDialog";
 
 vi.mock("react-i18next", () => ({
@@ -784,6 +784,17 @@ describe("the focus of a dialog", () => {
     expect(screen.getByTestId("field")).toHaveFocus();
   });
 
+  it("goes to the dialog still open where nothing had it before", async () => {
+    const { rerender } = render(<Prompt open={true} />);
+    // As the host key prompt takes it off its box.
+    screen.getByTestId("box").blur();
+    rerender(<Prompt open={true} second={true} />);
+    expect(screen.getByTestId("second-box")).toHaveFocus();
+    rerender(<Prompt open={true} />);
+    await closed();
+    expect(screen.getByTestId("box")).toHaveFocus();
+  });
+
   it("goes back to the terminal after a dialog that took another's place", async () => {
     const onEnter = vi.fn();
     const dialog = (name: string): React.JSX.Element => (
@@ -948,6 +959,106 @@ describe("the focus of a dialog", () => {
     rerender(<Prompt open={false} onEnter={onEnter} />);
     await closed();
     expect(terminal).toHaveFocus();
+  });
+
+  describe("where something asks for it while the dialog is open", () => {
+    /** A dialog over a terminal that has the focus, and another that asks. */
+    function askBehind(second = false): {
+      rerender: (ui: React.JSX.Element) => void;
+      before: HTMLElement;
+      asks: HTMLTextAreaElement;
+      take: () => void;
+    } {
+      const { rerender } = render(<Prompt open={false} />);
+      const before = screen.getByTestId("terminal");
+      before.focus();
+      rerender(<Prompt open={true} second={second} />);
+      const asks = document.createElement("textarea");
+      document.body.append(asks);
+      onTestFinished(() => {
+        asks.remove();
+      });
+      const take = (): void => {
+        asks.focus();
+      };
+      focusOnceNoDialog(take);
+      expect(asks).not.toHaveFocus();
+      return { rerender, before, asks, take };
+    }
+
+    it("goes there when the dialog closes", async () => {
+      const { rerender, asks } = askBehind();
+      rerender(<Prompt open={false} />);
+      await closed();
+      expect(asks).toHaveFocus();
+    });
+
+    it("goes there also where nothing had it before", async () => {
+      const { rerender } = render(<Prompt open={true} />);
+      const take = vi.fn();
+      focusOnceNoDialog(take);
+      rerender(<Prompt open={false} />);
+      await closed();
+      expect(take).toHaveBeenCalledOnce();
+      // Once, and not again after the next dialog.
+      rerender(<Prompt open={true} />);
+      rerender(<Prompt open={false} />);
+      await closed();
+      expect(take).toHaveBeenCalledOnce();
+    });
+
+    it("goes there only once the last dialog has closed", async () => {
+      const { rerender, asks } = askBehind(true);
+      rerender(<Prompt open={true} />);
+      await closed();
+      expect(asks).not.toHaveFocus();
+      rerender(<Prompt open={false} />);
+      await closed();
+      expect(asks).toHaveFocus();
+    });
+
+    it("goes there only once the key that closed the dialog has come up", async () => {
+      const { rerender, asks } = askBehind();
+      fireEvent.keyDown(screen.getByTestId("field"), { key: "Enter", code: "Enter" });
+      rerender(<Prompt open={false} />);
+      await closed();
+      expect(asks).not.toHaveFocus();
+      fireEvent.keyUp(document.body, { key: "Enter", code: "Enter" });
+      expect(asks).toHaveFocus();
+    });
+
+    it("waits for a dialog that opens before the key has come up", async () => {
+      const { rerender, asks } = askBehind();
+      fireEvent.keyDown(screen.getByTestId("field"), { key: "Enter", code: "Enter" });
+      rerender(<Prompt open={false} />);
+      await closed();
+      rerender(<Prompt open={true} />);
+      fireEvent.keyUp(document.body, { key: "Enter", code: "Enter" });
+      expect(screen.getByTestId("box")).toHaveFocus();
+      rerender(<Prompt open={false} />);
+      await closed();
+      expect(asks).toHaveFocus();
+    });
+
+    it("goes back as before once that no longer asks", async () => {
+      const { rerender, before, take } = askBehind();
+      forgetFocus(vi.fn());
+      forgetFocus(take);
+      rerender(<Prompt open={false} />);
+      await closed();
+      expect(before).toHaveFocus();
+    });
+
+    it("stays where the user has put it meanwhile", async () => {
+      const { rerender, before, asks } = askBehind();
+      fireEvent.keyDown(screen.getByTestId("field"), { key: "Enter", code: "Enter" });
+      rerender(<Prompt open={false} />);
+      await closed();
+      before.focus();
+      fireEvent.keyUp(document.body, { key: "Enter", code: "Enter" });
+      expect(before).toHaveFocus();
+      expect(asks).not.toHaveFocus();
+    });
   });
 
   it("is not taken back from what took it while the dialog was open", async () => {

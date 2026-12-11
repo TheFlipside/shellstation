@@ -15,7 +15,7 @@ import { useHighlightStore } from "../stores/highlightStore";
 import { HighlightedOutput } from "../highlightedOutput";
 import { useTheme } from "../hooks/useTheme";
 import { PasteConfirmDialog } from "./PasteConfirmDialog";
-import { dialogOpen } from "./DialogKeys";
+import { focusOnceNoDialog, forgetFocus } from "./DialogKeys";
 import { isSessionClosedError, registerTerminal, unregisterTerminal } from "../terminalRegistry";
 import { resolveTerminalTheme } from "../terminalTheme";
 import { sessionNotLoggedEvent, showSessionNotLoggedNotice } from "../sessionLogNotice";
@@ -472,13 +472,16 @@ export function Terminal({
   // above (`useLatest`), so every effect below sees the value of the render
   // it was scheduled by.
   const visibleRef = useLatest(visible);
-  // Not under a dialog, which has taken the focus (`DialogKeys`): the
-  // terminal would show as focused again, and the dialog would not.
-  const focusIfVisible = useCallback((): void => {
-    if (visibleRef.current && !dialogOpen()) {
-      termRef.current?.focus();
-    }
+  // Asked again when it is run, which can be a while after it was asked for.
+  const takeFocus = useCallback((): void => {
+    if (visibleRef.current) termRef.current?.focus();
   }, [visibleRef]);
+  // Not under a dialog, which has taken the focus (`DialogKeys`): the
+  // terminal would show as focused again, and the dialog would not. It gets
+  // the focus when the dialog has closed.
+  const focusIfVisible = useCallback((): void => {
+    if (visibleRef.current) focusOnceNoDialog(takeFocus);
+  }, [takeFocus, visibleRef]);
 
   // Re-fit and focus when visibility changes.
   useEffect(() => {
@@ -489,10 +492,12 @@ export function Terminal({
       }, 50);
       return () => {
         clearTimeout(timer);
+        // Hidden or gone: another terminal may be shown by now.
+        forgetFocus(takeFocus);
       };
     }
     return undefined;
-  }, [visible, focusIfVisible]);
+  }, [visible, focusIfVisible, takeFocus]);
 
   // Restore focus to the terminal once the paste confirmation dialog closes.
   // The dialog focuses its Cancel button on mount; when it unmounts, focus

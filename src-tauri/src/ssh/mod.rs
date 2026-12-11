@@ -3404,6 +3404,20 @@ async fn ask_in_window(
         })
 }
 
+/// What to tell the user about an error of russh's in a keyboard-interactive
+/// login. Where the connection is gone, russh only says that its own channel
+/// is, "Unable to receive more messages from the channel". A host that has
+/// hung up while the user was asked is found out that way.
+fn login_error(what: &str, error: &russh::Error) -> String {
+    match error {
+        russh::Error::RecvError | russh::Error::SendError => format!(
+            "{what}: the connection was closed before the login was complete. \
+             The host may have stopped waiting for it."
+        ),
+        other => format!("{what}: {other}"),
+    }
+}
+
 /// Keyboard-interactive authentication loop.
 ///
 /// Hands each request of the server to `ask` and sends the answers it
@@ -3429,7 +3443,7 @@ where
         .await
         .map_err(|e| {
             debug!(session_id = %session_id, error = %e, "keyboard-interactive start failed");
-            format!("Keyboard-interactive auth failed: {e}")
+            login_error("Keyboard-interactive auth failed", &e)
         })?;
 
     debug!(session_id = %session_id, response = ?std::mem::discriminant(&response), "keyboard-interactive initial response");
@@ -3496,7 +3510,7 @@ where
                 response = handle
                     .authenticate_keyboard_interactive_respond(std::mem::take(&mut *responses))
                     .await
-                    .map_err(|e| format!("Keyboard-interactive auth failed: {e}"))?;
+                    .map_err(|e| login_error("Keyboard-interactive auth failed", &e))?;
             }
         }
     }
@@ -3519,7 +3533,7 @@ async fn authenticate_keyboard_interactive_with_password(
     let mut response = handle
         .authenticate_keyboard_interactive_start(username, None::<String>)
         .await
-        .map_err(|e| format!("Keyboard-interactive fallback failed: {e}"))?;
+        .map_err(|e| login_error("Keyboard-interactive fallback failed", &e))?;
 
     let mut round = 0u8;
     loop {
@@ -3552,7 +3566,7 @@ async fn authenticate_keyboard_interactive_with_password(
                 response = handle
                     .authenticate_keyboard_interactive_respond(answers)
                     .await
-                    .map_err(|e| format!("Keyboard-interactive fallback failed: {e}"))?;
+                    .map_err(|e| login_error("Keyboard-interactive fallback failed", &e))?;
             }
         }
     }
@@ -6461,6 +6475,58 @@ mod tests {
         assert_eq!(prompt.instructions, "Welcome");
         let questions: Vec<_> = prompt.prompts.iter().map(|p| p.prompt.as_str()).collect();
         assert_eq!(questions, ["Password: ", "Code: "]);
+    }
+
+    #[tokio::test]
+    async fn an_answer_to_a_host_that_has_hung_up_says_so() {
+        // A host that closes the connection while the user is asked.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = AskingServer {
+            rounds: vec![("", "", vec!["Password: "])].into(),
+            asked: false,
+            answers: Arc::default(),
+        };
+        let (server_addr, _ended) = spawn_test_server(server).await;
+        let (hang_up, hung_up) = oneshot::channel::<()>();
+        let (closed_tx, closed) = oneshot::channel::<()>();
+        tokio::spawn(async move {
+            let (mut near, _) = listener.accept().await.unwrap();
+            let mut far = tokio::net::TcpStream::connect(server_addr).await.unwrap();
+            tokio::select! {
+                _ = tokio::io::copy_bidirectional(&mut near, &mut far) => {}
+                _ = hung_up => {}
+            }
+            drop(near);
+            let _ = closed_tx.send(());
+        });
+        let mut handle = client::connect(Arc::new(client::Config::default()), addr, TestClient)
+            .await
+            .unwrap();
+        let events = std::sync::Mutex::new(Some((hang_up, closed)));
+        let result = authenticate_keyboard_interactive(
+            &mut handle,
+            "jdoe",
+            ("device.example", 22),
+            "s1",
+            |_| {
+                let (hang_up, closed) = events.lock().unwrap().take().unwrap();
+                async move {
+                    hang_up.send(()).unwrap();
+                    closed.await.unwrap();
+                    Ok(Zeroizing::new(vec!["x".to_string()]))
+                }
+            },
+        )
+        .await;
+        assert_eq!(
+            result,
+            Err(
+                "Keyboard-interactive auth failed: the connection was closed before the login \
+                 was complete. The host may have stopped waiting for it."
+                    .to_string()
+            )
+        );
     }
 
     #[tokio::test]

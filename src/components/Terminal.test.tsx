@@ -23,6 +23,7 @@ import {
   scrollTerminalToBottom,
 } from "../terminalRegistry";
 import { Terminal as XTerm } from "@xterm/xterm";
+import { DialogKeys } from "./DialogKeys";
 import { Terminal } from "./Terminal";
 
 /** The subset of the xterm.js API that Terminal.tsx actually touches. */
@@ -372,6 +373,46 @@ describe("Terminal focus restoration", () => {
     vi.advanceTimersByTime(100);
 
     expect(term.focus).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("a terminal that comes up behind a dialog", () => {
+  const dialog = (
+    <div className="dialog-overlay" key="dialog">
+      <DialogKeys />
+      <div className="dialog" />
+    </div>
+  );
+  const terminal = (visible: boolean): React.JSX.Element => (
+    <Terminal key="terminal" sessionId="session-1" sessionType="local" visible={visible} />
+  );
+
+  /** Let the microtask run that gives the focus back as a dialog closes. */
+  async function closed(): Promise<void> {
+    await act(async () => {
+      await Promise.resolve();
+    });
+  }
+
+  it("gets the focus when the dialog closes", async () => {
+    const { rerender } = render([terminal(false), dialog]);
+    rerender([terminal(true), dialog]);
+    vi.advanceTimersByTime(100);
+    const term = latestTerminal();
+    expect(term.focus).not.toHaveBeenCalled();
+
+    rerender([terminal(true)]);
+    await closed();
+    expect(term.focus).toHaveBeenCalledOnce();
+  });
+
+  it("does not get it where its tab is no longer the one shown", async () => {
+    const { rerender } = render([terminal(true), dialog]);
+    vi.advanceTimersByTime(100);
+    rerender([terminal(false), dialog]);
+    rerender([terminal(false)]);
+    await closed();
+    expect(latestTerminal().focus).not.toHaveBeenCalled();
   });
 });
 
