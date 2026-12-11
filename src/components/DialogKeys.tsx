@@ -284,6 +284,9 @@ function takeEscape(event: KeyboardEvent): boolean {
   // No preventDefault: Escape has no default browser action worth blocking,
   // and intercepting it would interfere with native dialog / IME behavior.
   event.stopPropagation();
+  // A key held down is one Escape, as with Enter below: its repeats must not
+  // close the dialog that comes after, or under, the one it closed.
+  if (event.repeat) return true;
   claim();
   return true;
 }
@@ -403,13 +406,14 @@ function focusBox(box: HTMLElement, from: Element | null, overTerminal = false):
   const fromTerminal = from instanceof HTMLTextAreaElement;
   if (overlay === null || !(fromTerminal || overTerminal)) return;
   tookFromTerminal.add(overlay);
-  box.addEventListener(
-    "pointerdown",
-    () => {
-      tookFromTerminal.delete(overlay);
-    },
-    { once: true },
-  );
+  // Not a press that is refused, as a prompt does with one that was meant
+  // for the prompt before it (`useJustShown`).
+  const pressed = (event: MouseEvent): void => {
+    if (event.defaultPrevented) return;
+    tookFromTerminal.delete(overlay);
+    box.removeEventListener("mousedown", pressed);
+  };
+  box.addEventListener("mousedown", pressed);
   // What an input method was composing there is kept from the terminal's
   // remote host while the dialog is open; it must not wait in the
   // terminal's input field to be sent once it is closed.

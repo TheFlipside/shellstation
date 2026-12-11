@@ -73,6 +73,21 @@ describe("DialogKeys escape ownership", () => {
     expect(onKey).not.toHaveBeenCalled();
   });
 
+  it("takes a held Escape for no second Escape", () => {
+    const onKey = vi.fn();
+    const onEscape = vi.fn();
+    render(
+      <>
+        <DialogKeys onEscape={onEscape} />
+        <TerminalStub onKey={onKey} />
+      </>,
+    );
+    const held = { key: "Escape", repeat: true };
+    fireEvent.keyDown(document.activeElement ?? document.body, held);
+    expect(onEscape).not.toHaveBeenCalled();
+    expect(onKey).not.toHaveBeenCalled();
+  });
+
   it("releases Escape back to the terminal once unmounted", () => {
     const onKey = vi.fn();
     const onEscape = vi.fn();
@@ -736,7 +751,7 @@ describe("the focus of a dialog", () => {
     expect(onEnter).toHaveBeenCalledTimes(1);
     onEnter.mockClear();
     // Once the user has clicked into the dialog, Enter answers it.
-    fireEvent.pointerDown(screen.getByTestId("fingerprint"));
+    fireEvent.mouseDown(screen.getByTestId("fingerprint"));
     fireEvent.keyDown(box, { key: "Enter" });
     expect(onEnter).toHaveBeenCalledTimes(1);
   });

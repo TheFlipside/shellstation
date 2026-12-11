@@ -6,7 +6,7 @@
  * host asks, the host's text stays in its frame and is told from the app's,
  * what would change how text displays is written out, a cancel is no answer,
  * what is typed for one host is never in the prompt of another, and a second
- * click meant for one prompt does not answer the next.
+ * click meant for one prompt neither answers nor cancels the next.
  */
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { act, fireEvent, render, screen } from "@testing-library/react";
@@ -263,7 +263,46 @@ describe("login prompts that wait for each other", () => {
     expect(screen.queryByRole("dialog")).toBeNull();
   });
 
-  it("takes what was entered at once, and a cancel", () => {
+  it.each(["click", "Escape"])("does not cancel the next one on a second %s", (how) => {
+    step = 0;
+    const cancel = (): void => {
+      if (how === "click") fireEvent.click(screen.getByText("Cancel"));
+      else fireEvent.keyDown(field(), { key: "Escape" });
+    };
+    ask({ host: "first.example" }, { sessionId: "s2", host: "second.example" });
+    now += 500;
+    cancel();
+    expect(appText()).toContain("second.example");
+    now += 499;
+    cancel();
+    expect(appText()).toContain("second.example");
+    expect(answers()).toEqual([{ id: "s1", responses: null }]);
+    now += 1;
+    cancel();
+    expect(answers().slice(1)).toEqual([{ id: "s2", responses: null }]);
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it("leaves the focus in the next one's field on a second click", () => {
+    step = 0;
+    ask({ host: "first.example" }, { sessionId: "s2", host: "second.example" });
+    fireEvent.change(field(), { target: { value: "secret" } });
+    fireEvent.click(screen.getByText("Submit"));
+    expect(appText()).toContain("second.example");
+    expect(field()).toHaveFocus();
+    now += 499;
+    // Refused, the press does not move the focus: on the button, on the
+    // text, and beside a box that is smaller than the one before.
+    const overlay = document.querySelector(".dialog-overlay") ?? document.body;
+    const places = [screen.getByText("Submit"), screen.getByText("Password:"), overlay];
+    for (const place of places) expect(fireEvent.mouseDown(place)).toBe(false);
+    // Not what is no part of the prompt.
+    expect(fireEvent.mouseDown(document.body)).toBe(true);
+    now += 1;
+    for (const place of places) expect(fireEvent.mouseDown(place)).toBe(true);
+  });
+
+  it("takes what was entered at once", () => {
     step = 0;
     const notice = { prompts: [] };
     ask({}, { sessionId: "s2" }, { sessionId: "s3", ...notice }, { sessionId: "s4", ...notice });
@@ -275,6 +314,7 @@ describe("login prompts that wait for each other", () => {
     // A notice without a question counts as nothing entered.
     fireEvent.click(screen.getByText("Submit"));
     expect(answers()).toHaveLength(2);
+    now += 500;
     fireEvent.click(screen.getByText("Cancel"));
     expect(answers().slice(2)).toEqual([{ id: "s3", responses: null }]);
     now += 500;

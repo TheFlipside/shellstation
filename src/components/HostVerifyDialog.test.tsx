@@ -5,8 +5,8 @@
  * Enter, but any other (a changed key or key type, a new host whose address
  * has another key, a key that could not be checked) only with a click on
  * Accept, so that a keystroke meant for something else cannot trust it.
- * Escape always rejects, and a warning shows the key on record beside the
- * one offered. Nothing accepts a key in the first moment it is shown.
+ * Escape rejects, and a warning shows the key on record beside the one
+ * offered. Nothing answers a prompt in the first moment it is shown.
  */
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { fireEvent, render, screen } from "@testing-library/react";
@@ -69,9 +69,40 @@ describe("HostVerifyDialog", () => {
     rerender(<HostVerifyDialog request={request({ sessionId: "s2" })} onRespond={onRespond} />);
     accept();
     expect(onRespond).toHaveBeenCalledTimes(1);
-    // A reject waits for nothing.
-    fireEvent.click(screen.getByText("hostVerify.reject"));
+  });
+
+  it.each(["click", "Escape"])("rejects nothing on a second %s right after the first", (how) => {
+    step = 0;
+    const onRespond = vi.fn();
+    const reject = (): void => {
+      if (how === "click") fireEvent.click(screen.getByText("hostVerify.reject"));
+      else fireEvent.keyDown(document.body, { key: "Escape" });
+    };
+    const { rerender } = render(<HostVerifyDialog request={request()} onRespond={onRespond} />);
+    now += 500;
+    reject();
+    expect(onRespond.mock.calls).toEqual([["s1", false]]);
+
+    rerender(<HostVerifyDialog request={request({ sessionId: "s2" })} onRespond={onRespond} />);
+    now += 499;
+    reject();
+    expect(onRespond).toHaveBeenCalledTimes(1);
+    now += 1;
+    reject();
     expect(onRespond).toHaveBeenLastCalledWith("s2", false);
+  });
+
+  it("gives the focus to no button that a second click is on", () => {
+    // Enter presses a button that has the focus, and would trust a changed
+    // key that takes a click.
+    step = 0;
+    render(<HostVerifyDialog request={request({ status: "changed" })} onRespond={vi.fn()} />);
+    const accept = screen.getByText("hostVerify.acceptAnyway");
+    now += 499;
+    // Refused, the press does not move the focus.
+    expect(fireEvent.mouseDown(accept)).toBe(false);
+    now += 1;
+    expect(fireEvent.mouseDown(accept)).toBe(true);
   });
 
   it("takes no Enter of a line typed into a terminal for an answer", () => {
@@ -82,14 +113,20 @@ describe("HostVerifyDialog", () => {
     terminal.className = "xterm-helper-textarea";
     document.body.append(terminal);
     terminal.focus();
+    step = 0;
     const { unmount } = render(<HostVerifyDialog request={request()} onRespond={onRespond} />);
 
+    // A click in the first moment is meant for what was there before, and is
+    // no click into the prompt.
+    now += 499;
+    fireEvent.mouseDown(screen.getByRole("dialog"));
+    now += 1;
     const target = document.activeElement ?? document.body;
     fireEvent.keyDown(target, { key: "Enter" });
     fireEvent.keyUp(target, { key: "Enter" });
     expect(onRespond).not.toHaveBeenCalled();
     // A click into the prompt, and Enter answers it.
-    fireEvent.pointerDown(screen.getByRole("dialog"));
+    fireEvent.mouseDown(screen.getByRole("dialog"));
     fireEvent.keyDown(document.activeElement ?? document.body, { key: "Enter" });
     fireEvent.keyUp(document.body, { key: "Enter" });
     expect(onRespond).toHaveBeenCalledWith("s1", true);

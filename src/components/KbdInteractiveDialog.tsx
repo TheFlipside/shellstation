@@ -1,4 +1,4 @@
-import React, { useCallback, useState } from "react";
+import React, { useCallback, useRef, useState } from "react";
 import { Trans, useTranslation } from "react-i18next";
 import { hostAsWritten, hostTextAsWritten, typedAsWritten } from "../displayText";
 import { useJustShown } from "../hooks/useJustShown";
@@ -70,14 +70,15 @@ export function KbdInteractiveDialog({
   const { t } = useTranslation();
   const [values, setValues] = useState<string[]>(() => request.prompts.map(() => ""));
 
+  // A second click, Enter or Escape meant for the prompt before must neither
+  // cancel this one nor answer it with nothing. What was entered here, as a
+  // pasted code, is meant for it however soon it comes.
+  const boxRef = useRef<HTMLDivElement>(null);
+  const justShown = useJustShown(boxRef, request.sessionId);
   const handleCancel = useCallback(() => {
+    if (justShown()) return;
     onRespond(request.sessionId, null);
-  }, [onRespond, request.sessionId]);
-
-  // A second click or Enter meant for the prompt before must not answer this
-  // one with nothing. What was entered here, as a pasted code, is meant for
-  // it however soon it comes.
-  const justShown = useJustShown(request.sessionId);
+  }, [justShown, onRespond, request.sessionId]);
   const handleSubmit = useCallback(
     (e: React.SyntheticEvent) => {
       e.preventDefault();
@@ -112,6 +113,7 @@ export function KbdInteractiveDialog({
     <div className="dialog-overlay" role="presentation">
       <DialogKeys onEscape={handleCancel} />
       <div
+        ref={boxRef}
         className="dialog dialog-fixed-ends"
         role="dialog"
         aria-modal="true"

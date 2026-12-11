@@ -109,6 +109,15 @@ All notable changes to this project are documented in this file.
 
 - **An answer to a login prompt whose host has hung up says that the connection was closed.** The message was "Unable to receive more messages from the channel", which is the SSH library's. It now says that the connection was closed before the login was complete, and that the host may have stopped waiting. That the prompt stays open after the host has hung up is unchanged (see **Known issues**). Found by trying the prompts in the app itself. Covered by a new test with a server that hangs up while the user is asked, and tried in the Linux build.
 
+- **A second click meant for one prompt does nothing to the next.** Listed under **Known issues** until now, in two entries. The next host key prompt or login prompt comes up right where the last one was, at the click that answered it, and for the first half second it took no **Accept** and no empty answer, but everything else.
+
+  - **Cancel, Reject and Escape wait as well.** A double click on **Cancel** or **Reject**, or Escape pressed twice, ended the next prompt too, and its session had to be opened again. They now do nothing in the first half second either, also in the first prompt of several.
+  - **A key held down is one Escape.** Its repeats closed one dialog after the other. In every dialog they now do nothing, as those of Enter already did.
+  - **The password field keeps the focus.** The second click of a double click on **Submit** took the focus to the next prompt's button, so that nothing could be typed until a click into the field. A click in that half second no longer moves the focus, nor does it count as the click into a prompt that lets Enter answer one that came up while a line was typed into a terminal.
+  - **Enter no longer trusts a key that takes a click.** In a host key prompt with a warning, such as for a changed key, Enter accepts nothing unless the focus is on **Accept Anyway**. The second click of a double click on **Accept Anyway** put it there where the next prompt had the same warning, and an Enter at any time after that trusted the next host's key. Pre-existing; found while fixing this.
+
+  Covered by new tests of the two prompts and of the keys (`KbdInteractiveDialog.test.tsx`, `HostVerifyDialog.test.tsx`, `DialogKeys.test.tsx`), and tried with clicks and keys in the prompts in Edge, whose engine the app uses on Windows, before and after the change. Not tried in the app itself.
+
 ### Known issues
 
 Issues that are still to be addressed. Those that are kept as they are, by decision or because the app cannot prevent them, and are not to be fixed, are in `KNOWN_ISSUES.md`; a mention of **Known issues** in an earlier entry of this file can be to one that is there now.
@@ -122,10 +131,6 @@ Issues that are still to be addressed. Those that are kept as they are, by decis
 - A prompt that waits behind others fails without having been shown once it has waited for 2 minutes (see **Fixed**). With **Open All Sessions**, which connects four sessions at a time, that can still happen to the last of four prompts where the ones before it take most of their 60 seconds each, or where the notice of one whose time is up is left open. Its session fails with a message and has to be opened again. A longer wait would mostly be for hosts that have hung up by then. Found by the pre-commit review of the time that starts when a prompt is shown.
 
 - In the Linux build a terminal that opens behind a prompt can stay blank behind it until the prompt closes. Without the keyboard focus the terminal showed its output one update late: what had come before appeared with the next output, or with a click. It was seen in a container without graphics hardware, with WebKitGTK drawing in software, and it is not known whether it happens on a desktop with graphics hardware; Windows and macOS were not tried. Nothing is lost, and the terminal is drawn once it has the focus. Found by trying the prompts in the app itself.
-
-- A double click on **Submit** in a login prompt leaves the next login prompt without the focus in its field: the second click goes to that prompt's button, which does nothing with it as intended (see **Fixed**), but has the focus then. The field takes a click, or Tab, before anything can be typed. Found by trying the prompts in the app itself.
-
-- A double click on **Cancel** in a login prompt, or on **Reject** in a host key prompt, can end the next prompt of its kind as well, which comes up in the same place, and so can Escape pressed twice. That session then fails with a message and has to be opened again. No key is trusted by it and nothing is sent to a host. A second click on **Accept** or **Submit** does nothing (see **Fixed**). Pre-existing; found while fixing the double click on **Submit**.
 
 - In the search results, a folder listed by its name inside another that was found is announced like an item with nothing in it: it has no state of open or closed there, since it lists nothing there, and nothing says that its content is under its row of its own, which Enter and a double click go to (see **Fixed** of 0.50.0). Pre-existing; found while folders were added to the results.
 

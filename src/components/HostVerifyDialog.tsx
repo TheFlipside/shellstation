@@ -72,12 +72,13 @@ function warningFor(status: HostKeyStatus): Warning | null {
 export function HostVerifyDialog({ request, onRespond }: HostVerifyDialogProps): React.JSX.Element {
   const { t } = useTranslation();
   const dialogRef = useRef<HTMLDivElement>(null);
-  const handleReject = useCallback(() => {
-    onRespond(request.sessionId, false);
-  }, [onRespond, request.sessionId]);
   // The second click of a double click on the prompt before must not accept
-  // a key that no one has seen.
-  const justShown = useJustShown(request.sessionId);
+  // a key that no one has seen, nor reject it and end that connection.
+  const justShown = useJustShown(dialogRef, request.sessionId);
+  const handleReject = useCallback(() => {
+    if (justShown()) return;
+    onRespond(request.sessionId, false);
+  }, [justShown, onRespond, request.sessionId]);
   const handleAccept = useCallback(() => {
     if (justShown()) return;
     onRespond(request.sessionId, true);
