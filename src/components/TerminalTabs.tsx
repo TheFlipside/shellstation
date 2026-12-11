@@ -5,8 +5,8 @@ import { useTerminalStore, type SessionType } from "../stores/terminalStore";
 import { sessionTabKind, useSessionStore } from "../stores/sessionStore";
 import { Terminal } from "./Terminal";
 import { QuickConnect, type QuickConnectParams } from "./QuickConnect";
-import { HostVerifyDialog, type HostVerifyRequest } from "./HostVerifyDialog";
-import { KbdInteractiveDialog, type KbdInteractiveRequest } from "./KbdInteractiveDialog";
+import { HostVerifyDialog } from "./HostVerifyDialog";
+import { KbdInteractiveDialog } from "./KbdInteractiveDialog";
 import { PromptEndedDialog } from "./PromptEndedDialog";
 import { ConfirmDialog } from "./ConfirmDialog";
 import { ContextMenu, type ContextMenuItem } from "./ContextMenu";
@@ -189,9 +189,7 @@ export function TerminalTabs({ uiScale }: TerminalTabsProps): React.JSX.Element 
     confirmLabel: string;
     onConfirm: () => void;
   } | null>(null);
-  const [hostVerify, showNextHostVerify] = usePromptQueue<HostVerifyRequest>("ssh-host-verify");
-  const [kbdInteractive, showNextKbdInteractive] =
-    usePromptQueue<KbdInteractiveRequest>("ssh-kbd-interactive");
+  const [prompt, showNextPrompt] = usePromptQueue();
 
   const createLocalTab = useCallback(async () => {
     try {
@@ -244,18 +242,18 @@ export function TerminalTabs({ uiScale }: TerminalTabsProps): React.JSX.Element 
   const handleHostVerifyResponse = useCallback(
     (sessionId: string, accept: boolean) => {
       // Close the dialog immediately — don't wait for the backend round-trip.
-      showNextHostVerify();
+      showNextPrompt();
       invoke("ssh_host_verify_response", { id: sessionId, accept }).catch(noop);
     },
-    [showNextHostVerify],
+    [showNextPrompt],
   );
 
   const handleKbdInteractiveResponse = useCallback(
     (sessionId: string, responses: string[] | null) => {
-      showNextKbdInteractive();
+      showNextPrompt();
       invoke("ssh_kbd_interactive_response", { id: sessionId, responses }).catch(noop);
     },
-    [showNextKbdInteractive],
+    [showNextPrompt],
   );
 
   // Tabs being closed. destroyTab awaits the backend teardown before removing
@@ -612,42 +610,31 @@ export function TerminalTabs({ uiScale }: TerminalTabsProps): React.JSX.Element 
           }}
         />
       )}
-      {/* A new dialog for each request: a queued one must not inherit the last
-          one's focused Accept button, which Enter would click. The numbers are
-          each queue's own, so the keys name the queue as well. */}
-      {hostVerify && !hostVerify.ended && (
+      {/* A new dialog for each prompt, also for the next one of a session: a
+          queued one must not inherit the last one's focused Accept button,
+          which Enter would click, nor the password typed for the host
+          before. */}
+      {prompt && !prompt.ended && prompt.asked === "hostKey" && (
         <HostVerifyDialog
-          key={`host-key-${String(hostVerify.number)}`}
-          request={hostVerify.request}
+          key={prompt.number}
+          request={prompt.request}
           onRespond={handleHostVerifyResponse}
         />
       )}
-      {hostVerify?.ended && (
-        <PromptEndedDialog
-          key={`host-key-ended-${String(hostVerify.number)}`}
-          asked="hostKey"
-          host={hostVerify.request.host}
-          port={hostVerify.request.port}
-          onClose={showNextHostVerify}
-        />
-      )}
-      {/* Here also for the next request of one session: the dialog holds what
-          is typed, and one that stayed for a queued request had the password
-          for the host before in its field. */}
-      {kbdInteractive && !kbdInteractive.ended && (
+      {prompt && !prompt.ended && prompt.asked === "login" && (
         <KbdInteractiveDialog
-          key={`login-${String(kbdInteractive.number)}`}
-          request={kbdInteractive.request}
+          key={prompt.number}
+          request={prompt.request}
           onRespond={handleKbdInteractiveResponse}
         />
       )}
-      {kbdInteractive?.ended && (
+      {prompt?.ended && (
         <PromptEndedDialog
-          key={`login-ended-${String(kbdInteractive.number)}`}
-          asked="login"
-          host={kbdInteractive.request.host}
-          port={kbdInteractive.request.port}
-          onClose={showNextKbdInteractive}
+          key={prompt.number}
+          asked={prompt.asked}
+          host={prompt.request.host}
+          port={prompt.request.port}
+          onClose={showNextPrompt}
         />
       )}
       {tabCtx && (

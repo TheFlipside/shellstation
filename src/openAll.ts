@@ -6,8 +6,8 @@ import type { Folder, Session } from "./stores/sessionStore";
  * A connect returns once the session is up, after its host key and its
  * login, so one after another would take as long as all of them together.
  * All at once would not do either: a host key that is not on record yet
- * puts up a prompt, the prompts wait in a queue, and the backend gives each
- * of them 60 s from when it was sent, whether or not it has been shown.
+ * puts up a prompt, the prompts wait in a queue, and neither the backend,
+ * which gives a prompt 120 s to get its turn, nor the host waits for long.
  */
 export const OPEN_ALL_AT_ONCE = 4;
 

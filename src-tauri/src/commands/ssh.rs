@@ -207,6 +207,17 @@ pub async fn ssh_disconnect(
     Ok(())
 }
 
+/// The window shows the prompt of session `id` now, a host key's or a
+/// login's: the time to answer it starts.
+///
+/// Until then it waits for its turn behind other prompts. Like the two
+/// answers below this does not take the `SshManager` lock.
+#[tauri::command]
+pub async fn ssh_prompt_shown(state: State<'_, SshState>, id: String) -> Result<(), String> {
+    state.unseen_prompts.shown(&id);
+    Ok(())
+}
+
 /// Respond to a pending keyboard-interactive authentication prompt.
 ///
 /// No `responses` is the user's Cancel, which ends the login. It is told

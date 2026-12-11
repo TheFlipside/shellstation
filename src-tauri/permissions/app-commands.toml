@@ -30,6 +30,7 @@ commands.allow = [
   "ssh_write",
   "ssh_resize",
   "ssh_disconnect",
+  "ssh_prompt_shown",
   "ssh_host_verify_response",
   "ssh_kbd_interactive_response",
   # Telnet

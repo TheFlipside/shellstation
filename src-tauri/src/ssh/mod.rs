@@ -8,7 +8,7 @@ use russh::client::KeyboardInteractiveAuthResponse;
 use russh::keys::{PrivateKeyWithHashAlg, PublicKeyOrCertificate};
 use russh::{client, ChannelMsg, Disconnect};
 use serde::Serialize;
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::{oneshot, watch, Mutex, Semaphore};
 use tokio::task::JoinHandle;
 use tracing::{debug, error, info, trace, warn};
@@ -34,6 +34,53 @@ type HostVerifySenders = Arc<std::sync::Mutex<HashMap<String, oneshot::Sender<bo
 /// uses `std::sync::Mutex` to avoid deadlock with the manager's tokio Mutex.
 pub type KbdInteractiveSenders =
     Arc<std::sync::Mutex<HashMap<String, oneshot::Sender<Zeroizing<Vec<String>>>>>>;
+
+/// The prompts that the window has and has not shown yet, by the session that
+/// asks. A session asks one thing at a time.
+#[derive(Clone, Default)]
+pub struct UnseenPrompts(Arc<std::sync::Mutex<HashMap<String, oneshot::Sender<()>>>>);
+
+impl UnseenPrompts {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, oneshot::Sender<()>>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Note a prompt that is about to be sent to the window, for as long as
+    /// what this gives is there.
+    fn add(&self, session_id: &str) -> UnseenPrompt {
+        let (tx, shown) = oneshot::channel();
+        self.lock().insert(session_id.to_string(), tx);
+        UnseenPrompt {
+            prompts: self.clone(),
+            session_id: session_id.to_string(),
+            shown,
+        }
+    }
+
+    /// The window shows the prompt of `session_id` now. Nothing where no such
+    /// prompt waits for it: the window may say so twice, or too late.
+    pub fn shown(&self, session_id: &str) {
+        if let Some(tx) = self.lock().remove(session_id) {
+            let _ = tx.send(());
+        }
+    }
+}
+
+/// A prompt in [`UnseenPrompts`], which it leaves when this is dropped.
+struct UnseenPrompt {
+    prompts: UnseenPrompts,
+    session_id: String,
+    /// Resolves once the window shows the prompt.
+    shown: oneshot::Receiver<()>,
+}
+
+impl Drop for UnseenPrompt {
+    fn drop(&mut self) {
+        self.prompts.lock().remove(&self.session_id);
+    }
+}
 
 /// Payload emitted to the frontend when the server key needs user verification.
 #[derive(Clone, Serialize)]
@@ -781,6 +828,8 @@ pub struct SshState {
     pub host_verify_senders: HostVerifySenders,
     /// Same pattern for keyboard-interactive auth prompts.
     pub kbd_interactive_senders: KbdInteractiveSenders,
+    /// The prompts of both kinds that wait for their turn in the window.
+    pub unseen_prompts: UnseenPrompts,
 }
 
 impl Default for SshState {
@@ -789,6 +838,7 @@ impl Default for SshState {
             manager: Arc::new(Mutex::new(SshManager::default())),
             host_verify_senders: Arc::new(std::sync::Mutex::new(HashMap::new())),
             kbd_interactive_senders: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            unseen_prompts: UnseenPrompts::default(),
         }
     }
 }
@@ -810,37 +860,89 @@ fn cleanup_kbd_interactive_sender(senders: &KbdInteractiveSenders, id: &str) {
     }
 }
 
-/// How long the user has to answer a prompt, from when it is sent to the
-/// window. It may have to wait there for others to be answered first.
-const PROMPT_TIMEOUT: std::time::Duration = std::time::Duration::from_mins(1);
+/// How long a prompt waits for an answer.
+#[derive(Clone, Copy)]
+struct PromptLimits {
+    /// For its turn in the window, which shows one prompt at a time.
+    turn: std::time::Duration,
+    /// For the answer, from when it is shown.
+    answer: std::time::Duration,
+}
+
+/// A prompt is not kept for its turn for longer than OpenSSH's server and
+/// Cisco's give a login as a rule: the host has hung up by then, which is not
+/// noticed while the prompt is open.
+const PROMPT_LIMITS: PromptLimits = PromptLimits {
+    turn: std::time::Duration::from_mins(2),
+    answer: std::time::Duration::from_mins(1),
+};
 
 /// Why a prompt got no answer.
 #[derive(Debug, PartialEq, Eq)]
 enum NoAnswer {
-    /// Its time ran out.
+    /// Its turn did not come: the window had other prompts to show.
+    NotShown,
+    /// It was shown, and its time ran out.
     TimedOut,
     /// Its sender was dropped: by the user's Cancel, with the page the prompt
     /// was in, or before an update is installed.
     Dropped,
 }
 
-/// Wait up to `limit` for the answer to a prompt that is in the window.
+/// Wait for the answer to a prompt that is in the window, within `limits`.
+/// `shown` resolves once the window shows it.
 ///
 /// `ended` runs where the wait is over without one. It is to take the prompt
 /// back: an answer given from then on goes nowhere. That includes the user's
 /// Cancel, whose prompt the window has closed already and so finds gone.
 async fn await_answer<T>(
-    answer: oneshot::Receiver<T>,
-    limit: std::time::Duration,
+    mut answer: oneshot::Receiver<T>,
+    shown: &mut oneshot::Receiver<()>,
+    limits: PromptLimits,
     ended: impl FnOnce(),
 ) -> Result<T, NoAnswer> {
-    let why = match tokio::time::timeout(limit, answer).await {
-        Ok(Ok(answer)) => return Ok(answer),
-        Ok(Err(_)) => NoAnswer::Dropped,
-        Err(_) => NoAnswer::TimedOut,
-    };
-    ended();
-    Err(why)
+    let answer = async {
+        tokio::select! {
+            biased;
+            given = &mut answer => return given.map_err(|_| NoAnswer::Dropped),
+            turn = tokio::time::timeout(limits.turn, shown) => {
+                turn.map_err(|_| NoAnswer::NotShown)?.ok();
+            }
+        }
+        tokio::time::timeout(limits.answer, answer)
+            .await
+            .map_err(|_| NoAnswer::TimedOut)?
+            .map_err(|_| NoAnswer::Dropped)
+    }
+    .await;
+    if answer.is_err() {
+        ended();
+    }
+    answer
+}
+
+/// Send a prompt to the window, as `event` with `payload`, and wait for what
+/// comes over `answer`. Where nothing does, the window is told that the
+/// prompt has ended (`ssh-prompt-ended`). The outer error is that of the
+/// sending.
+async fn ask_user<T>(
+    app_handle: &AppHandle,
+    event: &str,
+    session_id: &str,
+    payload: impl Serialize + Clone,
+    answer: oneshot::Receiver<T>,
+) -> Result<Result<T, NoAnswer>, tauri::Error> {
+    // Before the prompt is out, so that the window cannot say too early that
+    // it shows it.
+    let mut unseen = app_handle
+        .state::<SshState>()
+        .unseen_prompts
+        .add(session_id);
+    app_handle.emit(event, payload)?;
+    Ok(await_answer(answer, &mut unseen.shown, PROMPT_LIMITS, || {
+        tell_prompt_ended(app_handle, session_id);
+    })
+    .await)
 }
 
 /// Tell the window that nothing waits for the prompts of `session_id` any
@@ -855,8 +957,8 @@ fn tell_prompt_ended(app_handle: &AppHandle, session_id: &str) {
 ///
 /// The deadline is for the network. A connect also asks the user about a host
 /// key, and the time they take to compare a fingerprint does not count:
-/// while `asking` is true the clock stands still. Such a prompt has a limit
-/// of its own, [`PROMPT_TIMEOUT`].
+/// while `asking` is true the clock stands still. Such a prompt has limits of
+/// its own, [`PROMPT_LIMITS`].
 async fn timeout_beside_prompt<T>(
     mut deadline: tokio::time::Instant,
     mut asking: watch::Receiver<bool>,
@@ -900,6 +1002,9 @@ async fn timeout_beside_prompt<T>(
 /// refused.
 const HOST_KEY_UNANSWERED: &str = "host key prompt not answered";
 
+/// The same where the prompt did not get its turn in the window.
+const HOST_KEY_UNSEEN: &str = "host key prompt not shown";
+
 /// Sanitize SSH error messages to avoid leaking internal network topology.
 /// The raw error is already logged server-side; user-facing messages are generic.
 fn sanitize_ssh_error(raw: &str) -> String {
@@ -908,7 +1013,13 @@ fn sanitize_ssh_error(raw: &str) -> String {
     if lower.contains(HOST_KEY_UNANSWERED) {
         format!(
             "SSH connection failed: the host key was not accepted within {} seconds",
-            PROMPT_TIMEOUT.as_secs()
+            PROMPT_LIMITS.answer.as_secs()
+        )
+    } else if lower.contains(HOST_KEY_UNSEEN) {
+        format!(
+            "SSH connection failed: the host key prompt could not be shown within {} seconds, \
+             as other prompts were open",
+            PROMPT_LIMITS.turn.as_secs()
         )
     } else if lower.contains("connection refused") {
         "SSH connection failed: connection refused".to_string()
@@ -3260,8 +3371,7 @@ async fn authenticate_handle(
 ///
 /// Emits an `ssh-kbd-interactive` event with the request to the frontend and
 /// awaits the answers via a oneshot channel. Fails where the user cancels or
-/// does not answer within [`PROMPT_TIMEOUT`]; the window is then told that
-/// the prompt has ended (`ssh-prompt-ended`).
+/// does not answer within [`PROMPT_LIMITS`].
 async fn ask_in_window(
     payload: KbdInteractivePayload,
     app_handle: &AppHandle,
@@ -3274,25 +3384,24 @@ async fn ask_in_window(
         .map_err(|e| format!("Kbd-interactive sender lock poisoned: {e}"))?
         .insert(session_id.to_string(), tx);
 
-    app_handle
-        .emit("ssh-kbd-interactive", &payload)
-        .map_err(|e| {
-            cleanup_kbd_interactive_sender(kbd_interactive_senders, session_id);
-            format!("Failed to emit kbd-interactive event: {e}")
-        })?;
-
-    await_answer(rx, PROMPT_TIMEOUT, || {
+    let answer = ask_user(app_handle, "ssh-kbd-interactive", session_id, &payload, rx).await;
+    if !matches!(answer, Ok(Ok(_))) {
         cleanup_kbd_interactive_sender(kbd_interactive_senders, session_id);
-        tell_prompt_ended(app_handle, session_id);
-    })
-    .await
-    .map_err(|e| match e {
-        NoAnswer::TimedOut => format!(
-            "Keyboard-interactive authentication timed out: no answer within {} seconds",
-            PROMPT_TIMEOUT.as_secs()
-        ),
-        NoAnswer::Dropped => "Keyboard-interactive authentication cancelled".to_string(),
-    })
+    }
+    answer
+        .map_err(|e| format!("Failed to emit kbd-interactive event: {e}"))?
+        .map_err(|e| match e {
+            NoAnswer::NotShown => format!(
+                "Keyboard-interactive authentication timed out: the prompt could not be shown \
+                 within {} seconds, as other prompts were open",
+                PROMPT_LIMITS.turn.as_secs()
+            ),
+            NoAnswer::TimedOut => format!(
+                "Keyboard-interactive authentication timed out: no answer within {} seconds",
+                PROMPT_LIMITS.answer.as_secs()
+            ),
+            NoAnswer::Dropped => "Keyboard-interactive authentication cancelled".to_string(),
+        })
 }
 
 /// Keyboard-interactive authentication loop.
@@ -3618,17 +3727,18 @@ impl client::Handler for SshHandler {
         // Before the prompt is out, so that the connect's timeout cannot run
         // out on a prompt that is just coming up.
         self.asking.send_replace(true);
-        self.app_handle
-            .emit("ssh-host-verify", &payload)
-            .map_err(|e| {
-                error!(session_id = %self.session_id, error = %e, "Failed to emit host verify event");
-                russh::Error::Disconnect
-            })?;
-
-        let answer = await_answer(rx, PROMPT_TIMEOUT, || {
-            tell_prompt_ended(&self.app_handle, &self.session_id);
-        })
-        .await;
+        let answer = ask_user(
+            &self.app_handle,
+            "ssh-host-verify",
+            &self.session_id,
+            payload,
+            rx,
+        )
+        .await
+        .map_err(|e| {
+            error!(session_id = %self.session_id, error = %e, "Failed to emit host verify event");
+            russh::Error::Disconnect
+        })?;
         self.asking.send_replace(false);
 
         let accepted = match answer {
@@ -3640,6 +3750,10 @@ impl client::Handler for SshHandler {
             Err(NoAnswer::TimedOut) => {
                 warn!(session_id = %self.session_id, "Host verification timed out");
                 return Err(std::io::Error::other(HOST_KEY_UNANSWERED).into());
+            }
+            Err(NoAnswer::NotShown) => {
+                warn!(session_id = %self.session_id, "Host verification was not shown in time");
+                return Err(std::io::Error::other(HOST_KEY_UNSEEN).into());
             }
         };
 
@@ -5909,6 +6023,12 @@ mod tests {
             sanitize_ssh_error(&e.to_string()),
             "SSH connection failed: the host key was not accepted within 60 seconds"
         );
+        let e = russh::Error::from(std::io::Error::other(HOST_KEY_UNSEEN));
+        assert_eq!(
+            sanitize_ssh_error(&e.to_string()),
+            "SSH connection failed: the host key prompt could not be shown within 120 seconds, \
+             as other prompts were open"
+        );
     }
 
     #[test]
@@ -6047,29 +6167,90 @@ mod tests {
 
     /// What [`await_answer`] gives for a prompt that is answered, whose
     /// sender is dropped, or neither, and how often it took the prompt back.
-    async fn answer_to_prompt(act: impl FnOnce(oneshot::Sender<u8>)) -> (Result<u8, NoAnswer>, u8) {
+    /// The prompt is shown at once, or not at all.
+    async fn answer_to_prompt(
+        shown: bool,
+        act: impl FnOnce(oneshot::Sender<u8>),
+    ) -> (Result<u8, NoAnswer>, u8) {
         let (tx, rx) = oneshot::channel();
         act(tx);
+        let prompts = UnseenPrompts::default();
+        let mut unseen = prompts.add("s1");
+        if shown {
+            prompts.shown("s1");
+        }
         let mut ended = 0;
-        let limit = std::time::Duration::from_millis(50);
-        let answer = await_answer(rx, limit, || ended += 1).await;
+        let limits = PromptLimits {
+            turn: std::time::Duration::from_millis(50),
+            answer: std::time::Duration::from_millis(50),
+        };
+        let answer = await_answer(rx, &mut unseen.shown, limits, || ended += 1).await;
         (answer, ended)
     }
 
     #[tokio::test]
     async fn a_prompt_is_taken_back_unless_it_is_answered() {
-        assert_eq!(answer_to_prompt(|tx| tx.send(7).unwrap()).await, (Ok(7), 0));
-        assert_eq!(
-            answer_to_prompt(drop).await,
-            (Err(NoAnswer::Dropped), 1),
-            "cancelled"
-        );
-        let mut kept = None;
-        assert_eq!(
-            answer_to_prompt(|tx| kept = Some(tx)).await,
-            (Err(NoAnswer::TimedOut), 1),
-            "timed out"
-        );
+        for (shown, too_late) in [(true, NoAnswer::TimedOut), (false, NoAnswer::NotShown)] {
+            assert_eq!(
+                answer_to_prompt(shown, |tx| tx.send(7).unwrap()).await,
+                (Ok(7), 0)
+            );
+            assert_eq!(
+                answer_to_prompt(shown, drop).await,
+                (Err(NoAnswer::Dropped), 1),
+                "cancelled"
+            );
+            let mut kept = None;
+            assert_eq!(
+                answer_to_prompt(shown, |tx| kept = Some(tx)).await,
+                (Err(too_late), 1)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn the_time_to_answer_starts_when_the_prompt_is_shown() {
+        let ms = std::time::Duration::from_millis;
+        let limits = PromptLimits {
+            turn: std::time::Duration::from_secs(30),
+            answer: ms(300),
+        };
+        let prompts = UnseenPrompts::default();
+        let mut unseen = prompts.add("s1");
+        let (tx, rx) = oneshot::channel();
+        let window = async {
+            // Longer than there is to answer.
+            tokio::time::sleep(ms(600)).await;
+            prompts.shown("another");
+            prompts.shown("s1");
+            tokio::time::sleep(ms(20)).await;
+            // Said again, it changes nothing.
+            prompts.shown("s1");
+            tx.send(7).unwrap();
+        };
+        let (answer, ()) = tokio::join!(await_answer(rx, &mut unseen.shown, limits, || ()), window);
+        assert_eq!(answer, Ok(7));
+
+        // And it runs out from then on.
+        let mut unseen = prompts.add("s1");
+        let (_tx, rx) = oneshot::channel::<u8>();
+        let started = tokio::time::Instant::now();
+        prompts.shown("s1");
+        let answer = await_answer(rx, &mut unseen.shown, limits, || ()).await;
+        assert_eq!(answer, Err(NoAnswer::TimedOut));
+        assert!(started.elapsed() < limits.turn);
+    }
+
+    #[test]
+    fn a_prompt_that_is_over_waits_for_no_turn() {
+        let prompts = UnseenPrompts::default();
+        let unseen = prompts.add("s1");
+        let other = prompts.add("s2");
+        drop(unseen);
+        assert_eq!(prompts.lock().keys().collect::<Vec<_>>(), ["s2"]);
+        prompts.shown("s2");
+        assert!(prompts.lock().is_empty());
+        drop(other);
     }
 
     #[tokio::test]

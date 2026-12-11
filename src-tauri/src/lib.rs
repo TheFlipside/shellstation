@@ -2701,6 +2701,7 @@ pub fn run() {
             commands::ssh_write,
             commands::ssh_resize,
             commands::ssh_disconnect,
+            commands::ssh_prompt_shown,
             commands::ssh_host_verify_response,
             commands::ssh_kbd_interactive_response,
             // Telnet

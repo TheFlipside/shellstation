@@ -214,6 +214,14 @@ describe("login prompts that wait for each other", () => {
     return screen.getByLabelText("Password:");
   }
 
+  /** What was sent to the backend for each prompt that was answered. */
+  function answers(): unknown[] {
+    return vi
+      .mocked(invoke)
+      .mock.calls.filter(([cmd]) => cmd === "ssh_kbd_interactive_response")
+      .map(([, args]) => args);
+  }
+
   it.each([
     ["another host's prompt", "s2"],
     ["the next prompt of the same session", "s1"],
@@ -227,11 +235,7 @@ describe("login prompts that wait for each other", () => {
     expect(field().value).toBe("");
     submit();
 
-    const answers = vi
-      .mocked(invoke)
-      .mock.calls.filter(([cmd]) => cmd === "ssh_kbd_interactive_response")
-      .map(([, args]) => args);
-    expect(answers).toEqual([
+    expect(answers()).toEqual([
       { id: "s1", responses: ["secret of the first"] },
       { id: sessionId, responses: [""] },
     ]);
@@ -251,14 +255,11 @@ describe("login prompts that wait for each other", () => {
     now += 499;
     answer();
     expect(appText()).toContain("second.example");
-    expect(invoke).toHaveBeenCalledTimes(1);
+    expect(answers()).toEqual([{ id: "s1", responses: ["secret"] }]);
     // An empty answer can be meant, once the prompt has been seen.
     now += 1;
     answer();
-    expect(invoke).toHaveBeenLastCalledWith("ssh_kbd_interactive_response", {
-      id: "s2",
-      responses: [""],
-    });
+    expect(answers().slice(1)).toEqual([{ id: "s2", responses: [""] }]);
     expect(screen.queryByRole("dialog")).toBeNull();
   });
 
@@ -269,25 +270,16 @@ describe("login prompts that wait for each other", () => {
     for (const id of ["s1", "s2"]) {
       fireEvent.change(field(), { target: { value: `code for ${id}` } });
       fireEvent.click(screen.getByText("Submit"));
-      expect(invoke).toHaveBeenLastCalledWith("ssh_kbd_interactive_response", {
-        id,
-        responses: [`code for ${id}`],
-      });
+      expect(answers().slice(-1)).toEqual([{ id, responses: [`code for ${id}`] }]);
     }
     // A notice without a question counts as nothing entered.
     fireEvent.click(screen.getByText("Submit"));
-    expect(invoke).toHaveBeenCalledTimes(2);
+    expect(answers()).toHaveLength(2);
     fireEvent.click(screen.getByText("Cancel"));
-    expect(invoke).toHaveBeenLastCalledWith("ssh_kbd_interactive_response", {
-      id: "s3",
-      responses: null,
-    });
+    expect(answers().slice(2)).toEqual([{ id: "s3", responses: null }]);
     now += 500;
     fireEvent.click(screen.getByText("Submit"));
-    expect(invoke).toHaveBeenLastCalledWith("ssh_kbd_interactive_response", {
-      id: "s4",
-      responses: [],
-    });
+    expect(answers().slice(3)).toEqual([{ id: "s4", responses: [] }]);
   });
 
   it("sends a cancel as no answers at all", () => {

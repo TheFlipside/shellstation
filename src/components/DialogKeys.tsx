@@ -39,11 +39,12 @@ import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
  * prompt that means silently accepting an unseen key (TOFU) on a keystroke
  * meant for something else, so ownership follows what is painted on top.
  *
- * The dialog on top need not claim the key. `KbdInteractiveDialog` takes no
- * Enter of its own, which its form is for, and `UpdateDialog` takes none
- * either: a host-key prompt under one of them must not get the Enter typed
- * into the dialog the user sees. So a claim counts only while no dialog lies
- * over it, whatever that dialog claims, and the key is then left alone.
+ * The dialog on top need not claim the key. `SettingsDialog` takes no Enter,
+ * and `KbdInteractiveDialog` leaves it to its form: a dialog under one of
+ * them that takes it, as a host-key prompt does, must not get the Enter
+ * typed into the dialog the user sees. So a claim counts only while no
+ * dialog lies over it, whatever that dialog claims, and the key is then left
+ * alone.
  *
  * For that the marker also says that a dialog is open at all, and where, so
  * every dialog renders this, also one that takes neither key, as a direct

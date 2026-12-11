@@ -1,9 +1,10 @@
 /**
- * Prompts the backend no longer waits for, with real translations.
+ * The prompts of the backend and their time, with real translations.
  *
  * The backend gives a host key prompt and a login prompt a minute each, from
- * when it sends them, and the prompts are shown one after the other. The
- * contract pinned here: nothing can be entered into a prompt whose time is
+ * when the window says that it shows them, which it does one after the
+ * other. The contract pinned here: the window says so when a prompt's turn
+ * has come and no sooner, nothing can be entered into a prompt whose time is
  * up, the user is told so, one that was never shown goes unseen, and the
  * next prompt comes up only once the user has closed the one before, not
  * under a click or a password that was meant for that one.
@@ -186,12 +187,52 @@ describe.each(Object.entries(KINDS))("a %s prompt whose time is up", (_, kind) =
   });
 });
 
-it("ends only the prompt of its own session where both kinds are open", () => {
-  emit(KINDS.hostKey.event, KINDS.hostKey.request("first"));
-  emit(KINDS.login.event, KINDS.login.request("second"));
-  emit(ENDED, "id-first");
-  const dialogs = [...document.querySelectorAll('[role="dialog"]')].map((d) => d.textContent);
-  expect(dialogs).toHaveLength(2);
-  expect(dialogs[0]).toContain(ENDED_TITLE);
-  expect(dialogs[1]).toContain(KINDS.login.asks);
+describe("the prompts' turns", () => {
+  it.each([
+    ["hostKey", "login"],
+    ["login", "hostKey"],
+  ] as const)("shows a %s prompt and then a %s prompt, one at a time", (a, b) => {
+    const [first, second] = [KINDS[a], KINDS[b]];
+    emit(first.event, first.request("first"));
+    emit(second.event, second.request("second"));
+    expect(screen.getAllByRole("dialog")).toHaveLength(1);
+    expect(dialogText()).toContain(first.asks);
+
+    // Ended, it stays until it is closed, and the other is as it was.
+    emit(ENDED, "id-first");
+    expect(screen.getAllByRole("dialog")).toHaveLength(1);
+    expect(dialogText()).toContain(first.ended);
+    fireEvent.click(screen.getByText("Close"));
+    expect(dialogText()).toContain(second.asks);
+    fireEvent.click(screen.getByText(second.answer));
+    expect(answered(second.response)).toEqual(["id-second"]);
+  });
+
+  // Strict mode says it twice, which the backend takes as once.
+  const told = (): unknown[] => [...new Set(answered("ssh_prompt_shown"))];
+
+  it("tells the backend of each prompt once it is shown, and no sooner", () => {
+    const { hostKey, login } = KINDS;
+    emit(hostKey.event, hostKey.request("first"));
+    emit(login.event, login.request("second"), login.request("third"));
+    emit(hostKey.event, hostKey.request("fourth"));
+    expect(told()).toEqual(["id-first"]);
+
+    fireEvent.click(screen.getByText("Accept"));
+    expect(told()).toEqual(["id-first", "id-second"]);
+
+    // The third's turn never comes, and the second's notice holds the next.
+    emit(ENDED, "id-third", "id-second");
+    expect(told()).toEqual(["id-first", "id-second"]);
+    fireEvent.click(screen.getByText("Close"));
+    expect(told()).toEqual(["id-first", "id-second", "id-fourth"]);
+  });
+
+  it("tells it of the next prompt of one session as well", () => {
+    const { login } = KINDS;
+    emit(login.event, login.request("first"), login.request("first"));
+    const before = answered("ssh_prompt_shown").length;
+    fireEvent.click(screen.getByText("Submit"));
+    expect(answered("ssh_prompt_shown").length).toBeGreaterThan(before);
+  });
 });
