@@ -363,34 +363,124 @@ async fn take_over_central_highlights(highlights: &SessionHighlights, pool: &sql
     }
 }
 
+/// What a start that could not use the database says of a password the
+/// server refused.
+const START_AUTH_FAILED: &str = "Authentication failed — check username and password.";
+/// … of a server that refused the connection.
+const START_REFUSED: &str = "Connection refused — check host and port.";
+/// … of a migration that gave up on a lock, at the `lock_timeout` of
+/// `db::postgres::pool_options`, which a migration runs under like
+/// everything else.
+const START_LOCK_HELD: &str = "The database update could not get a lock that another session \
+     holds. Start ShellStation again; if it keeps happening, see ADMIN_GUIDE.md §7.";
+/// … of a statement the server ended, at the `statement_timeout` of the
+/// same, or because an administrator cancelled it: the server has one code
+/// for both.
+const START_TOO_LONG: &str = "The server stopped a statement of the database update, most \
+     often because it took longer than the server allows. See ADMIN_GUIDE.md §7 for giving the \
+     owning role more time.";
+/// … of a connection that took too long. That is also what a start says of
+/// a server that refuses the connection: sqlx's pool tries again at a
+/// refusal until its time is up, as for a server that is starting, and so
+/// it does where the server says that it is starting or has no connection
+/// left, or where the statement that sets a connection's time limits fails.
+const START_TIMED_OUT: &str = "Connection timed out — check host, port, and firewall rules.";
+/// … of a table that is not there.
+const START_NO_TABLE: &str = "A required table is missing — migrations did not run \
+     successfully. See application logs for details.";
+/// … of a database that is not there.
+const START_NO_DATABASE: &str = "Database does not exist — check the database name.";
+
+/// What a start that could not use the database tells the user of `e`: by
+/// the server's code or the kind of error where it has one, and otherwise
+/// by its text ([`sanitize_pg_error`]). The server writes its text in its
+/// own language (`lc_messages`), and Windows words a network error in the
+/// system's, so their text is known only in English; a code is the same in
+/// every language.
+fn start_failure_message(e: &(dyn std::error::Error + 'static)) -> String {
+    start_failure_by_kind(e).map_or_else(|| sanitize_pg_error(&e.to_string()), str::to_string)
+}
+
+/// Whether a start's `e` is one of a migration that gave up, on a lock or as
+/// a statement that took too long, and so one that got past connecting.
+fn start_gave_up(e: &(dyn std::error::Error + 'static)) -> bool {
+    matches!(
+        start_failure_by_kind(e).or_else(|| text_failure(&e.to_string())),
+        Some(START_LOCK_HELD | START_TOO_LONG)
+    )
+}
+
+/// The message for a start's `e` by the code or kind of the first error of
+/// sqlx in it, or of the network: a migration's error has the one it failed
+/// at inside it. `None` where there is none, or one that has no message of
+/// its own.
+fn start_failure_by_kind(e: &(dyn std::error::Error + 'static)) -> Option<&'static str> {
+    use std::io::ErrorKind;
+    let by_io = |io: &std::io::Error| match io.kind() {
+        ErrorKind::ConnectionRefused => Some(START_REFUSED),
+        ErrorKind::TimedOut => Some(START_TIMED_OUT),
+        _ => None,
+    };
+    let mut next = Some(e);
+    while let Some(e) = next {
+        // The first of sqlx's errors is what failed; one inside it, as of a
+        // connection, is the same failure, and has no other code.
+        if let Some(e) = e.downcast_ref::<sqlx::Error>() {
+            return match e {
+                sqlx::Error::Database(db) => match db.code().as_deref() {
+                    Some("28P01") => Some(START_AUTH_FAILED),
+                    Some("55P03") => Some(START_LOCK_HELD),
+                    Some("57014") => Some(START_TOO_LONG),
+                    Some("42P01") => Some(START_NO_TABLE),
+                    Some("3D000") => Some(START_NO_DATABASE),
+                    _ => None,
+                },
+                sqlx::Error::Io(io) => by_io(io),
+                sqlx::Error::PoolTimedOut => Some(START_TIMED_OUT),
+                _ => None,
+            };
+        }
+        if let Some(io) = e.downcast_ref::<std::io::Error>() {
+            return by_io(io);
+        }
+        next = e.source();
+    }
+    None
+}
+
+/// The message for an error's text, as far as the English text tells it.
+fn text_failure(raw: &str) -> Option<&'static str> {
+    if raw.contains("password authentication failed") {
+        return Some(START_AUTH_FAILED);
+    }
+    if raw.contains("Connection refused") || raw.contains("connection refused") {
+        return Some(START_REFUSED);
+    }
+    // Before the timeout of a connection below, whose text these two would
+    // match as well.
+    if raw.contains("lock timeout") {
+        return Some(START_LOCK_HELD);
+    }
+    if raw.contains("statement timeout") {
+        return Some(START_TOO_LONG);
+    }
+    if raw.contains("timeout") || raw.contains("Timed out") {
+        return Some(START_TIMED_OUT);
+    }
+    None
+}
+
 /// Strip connection `URLs` and credentials from `PostgreSQL` error messages
-/// so they are safe to display in the frontend.
+/// so they are safe to display in the frontend. It goes by the text, which
+/// is the server's in its language; a start goes by the code first
+/// ([`start_failure_message`]).
 fn sanitize_pg_error(raw: &str) -> String {
     // The app's own words, and nothing of the server's.
     if raw == db::postgres::SQL_ASCII_REFUSED {
         return raw.to_string();
     }
-    if raw.contains("password authentication failed") {
-        return "Authentication failed — check username and password.".to_string();
-    }
-    if raw.contains("Connection refused") || raw.contains("connection refused") {
-        return "Connection refused — check host and port.".to_string();
-    }
-    // Before the timeout of a connection below, whose text these two would
-    // match as well. They are the limits of `db::postgres::pool_options`,
-    // which a migration runs under like everything else.
-    if raw.contains("lock timeout") {
-        return "The database update could not get a lock that another session holds. \
-                Start ShellStation again; if it keeps happening, see ADMIN_GUIDE.md §7."
-            .to_string();
-    }
-    if raw.contains("statement timeout") {
-        return "A statement of the database update took longer than the server allows. \
-                See ADMIN_GUIDE.md §7 for giving the owning role more time."
-            .to_string();
-    }
-    if raw.contains("timeout") || raw.contains("Timed out") {
-        return "Connection timed out — check host, port, and firewall rules.".to_string();
+    if let Some(message) = text_failure(raw) {
+        return message.to_string();
     }
     if raw.contains("previously applied but has been modified")
         || (raw.contains("migration") && raw.contains("checksum"))
@@ -409,12 +499,10 @@ fn sanitize_pg_error(raw: &str) -> String {
             .to_string();
     }
     if raw.contains("relation") && raw.contains("does not exist") {
-        return "A required table is missing — migrations did not run successfully. \
-                See application logs for details."
-            .to_string();
+        return START_NO_TABLE.to_string();
     }
     if raw.contains("database") && raw.contains("does not exist") {
-        return "Database does not exist — check the database name.".to_string();
+        return START_NO_DATABASE.to_string();
     }
     // Fallback: generic message without leaking internals. Direct the user
     // to the logs since the real detail is there.
@@ -2565,7 +2653,8 @@ pub fn run() {
                             .await?;
                         // Before the migrations, so that a database the
                         // app does not use is left as it is.
-                        db::postgres::refuse_sql_ascii(&pool).await?;
+                        let encoding = db::postgres::read_encoding(&pool).await?;
+                        db::postgres::refuse_encoding(&encoding)?;
                         apply_postgres_migrations(&pool).await?;
                         Ok::<sqlx::PgPool, Box<dyn std::error::Error>>(pool)
                     }) {
@@ -2675,12 +2764,10 @@ pub fn run() {
                             // that gave up on a lock or on a long statement
                             // got past connecting, so it has its own text
                             // either way.
-                            let raw = e.to_string();
-                            let gave_up =
-                                raw.contains("lock timeout") || raw.contains("statement timeout");
-                            let refused = raw == db::postgres::SQL_ASCII_REFUSED;
+                            let gave_up = start_gave_up(&*e);
+                            let refused = e.to_string() == db::postgres::SQL_ASCII_REFUSED;
                             let safe_msg = if password_configured || gave_up || refused {
-                                sanitize_pg_error(&raw)
+                                start_failure_message(&*e)
                             } else {
                                 "PostgreSQL connection failed. Check your database \
                                  configuration in Settings."
@@ -3170,6 +3257,85 @@ mod tests {
         );
         assert!(statement.contains("took longer"), "{statement}");
         assert!(sanitize_pg_error("Timed out connecting").contains("timed out"));
+    }
+
+    /// A start knows what failed by the server's code and the kind of
+    /// error, whatever language they are written in, also inside a
+    /// migration's error.
+    #[test]
+    fn a_start_knows_a_failure_by_its_code() {
+        use db::postgres::tests::ServerError;
+        // The server's text in this fake is German.
+        let server = |code| sqlx::Error::Database(Box::new(ServerError(code)));
+        for (code, message) in [
+            ("28P01", START_AUTH_FAILED),
+            ("55P03", START_LOCK_HELD),
+            ("57014", START_TOO_LONG),
+            ("42P01", START_NO_TABLE),
+            ("3D000", START_NO_DATABASE),
+        ] {
+            let alone: Box<dyn std::error::Error> = Box::new(server(code));
+            assert_eq!(start_failure_message(&*alone), message);
+            let in_migration: Box<dyn std::error::Error> = Box::new(
+                sqlx::migrate::MigrateError::ExecuteMigration(server(code), 20_260_101_000_000),
+            );
+            assert_eq!(start_failure_message(&*in_migration), message);
+            let gave_up = [START_LOCK_HELD, START_TOO_LONG].contains(&message);
+            assert_eq!(start_gave_up(&*in_migration), gave_up, "{code}");
+        }
+        // Any other code: by the text, which here says nothing it knows.
+        let other: Box<dyn std::error::Error> = Box::new(server("23505"));
+        assert!(start_failure_message(&*other).contains("See application logs"));
+        assert!(!start_gave_up(&*other));
+
+        // The network, as Windows words it in German.
+        let io = |kind| -> Box<dyn std::error::Error> {
+            let e = std::io::Error::new(kind, "Es konnte keine Verbindung hergestellt werden");
+            Box::new(sqlx::Error::Io(e))
+        };
+        let refused = io(std::io::ErrorKind::ConnectionRefused);
+        assert_eq!(start_failure_message(&*refused), START_REFUSED);
+        let timed_out = io(std::io::ErrorKind::TimedOut);
+        assert_eq!(start_failure_message(&*timed_out), START_TIMED_OUT);
+        let pool: Box<dyn std::error::Error> = Box::new(sqlx::Error::PoolTimedOut);
+        assert_eq!(start_failure_message(&*pool), START_TIMED_OUT);
+
+        // What sqlx says in its own words, and the app's refusal, by text.
+        let missing: Box<dyn std::error::Error> =
+            Box::new(sqlx::migrate::MigrateError::VersionMissing(1));
+        assert!(start_failure_message(&*missing).contains("does not have"));
+        let encoding: Box<dyn std::error::Error> = db::postgres::SQL_ASCII_REFUSED.into();
+        assert_eq!(
+            start_failure_message(&*encoding),
+            db::postgres::SQL_ASCII_REFUSED
+        );
+        // Text that only reads like a lock is still one, as before.
+        let text: Box<dyn std::error::Error> = "canceling statement due to lock timeout".into();
+        assert!(start_gave_up(&*text));
+    }
+
+    /// A port nobody listens on, as a start meets it. The pool tries again
+    /// at a refusal, as for a server that is starting up, until its time is
+    /// up, and says only that: so the user is told that the connection
+    /// timed out, which the text of that error did not tell before.
+    #[tokio::test]
+    async fn a_start_knows_a_server_it_cannot_reach() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let options = sqlx::postgres::PgConnectOptions::new()
+            .host("127.0.0.1")
+            .port(port);
+        let e = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .acquire_timeout(std::time::Duration::from_secs(5))
+            .connect_with(options)
+            .await
+            .unwrap_err();
+        assert!(matches!(e, sqlx::Error::PoolTimedOut), "{e}");
+        let e: Box<dyn std::error::Error> = Box::new(e);
+        assert_eq!(start_failure_message(&*e), START_TIMED_OUT);
+        assert!(sanitize_pg_error(&e.to_string()).contains("See application logs"));
     }
 
     #[test]

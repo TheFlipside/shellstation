@@ -112,24 +112,31 @@ pub(crate) async fn refuse_sql_ascii<'e, E>(executor: E) -> Result<(), String>
 where
     E: sqlx::PgExecutor<'e>,
 {
-    let encoding: String =
-        sqlx::query_scalar("SELECT pg_catalog.current_setting('server_encoding')")
-            .fetch_one(executor)
-            .await
-            .map_err(|e| encoding_not_read(&e))?;
+    let encoding = read_encoding(executor)
+        .await
+        .map_err(failed("Failed to read the database's encoding"))?;
+    refuse_encoding(&encoding)
+}
+
+/// The database's encoding, for [`refuse_encoding`]. A start asks by this
+/// and not by [`refuse_sql_ascii`], so that the error is sqlx's, which it
+/// knows by its code (`start_failure_message`).
+pub(crate) async fn read_encoding<'e, E>(executor: E) -> Result<String, sqlx::Error>
+where
+    E: sqlx::PgExecutor<'e>,
+{
+    sqlx::query_scalar("SELECT pg_catalog.current_setting('server_encoding')")
+        .fetch_one(executor)
+        .await
+}
+
+/// [`SQL_ASCII_REFUSED`] where `encoding` is `SQL_ASCII`.
+pub(crate) fn refuse_encoding(encoding: &str) -> Result<(), String> {
     if encoding.eq_ignore_ascii_case("SQL_ASCII") {
         Err(SQL_ASCII_REFUSED.to_string())
     } else {
         Ok(())
     }
-}
-
-/// The error of [`refuse_sql_ascii`] where the encoding could not be read,
-/// with the server's text and not the app's own words for it ([`failed`]): a
-/// start, which is what asks, goes by that text for what it tells the user
-/// (`sanitize_pg_error`), and shows nothing else of it.
-fn encoding_not_read(e: &sqlx::Error) -> String {
-    format!("Failed to read the database's encoding: {e}")
 }
 
 /// What the user is told of a statement that another transaction kept from
@@ -2704,12 +2711,12 @@ impl DatabaseProvider for PostgresProvider {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// An error of the server, in the words of one that is set to German.
     #[derive(Debug)]
-    struct ServerError(&'static str);
+    pub(crate) struct ServerError(pub(crate) &'static str);
 
     impl std::fmt::Display for ServerError {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -2757,11 +2764,6 @@ mod tests {
         let text = told("23505");
         assert!(text.starts_with("Failed to rename folder: "), "{text}");
         assert!(text.ends_with("storniere Anfrage"), "{text}");
-        // A start reads the server's text itself.
-        for code in ["55P03", "57014"] {
-            let e = sqlx::Error::Database(Box::new(ServerError(code)));
-            assert!(encoding_not_read(&e).ends_with("storniere Anfrage"));
-        }
         let text = failed("Failed to get session")(sqlx::Error::RowNotFound);
         assert!(!text.contains(LOCK_HELD) && !text.contains(STATEMENT_STOPPED));
     }
