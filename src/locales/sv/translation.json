@@ -10,6 +10,9 @@
     "refresh": "Uppdatera",
     "sortAlphabetically": "Sortera alfabetiskt",
     "sharedFolder": "Delad",
+    "listedApart": "Innehållet finns under mappens eget resultat. Enter går dit.",
+    "expand": "Expandera",
+    "collapse": "Komprimera",
     "deletedNotShown": "Borttaget, men sessionslistan kunde inte läsas in igen och visar det fortfarande. ”Uppdatera” visar hur det ser ut nu.",
     "movedNotShown": "Flyttat, men sessionslistan kunde inte läsas in igen och visar fortfarande den gamla platsen. ”Uppdatera” visar var den är nu."
   },

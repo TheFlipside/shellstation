@@ -10,6 +10,9 @@
     "refresh": "刷新",
     "sortAlphabetically": "按字母顺序排列",
     "sharedFolder": "共享",
+    "listedApart": "其内容列在此文件夹自身的搜索结果下。按 Enter 键可转到该处。",
+    "expand": "展开",
+    "collapse": "折叠",
     "deletedNotShown": "已删除，但无法重新读取会话列表，列表仍显示该项。点击“刷新”可显示当前状态。",
     "movedNotShown": "已移动，但无法重新读取会话列表，列表仍显示原来的位置。点击“刷新”可显示当前位置。"
   },

@@ -189,6 +189,23 @@ export function rowSelector(id: string, of: string | null): string {
     : `${item}[data-result-of="${CSS.escape(of)}"]`;
 }
 
+/**
+ * The `id` of an item's row, the one `rowSelector` says. The tree names the
+ * selected row by it (`aria-activedescendant`), as the focus stays on the
+ * tree. With the type, as in PostgreSQL mode a folder and a session can have
+ * one ID.
+ */
+export function treeRowId(type: "folder" | "session", id: string, of: string | null): string {
+  return `tree-row-${type}-${id}${of === null ? "" : `-in-${of}`}`;
+}
+
+/**
+ * The `id` of the text that tells a screen reader of a folder listed by its
+ * name in the content of another one that a search found, that its own
+ * content is elsewhere. It is on the page once, in `SearchResults`.
+ */
+export const LISTED_APART_ID = "tree-listed-apart";
+
 /** Scrolls an item's row into view, the one `rowSelector` says. */
 export function scrollRowIntoView(id: string, of: string | null): void {
   document.querySelector<HTMLElement>(rowSelector(id, of))?.scrollIntoView({ block: "nearest" });
@@ -341,6 +358,7 @@ const DraggableFolder = memo(function DraggableFolder({
       <div
         ref={setNodeRef}
         {...listeners}
+        id={treeRowId("folder", folder.id, resultOf)}
         className={`tree-item tree-folder${isSelected ? " tree-item-selected" : ""}${marked}`}
         style={{ "--tree-depth": depth } as React.CSSProperties}
         data-item-id={folder.id}
@@ -367,7 +385,10 @@ const DraggableFolder = memo(function DraggableFolder({
           onContextMenu(e, folder.id, "folder");
         }}
         role="treeitem"
+        aria-level={depth + 1}
+        aria-selected={isSelected}
         aria-expanded={listedApart ? undefined : isExpanded ? "true" : "false"}
+        aria-describedby={listedApart ? LISTED_APART_ID : undefined}
         tabIndex={-1}
       >
         {listedApart ? (
@@ -385,8 +406,7 @@ const DraggableFolder = memo(function DraggableFolder({
             onPointerDown={(e) => {
               e.stopPropagation();
             }}
-            role="button"
-            aria-label={isExpanded ? "Collapse" : "Expand"}
+            aria-hidden="true"
           >
             {isExpanded ? "\u25BE" : "\u25B8"}
           </span>
@@ -440,6 +460,7 @@ const DraggableSession = memo(function DraggableSession({
     <div
       ref={setNodeRef}
       {...listeners}
+      id={treeRowId("session", session.id, resultOf)}
       style={
         { opacity: isDragging ? 0.4 : undefined, "--tree-depth": depth } as React.CSSProperties
       }
@@ -462,6 +483,8 @@ const DraggableSession = memo(function DraggableSession({
         onContextMenu(e, session.id, "session");
       }}
       role="treeitem"
+      aria-level={depth + 1}
+      aria-selected={isSelected}
       tabIndex={-1}
     >
       <span className="tree-icon">

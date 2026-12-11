@@ -16,7 +16,7 @@
  * `src/search.test.ts`.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { invoke } from "@tauri-apps/api/core";
 import { useSessionStore, type Folder, type Session } from "../stores/sessionStore";
 import { searchTree } from "../search";
@@ -482,6 +482,42 @@ describe("the keys in the search results", () => {
     expect(useSessionStore.getState().expandedFolderIds.size).toBe(0);
   });
 
+  it("have the tree say which row is selected, in the results and after them", async () => {
+    await renderSidebar();
+    await search("lab");
+    const tree = screen.getByRole("tree", { name: "sidebar.title" });
+    expect(tree.hasAttribute("aria-activedescendant")).toBe(false);
+    /** The row the tree names, which is the one shown as selected. */
+    const named = (): Element | null => {
+      const row = document.getElementById(tree.getAttribute("aria-activedescendant") ?? "");
+      expect(row?.getAttribute("aria-selected")).toBe("true");
+      expect(document.querySelectorAll('[aria-selected="true"]')).toHaveLength(1);
+      return row;
+    };
+
+    // A click leaves the focus on its row; with the first key the tree has it.
+    const [underLab, apart] = copies(labProd.id);
+    underLab.focus();
+    fireEvent.click(underLab);
+    expect(named()).toBe(underLab);
+    fireEvent.keyDown(underLab, { key: "ArrowDown" });
+    expect(tree).toHaveFocus();
+    expect(named()).toBe(apart);
+    pressInTree("ArrowUp");
+    expect(named()).toBe(underLab);
+
+    // In the tree the item has one row, whichever was selected here.
+    act(() => {
+      useSessionStore.setState({ expandedFolderIds: new Set([lab.id]) });
+    });
+    fireEvent.change(field(), { target: { value: "" } });
+    await waitFor(() => {
+      expect(useSessionStore.getState().searchResults).toBeNull();
+    });
+    expect(named()).toBe(copies(labProd.id)[0]);
+    expect(copies(labProd.id)).toHaveLength(1);
+  });
+
   it("open and close a folder as the results show it, and go to the folder's row", async () => {
     await renderSidebar();
     await search("prod");
@@ -590,11 +626,27 @@ describe("the keys in the search results", () => {
     await search("lab");
     // Selected under Lab; Lab is then closed here, which hides that row.
     fireEvent.click(copies(labProd.id)[0]);
-    fireEvent.click(within(copies(lab.id)[0]).getByRole("button", { name: "Collapse" }));
+    fireEvent.click(copies(lab.id)[0].querySelector(".tree-chevron") ?? document.body);
     expect(rows()).toEqual(["0:Lab", "0:lab-prod"]);
     expect(selectedRows()).toEqual([]);
 
     expectInert();
+  });
+
+  it("go on in the tree from a session whose ID a folder has", async () => {
+    const twin = folder(labProd.id, "Twin lab");
+    stored = { folders: [lab, twin], sessions: [labProd] };
+    await renderSidebar();
+    act(() => {
+      useSessionStore.setState({ expandedFolderIds: new Set([lab.id]) });
+    });
+    expect(rows()).toEqual(["0:Lab", "1:lab-prod", "0:Twin lab"]);
+    pressInTree("ArrowUp");
+    expect(selectedRows()).toEqual(["0:Twin lab"]);
+    pressInTree("ArrowUp");
+    expect(selectedRows()).toEqual(["1:lab-prod"]);
+    pressInTree("ArrowUp");
+    expect(selectedRows()).toEqual(["0:Lab"]);
   });
 
   it("do nothing to a session whose ID a listed folder has", async () => {

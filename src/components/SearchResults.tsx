@@ -1,4 +1,5 @@
 import React, { useMemo } from "react";
+import { useTranslation } from "react-i18next";
 import type { Folder, Session } from "../stores/sessionStore";
 import { useSessionStore } from "../stores/sessionStore";
 import {
@@ -9,7 +10,7 @@ import {
   listedName,
   pathNameAsWritten,
 } from "../displayText";
-import { SessionTree, type TreeIndex } from "./SessionTree";
+import { LISTED_APART_ID, SessionTree, treeRowId, type TreeIndex } from "./SessionTree";
 import { FolderIcon, SharedFolderIcon, SessionIconComponent } from "./SessionIcons";
 
 /** What stands between the names of a folder's path. */
@@ -219,6 +220,7 @@ export function SearchResults({
   onContextMenu,
   onSessionDoubleClick,
 }: SearchResultsProps): React.JSX.Element {
+  const { t } = useTranslation();
   const { selectedItemId, selectedItemType, selectedIn, selectItem } = useSessionStore();
   // An item at its row of its own; the same item can be listed in a folder's
   // content as well, where its row is selected apart from this one. These
@@ -237,13 +239,13 @@ export function SearchResults({
     <>
       {foundFolders.map((folder) => {
         const open = !closedFolderIds.has(folder.id);
+        const isSelected = selected === folder.id && selectedItemType === "folder";
         const path = folderPath(folder, byId);
         return (
           <div key={folder.id}>
             <div
-              className={`tree-item tree-folder${
-                selected === folder.id && selectedItemType === "folder" ? " tree-item-selected" : ""
-              }`}
+              id={treeRowId("folder", folder.id, null)}
+              className={`tree-item tree-folder${isSelected ? " tree-item-selected" : ""}`}
               style={{ "--tree-depth": 0 } as React.CSSProperties}
               data-item-id={folder.id}
               onClick={() => {
@@ -261,6 +263,8 @@ export function SearchResults({
                 onContextMenu(e, folder.id, "folder");
               }}
               role="treeitem"
+              aria-level={1}
+              aria-selected={isSelected}
               aria-expanded={open ? "true" : "false"}
               tabIndex={-1}
             >
@@ -273,8 +277,7 @@ export function SearchResults({
                 onMouseDown={(e) => {
                   e.stopPropagation();
                 }}
-                role="button"
-                aria-label={open ? "Collapse" : "Expand"}
+                aria-hidden="true"
               >
                 {String.fromCodePoint(open ? 0x25be : 0x25b8)}
               </span>
@@ -308,6 +311,7 @@ export function SearchResults({
       {foundSessions.map((s) => (
         <div
           key={s.id}
+          id={treeRowId("session", s.id, null)}
           data-item-id={s.id}
           className={`tree-item tree-session${
             selected === s.id && selectedItemType === "session" ? " tree-item-selected" : ""
@@ -324,6 +328,8 @@ export function SearchResults({
             onContextMenu(e, s.id, "session");
           }}
           role="treeitem"
+          aria-level={1}
+          aria-selected={selected === s.id && selectedItemType === "session"}
           tabIndex={-1}
         >
           <span className="tree-icon">
@@ -335,6 +341,9 @@ export function SearchResults({
           <span className="tree-meta">{hostAsWritten(s.hostname)}</span>
         </div>
       ))}
+      <span id={LISTED_APART_ID} hidden>
+        {t("sidebar.listedApart")}
+      </span>
     </>
   );
 }

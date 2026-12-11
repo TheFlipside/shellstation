@@ -10,6 +10,9 @@
     "refresh": "Aktualisieren",
     "sortAlphabetically": "Alphabetisch sortieren",
     "sharedFolder": "Freigegeben",
+    "listedApart": "Der Inhalt steht unter dem eigenen Ergebnis dieses Ordners. Die Eingabetaste führt dorthin.",
+    "expand": "Aufklappen",
+    "collapse": "Zuklappen",
     "deletedNotShown": "Gelöscht, aber die Sitzungsliste konnte nicht neu gelesen werden und zeigt es noch. „Aktualisieren“ zeigt den jetzigen Stand.",
     "movedNotShown": "Verschoben, aber die Sitzungsliste konnte nicht neu gelesen werden und zeigt noch den alten Platz. „Aktualisieren“ zeigt, wo es jetzt ist."
   },

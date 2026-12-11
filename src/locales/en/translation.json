@@ -10,6 +10,9 @@
     "refresh": "Refresh",
     "sortAlphabetically": "Sort Alphabetically",
     "sharedFolder": "Shared",
+    "listedApart": "Its content is listed under this folder's own result. Enter goes there.",
+    "expand": "Expand",
+    "collapse": "Collapse",
     "deletedNotShown": "Deleted, but the session list could not be read again and still shows it. Refresh shows what is there now.",
     "movedNotShown": "Moved, but the session list could not be read again and still shows the old place. Refresh shows where it is now."
   },

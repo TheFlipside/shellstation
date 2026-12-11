@@ -10,6 +10,9 @@
     "refresh": "Actualizar",
     "sortAlphabetically": "Ordenar alfabéticamente",
     "sharedFolder": "Compartido",
+    "listedApart": "Su contenido aparece en el resultado propio de esta carpeta. Intro lleva allí.",
+    "expand": "Expandir",
+    "collapse": "Contraer",
     "deletedNotShown": "Eliminado, pero la lista de sesiones no se pudo volver a leer y aún lo muestra. «Actualizar» muestra el estado actual.",
     "movedNotShown": "Movido, pero la lista de sesiones no se pudo volver a leer y aún muestra el lugar anterior. «Actualizar» muestra dónde está ahora."
   },

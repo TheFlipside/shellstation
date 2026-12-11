@@ -16,7 +16,7 @@
  * than what it finds and what is in that.
  */
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { fireEvent, render, screen, within } from "@testing-library/react";
+import { fireEvent, render, screen } from "@testing-library/react";
 import { DndContext } from "@dnd-kit/core";
 import { useSessionStore, type Folder, type Session } from "../stores/sessionStore";
 import {
@@ -106,6 +106,13 @@ const onContextMenu = vi.fn();
 const onSessionDoubleClick = vi.fn();
 const onTreeKeyDown = vi.fn();
 const onDragStart = vi.fn();
+
+/** The arrow that opens and closes a folder, which a screen reader is not told of. */
+function chevron(of: HTMLElement): HTMLElement {
+  const arrow = of.querySelector<HTMLElement>(".tree-chevron");
+  if (!arrow) throw new Error("no chevron");
+  return arrow;
+}
 
 function renderResults(
   foundFolders: Folder[],
@@ -468,7 +475,12 @@ describe("SearchResults", () => {
     const [inside, apart] = copies(eu.id);
     // Under the other folder it neither opens nor says that it could.
     expect(inside.hasAttribute("aria-expanded")).toBe(false);
-    expect(within(inside).queryByRole("button")).toBeNull();
+    expect(chevron(inside).textContent).toBe("");
+    // It says where its content is, and so does no other row.
+    expect(inside).toHaveAccessibleDescription("sidebar.listedApart");
+    for (const other of screen.getAllByRole("treeitem").filter((r) => r !== inside)) {
+      expect(other).not.toHaveAccessibleDescription();
+    }
     fireEvent.doubleClick(inside);
     expect(useSessionStore.getState().expandedFolderIds).toEqual(new Set([eu.id]));
     expect(onToggleFolder).not.toHaveBeenCalled();
@@ -480,6 +492,29 @@ describe("SearchResults", () => {
     expect(apart.getAttribute("aria-expanded")).toBe("true");
     fireEvent.doubleClick(apart);
     expect(onToggleFolder).toHaveBeenCalledExactlyOnceWith(eu.id);
+  });
+
+  it("names each row by what it shows, and says how deep it is and which is selected", () => {
+    renderResults([production], [prodDb]);
+    fireEvent.click(copies(prodDb.id)[0]);
+
+    const said = screen
+      .getAllByRole("treeitem")
+      .map((r) => [r.getAttribute("aria-level"), r.getAttribute("aria-selected")]);
+    expect(said).toEqual([
+      ["1", "false"],
+      ["2", "false"],
+      ["2", "false"],
+      ["2", "true"],
+      ["1", "false"],
+    ]);
+    // The arrow is no part of a folder's name.
+    expect(row(eu.id)).toHaveAccessibleName("EU prod");
+    // Without a layout there is no space between the name and the host.
+    expect(row(web.id)).toHaveAccessibleName("webweb.example");
+    // An item listed twice has two rows, told apart by their IDs.
+    const ids = screen.getAllByRole("treeitem").map((r) => r.id);
+    expect(new Set(ids).size).toBe(ids.length);
   });
 
   it("lists a chain of folders that were all found once each, not once for every folder", () => {
@@ -501,7 +536,7 @@ describe("SearchResults", () => {
 
     // Opening one here opens it in the tree, as it is the same folder.
     const inside = row(eu.id);
-    fireEvent.click(within(inside).getByRole("button", { name: "Expand" }));
+    fireEvent.click(chevron(inside));
     expect(useSessionStore.getState().expandedFolderIds.has(eu.id)).toBe(true);
     expect(rows()).toEqual(["0:Production", "1:EU prod", "2:eu-gw", "1:web", "1:prod-db"]);
     expect(onToggleFolder).not.toHaveBeenCalled();
@@ -512,7 +547,7 @@ describe("SearchResults", () => {
 
     expect(rows()).toEqual(["0:Production", "0:Lab", "1:lab-prod", "0:lab-prod"]);
     expect(row(production.id).getAttribute("aria-expanded")).toBe("false");
-    expect(within(row(production.id)).getByRole("button", { name: "Expand" })).toBeTruthy();
+    expect(chevron(row(production.id)).textContent).toBe(String.fromCodePoint(0x25b8));
   });
 
   it("opens a folder that was found whatever it is in the tree, and leaves the tree alone", () => {
@@ -521,7 +556,7 @@ describe("SearchResults", () => {
     expect(rows()).toContain("1:web");
 
     const found = row(production.id);
-    fireEvent.click(within(found).getByRole("button", { name: "Collapse" }));
+    fireEvent.click(chevron(found));
     expect(onToggleFolder).toHaveBeenCalledExactlyOnceWith(production.id);
     fireEvent.doubleClick(found);
     expect(onToggleFolder).toHaveBeenCalledTimes(2);

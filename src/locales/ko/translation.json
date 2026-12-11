@@ -10,6 +10,9 @@
     "refresh": "새로고침",
     "sortAlphabetically": "알파벳순 정렬",
     "sharedFolder": "공유",
+    "listedApart": "내용은 이 폴더 자체의 검색 결과 아래에 표시됩니다. Enter 키를 누르면 이동합니다.",
+    "expand": "펼치기",
+    "collapse": "접기",
     "deletedNotShown": "삭제했지만 세션 목록을 다시 읽지 못해 아직 표시됩니다. '새로고침'을 누르면 현재 상태가 표시됩니다.",
     "movedNotShown": "이동했지만 세션 목록을 다시 읽지 못해 이전 위치가 그대로 표시됩니다. '새로고침'을 누르면 현재 위치가 표시됩니다."
   },

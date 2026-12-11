@@ -10,6 +10,9 @@
     "refresh": "Yenile",
     "sortAlphabetically": "Alfabetik sırala",
     "sharedFolder": "Paylaşılan",
+    "listedApart": "İçeriği, bu klasörün kendi sonucunun altında listelenir. Enter oraya götürür.",
+    "expand": "Genişlet",
+    "collapse": "Daralt",
     "deletedNotShown": "Silindi, ancak oturum listesi yeniden okunamadı ve hâlâ gösteriyor. “Yenile” şimdiki durumu gösterir.",
     "movedNotShown": "Taşındı, ancak oturum listesi yeniden okunamadı ve hâlâ eski yeri gösteriyor. “Yenile” şimdiki yerini gösterir."
   },

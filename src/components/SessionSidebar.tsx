@@ -28,6 +28,7 @@ import {
   flattenVisibleItems,
   reachableFolderIds as reachableFolders,
   scrollRowIntoView,
+  treeRowId,
   type TreeDrag,
 } from "./SessionTree";
 import {
@@ -451,6 +452,7 @@ export function SessionSidebar(): React.JSX.Element {
     [folders, sessions, treeIndex, expandedFolderIds, isPgMode, pgUser],
   );
   const searching = searchResults !== null;
+  const selectedSession = selectedItemType === "session" ? selectedItemId : null;
 
   // Carries out a drop, from the pointer or from the keys, and shows what
   // was moved where it is now.
@@ -700,6 +702,10 @@ export function SessionSidebar(): React.JSX.Element {
       const key = e.key;
       const arrow = ["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"].includes(key);
       if (key !== "Enter" && key !== "F2" && key !== "Delete" && !arrow) return;
+      // A click leaves the focus on the row clicked. The tree has it from
+      // the first key on, since it says which row is selected, and the row
+      // that was clicked soon is not.
+      treeRef.current?.focus({ preventScroll: true });
 
       // What the search results list, and where the selection is among it.
       // By its type as well: a folder and a session are rows of two tables,
@@ -817,7 +823,7 @@ export function SessionSidebar(): React.JSX.Element {
       if (visible.length === 0) return;
 
       const currentIdx = selectedItemId
-        ? visible.findIndex((item) => item.id === selectedItemId)
+        ? visible.findIndex((item) => item.id === selectedItemId && item.type === selectedItemType)
         : -1;
 
       if (key === "ArrowDown") {
@@ -1588,6 +1594,15 @@ export function SessionSidebar(): React.JSX.Element {
             dropMark?.kind === "end" ? " sidebar-tree-drop-end" : ""
           }`}
           role="tree"
+          aria-label={t("sidebar.title")}
+          // The keys move the selection and not the focus: this is what has
+          // a screen reader say the row that is selected. In the tree an
+          // item has the one row, wherever a search had selected it.
+          aria-activedescendant={
+            selectedItemId !== null && selectedItemType !== null
+              ? treeRowId(selectedItemType, selectedItemId, searchResults ? selectedIn : null)
+              : undefined
+          }
           tabIndex={0}
           onKeyDown={handleTreeKeyDown}
           ref={treeRef}
@@ -1626,6 +1641,7 @@ export function SessionSidebar(): React.JSX.Element {
                   setSharedExpanded((v) => !v);
                 }}
                 role="treeitem"
+                aria-level={1}
                 aria-expanded={sharedExpanded ? "true" : "false"}
                 tabIndex={-1}
               >
@@ -1644,7 +1660,7 @@ export function SessionSidebar(): React.JSX.Element {
                   }}
                   role="button"
                   tabIndex={0}
-                  aria-label={sharedExpanded ? "Collapse" : "Expand"}
+                  aria-label={t(sharedExpanded ? "sidebar.collapse" : "sidebar.expand")}
                 >
                   {sharedExpanded ? "\u25BE" : "\u25B8"}
                 </span>
@@ -1655,7 +1671,8 @@ export function SessionSidebar(): React.JSX.Element {
                 orphanShared.map((s) => (
                   <div
                     key={s.id}
-                    className={`tree-item tree-session ${selectedItemId === s.id ? "tree-item-selected" : ""}`}
+                    id={treeRowId("session", s.id, null)}
+                    className={`tree-item tree-session ${selectedSession === s.id ? "tree-item-selected" : ""}`}
                     style={{ "--tree-depth": 1 } as React.CSSProperties}
                     data-item-id={s.id}
                     onClick={() => {
@@ -1670,6 +1687,8 @@ export function SessionSidebar(): React.JSX.Element {
                       handleContextMenu(e, s.id, "session");
                     }}
                     role="treeitem"
+                    aria-level={2}
+                    aria-selected={selectedSession === s.id}
                     tabIndex={-1}
                   >
                     <span className="tree-icon">
