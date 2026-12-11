@@ -487,7 +487,13 @@ export const useSessionStore = create<SessionState>((set, get) => ({
     const prev = get().lastFingerprint;
     if (fp.hash !== prev) {
       set({ lastFingerprint: fp.hash });
-      await get().loadAll();
+      try {
+        await get().loadAll();
+      } catch (err) {
+        // The change is not shown yet, so the next check has to find it again.
+        if (get().lastFingerprint === fp.hash) set({ lastFingerprint: prev });
+        throw err;
+      }
     }
   },
 

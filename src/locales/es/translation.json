@@ -587,7 +587,8 @@
     "delete": "Eliminar",
     "cancel": "Cancelar",
     "save": "Guardar",
-    "closeAllNotifications": "Cerrar todas ({{count}})"
+    "closeAllNotifications": "Cerrar todas ({{count}})",
+    "databaseBusy": "Otro cambio en los mismos datos de la base de datos aún no ha terminado. Inténtelo de nuevo en un momento."
   },
   "userIdent": {
     "promptTitle": "Establecer identidad de usuario",

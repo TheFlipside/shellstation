@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import { useTranslation } from "react-i18next";
 import { DialogKeys } from "./DialogKeys";
+import { backendMessage } from "../backendMessage";
 import { hostAsWritten, listedName, messageAsWritten } from "../displayText";
 import { readOwnLogin, writeOwnLogin, type OwnLogin } from "../ownLogin";
 import type { Folder, Session } from "../stores/sessionStore";
@@ -480,12 +481,12 @@ export function SessionDialog({
           </fieldset>
           {notRead && (
             <p className="dialog-error" role="alert">
-              {t("session.loginNotRead", { error: notRead })}
+              {t("session.loginNotRead", { error: backendMessage(notRead, t) })}
             </p>
           )}
           {(error || notSaved) && (
             <p className="dialog-error" role="alert">
-              {error || notSaved}
+              {error || backendMessage(notSaved, t)}
             </p>
           )}
           <div className="dialog-actions">

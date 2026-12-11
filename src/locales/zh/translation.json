@@ -587,7 +587,8 @@
     "delete": "删除",
     "cancel": "取消",
     "save": "保存",
-    "closeAllNotifications": "全部关闭 ({{count}})"
+    "closeAllNotifications": "全部关闭 ({{count}})",
+    "databaseBusy": "数据库中对相同数据的另一项更改尚未完成。请稍后重试。"
   },
   "userIdent": {
     "promptTitle": "设置用户身份",

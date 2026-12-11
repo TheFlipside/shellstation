@@ -587,7 +587,8 @@
     "delete": "Usuń",
     "cancel": "Anuluj",
     "save": "Zapisz",
-    "closeAllNotifications": "Zamknij wszystkie ({{count}})"
+    "closeAllNotifications": "Zamknij wszystkie ({{count}})",
+    "databaseBusy": "Inna zmiana tych samych danych w bazie danych nie została jeszcze zakończona. Spróbuj ponownie za chwilę."
   },
   "userIdent": {
     "promptTitle": "Ustaw tożsamość użytkownika",

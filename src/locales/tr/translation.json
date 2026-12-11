@@ -587,7 +587,8 @@
     "delete": "Sil",
     "cancel": "İptal",
     "save": "Kaydet",
-    "closeAllNotifications": "Tümünü kapat ({{count}})"
+    "closeAllNotifications": "Tümünü kapat ({{count}})",
+    "databaseBusy": "Veritabanındaki aynı veriler üzerinde başka bir değişiklik henüz tamamlanmadı. Lütfen birazdan yeniden deneyin."
   },
   "userIdent": {
     "promptTitle": "Kullanıcı kimliğini ayarla",

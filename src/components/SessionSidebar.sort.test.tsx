@@ -4,7 +4,9 @@
  *
  * The contract pinned here: each sends its command and reads the tree again.
  * One that fails says so in a toast, and the tree is read again then as
- * well, since the user's own items can be in their new order by then.
+ * well, since the user's own items can be in their new order by then. And a
+ * tree that cannot be read, at the start or at Refresh, says so too: it looks
+ * like one with nothing in it.
  */
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
@@ -147,5 +149,23 @@ describe.each(sorts)("sorting $what", ({ start, command, args }) => {
     await waitFor(() => {
       expect(toasts()).toEqual(["the list's"]);
     });
+  });
+});
+
+describe("a tree that cannot be read", () => {
+  it("is told at the start, and again at Refresh, which shows it once it can be", async () => {
+    listFailure = "the table is locked";
+    render(<SessionSidebar />);
+    await waitFor(() => {
+      expect(toasts()).toEqual(["the table is locked"]);
+    });
+    fireEvent.click(screen.getByTitle("sidebar.refresh"));
+    await waitFor(() => {
+      expect(toasts()).toHaveLength(2);
+    });
+    listFailure = null;
+    fireEvent.click(screen.getByTitle("sidebar.refresh"));
+    expect(await screen.findByText("lab")).toBeInTheDocument();
+    expect(toasts()).toHaveLength(2);
   });
 });

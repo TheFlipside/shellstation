@@ -82,7 +82,7 @@ const MAX_ERROR_CHARS = 300;
 /**
  * Show why the backend did not do what was asked: refused to save a folder
  * or session, which it does for a name or host it does not take and whose
- * dialog has closed by then, or could not sort or delete.
+ * dialog has closed by then, or could not sort or delete, or read the tree.
  */
 const toastFailure = (err: unknown): void => {
   const msg = err instanceof Error ? err.message : String(err);
@@ -309,7 +309,8 @@ export function SessionSidebar(): React.JSX.Element {
   const loadLoginSequences = useLoginSequenceStore((s) => s.loadAll);
 
   useEffect(() => {
-    loadAll().catch(noop);
+    // Told, as a tree that could not be read looks like one with nothing in it.
+    loadAll().catch(toastFailure);
     loadHighlightProfiles().catch(noop);
     loadCredentialProfiles().catch(noop);
     loadLoginSequences().catch(noop);
@@ -1548,7 +1549,7 @@ export function SessionSidebar(): React.JSX.Element {
             className="sidebar-btn"
             title={t("sidebar.refresh")}
             onClick={() => {
-              loadAll().catch(noop);
+              loadAll().catch(toastFailure);
             }}
           >
             {"\u21BB"}

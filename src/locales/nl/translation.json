@@ -587,7 +587,8 @@
     "delete": "Verwijderen",
     "cancel": "Annuleren",
     "save": "Opslaan",
-    "closeAllNotifications": "Alles sluiten ({{count}})"
+    "closeAllNotifications": "Alles sluiten ({{count}})",
+    "databaseBusy": "Een andere wijziging van dezelfde gegevens in de database is nog niet voltooid. Probeer het zo meteen opnieuw."
   },
   "userIdent": {
     "promptTitle": "Gebruikersidentiteit instellen",

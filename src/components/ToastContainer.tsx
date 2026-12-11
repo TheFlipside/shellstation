@@ -2,6 +2,7 @@ import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { useToastStore, type Toast } from "../stores/toastStore";
 import { useSettingsStore } from "../stores/settingsStore";
+import { backendMessage } from "../backendMessage";
 import { messageAsWritten } from "../displayText";
 import { useDialogOver } from "./DialogKeys";
 
@@ -12,6 +13,7 @@ import { useDialogOver } from "./DialogKeys";
  * waits no longer.
  */
 function ToastItem({ toast, waits }: { toast: Toast; waits: boolean }): React.JSX.Element {
+  const { t } = useTranslation();
   const removeToast = useToastStore((s) => s.removeToast);
   const autoDismiss = useSettingsStore((s) => s.toastAutoDismiss);
   const dismissSeconds = useSettingsStore((s) => s.toastDismissSeconds);
@@ -32,7 +34,7 @@ function ToastItem({ toast, waits }: { toast: Toast; waits: boolean }): React.JS
 
   return (
     <div className={`toast toast-${toast.level}`}>
-      <span className="toast-message">{messageAsWritten(toast.message)}</span>
+      <span className="toast-message">{messageAsWritten(backendMessage(toast.message, t))}</span>
       <button
         type="button"
         className="toast-close"

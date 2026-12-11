@@ -132,6 +132,12 @@ All notable changes to this project are documented in this file.
 
   Nothing else changes in how the tree looks or is used. A dragged folder is dimmed with what it lists, as before, though now row by row. Pre-existing. Covered by new tests (`SessionTree.test.tsx`, `SessionSidebar.delete.test.tsx`), one with a chain of 2,000 open folders, which ran out of stack before. Tried in Edge, whose engine the app uses on Windows, with the sidebar on a page of its own: the old tree showed a chain of 500 and left the page empty at 1,000, and the new one shows 5,000, where the first folder can be closed. Opening and closing a folder among 10,500 rows takes about as long as before. Not tried in the app itself, nor on Linux or macOS.
 
+- **A change that another one keeps waiting says so, and to try again.** Listed under **Known issues** until now. In PostgreSQL mode a change that needs a lock someone else holds gives up after 5 seconds, and the window showed the server's own message for it, such as `Failed to rename folder: … canceling statement due to lock timeout`, in English or in the server's language. It now says, in the app's language, that another change to the same data in the database is not finished yet, and to try again in a moment. That also goes for a change that the server ends because it and another one each wait for the other. The server's message is in the application log. Where the message is about one item of several, as in a data import, the item is still named.
+
+  **A session list that cannot be read is told as well.** With the whole table locked, the app started with an empty list, without a word, and Refresh did nothing that showed; the admin guide said that an error is shown, which it now is. And where the automatic refresh found a change but could not read the list, it did not try again until something else changed; the next check now does.
+
+  What is left is under **Known issues**. Pre-existing. Covered by new tests in the backend and the window, and tried against a PostgreSQL server with locks held on purpose, up to the message the backend sends. Not tried in the app itself.
+
 ### Known issues
 
 Issues that are still to be addressed. Those that are kept as they are, by decision or because the app cannot prevent them, and are not to be fixed, are in `KNOWN_ISSUES.md`; a mention of **Known issues** in an earlier entry of this file can be to one that is there now.
@@ -178,8 +184,6 @@ Issues that are still to be addressed. Those that are kept as they are, by decis
 
 - In PostgreSQL mode, the primary key of `folders` and of `sessions` is checked without row-level security, as every unique constraint is. A role that adds a row under an ID that is taken is refused by it, also where the row of that ID is one the role cannot see, so the refusal tells whether a folder or session with a given ID exists. The foreign key of the central `credentials` table, which the app does not use and which has no row-level security, gives the same answer for a session to a role that adds a row there. IDs are random, so this confirms an ID someone already has and finds none. The jump host fix closed the same answer where the foreign key of a jump host gave it. Pre-existing; found by the pre-commit audit of the jump host fix.
 
-- In PostgreSQL mode, a change that fails because of a held lock shows PostgreSQL's own message, such as `Failed to rename folder: … canceling statement due to lock timeout`, in English and without saying that it can be tried again. Left as it is for now; found while fixing the lock waits.
-
 - On Windows, any user of the machine who can read the system-wide `known_hosts` can still hide its revocations from a user whose ShellStation has nothing stored from it (see **Fixed** of 0.40.0). That is the case when:
   - the user's ShellStation has never read the file whole, such as for a new user, or
   - nothing could be stored: there is no local data directory, or writing failed, both of which are logged.
@@ -198,6 +202,8 @@ Issues that are still to be addressed. Those that are kept as they are, by decis
   - **Keeping the file open while the app runs.** This would stop administrators' `Set-Content` and `move /y` on the file, and would not help a user whose ShellStation has not read it yet.
 
   Found by the pre-commit audit of the system-wide `known_hosts` change, and narrowed by the fix under **Fixed** of 0.40.0.
+
+- In PostgreSQL mode, a statement that the server ends because it took too long, after a minute or the server's own limit, still shows the server's message, such as `canceling statement due to statement timeout`, in English or in the server's language. That can be a held lock as well, where the server's limit for a statement is shorter than the 5 seconds the app waits for a lock. The server's code does not tell the two apart, and trying again helps only with the lock. Pre-existing; found while giving held locks a message of their own (see **Fixed**).
 
 - In PostgreSQL mode a role that shares more folders or sessions than the app reads of other users' rows, 16 MiB of text for the folders and 64 MiB for the sessions (see **Fixed** of 0.50.0), keeps the shared rows of other users that come after its own out of every user's tree, search and connect. Other users' rows count by their place and name, so a role whose rows come first takes the amounts for itself; no user's own rows are left out, and the application log says how many rows were. Nothing limits how much a role may share. Closing it takes an amount for each owner, or a limit on what a role may share. The amounts are also what is read of the text, and the app holds that more than once, as rows, as the window's data and as JSON between the two. Pre-existing in kind, as a role could keep every user from reading the tree before; found by the pre-commit audit of the row limits.
 

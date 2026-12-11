@@ -116,11 +116,44 @@ where
         sqlx::query_scalar("SELECT pg_catalog.current_setting('server_encoding')")
             .fetch_one(executor)
             .await
-            .map_err(|e| format!("Failed to read the database's encoding: {e}"))?;
+            .map_err(failed("Failed to read the database's encoding"))?;
     if encoding.eq_ignore_ascii_case("SQL_ASCII") {
         Err(SQL_ASCII_REFUSED.to_string())
     } else {
         Ok(())
+    }
+}
+
+/// What the user is told of a statement that another transaction kept from
+/// its lock, in place of the server's text: that says neither what happened
+/// nor that trying again helps, and is in the server's language.
+///
+/// The window knows this sentence and shows it in the app's language
+/// (`src/backendMessage.ts`), so the two have to be the same; a test there
+/// compares them.
+pub(crate) const LOCK_HELD: &str =
+    "Another change to the same data in the database is not finished yet. Please try again in a moment.";
+
+/// Whether `e` is the server's word that a statement gave up on a lock
+/// (`lock_not_available`, at the `lock_timeout` of [`SESSION_TIMEOUTS`]) or was
+/// ended because it and another each waited for the other
+/// (`deadlock_detected`). By the code, as the text is in the server's
+/// language.
+fn lock_was_held(e: &sqlx::Error) -> bool {
+    matches!(e, sqlx::Error::Database(db) if matches!(db.code().as_deref(), Some("55P03" | "40P01")))
+}
+
+/// The message for the user of a statement that failed, under `what`. For one
+/// that could not get a lock it is [`LOCK_HELD`], and the server's text goes
+/// to the application log.
+pub(crate) fn failed(what: &'static str) -> impl Fn(sqlx::Error) -> String {
+    move |e| {
+        if lock_was_held(&e) {
+            tracing::warn!("{what}: {e}");
+            format!("{what}: {LOCK_HELD}")
+        } else {
+            format!("{what}: {e}")
+        }
     }
 }
 
@@ -155,7 +188,7 @@ pub(crate) async fn limit_statement_time(
     )
     .fetch_one(&mut *conn)
     .await
-    .map_err(|e| format!("Failed to read the statement timeout: {e}"))?;
+    .map_err(failed("Failed to read the statement timeout"))?;
     // `0` is no limit; so is anything that is no number.
     let current = current.parse::<i64>().unwrap_or(0);
     if current > 0 && current <= limit_ms {
@@ -165,7 +198,7 @@ pub(crate) async fn limit_statement_time(
         .bind(limit_ms.to_string())
         .execute(&mut *conn)
         .await
-        .map_err(|e| format!("Failed to set the statement timeout: {e}"))?;
+        .map_err(failed("Failed to set the statement timeout"))?;
     Ok(())
 }
 
@@ -226,7 +259,7 @@ where
     .bind(keeps.map(|id| id.to_string()))
     .fetch_one(executor)
     .await
-    .map_err(|e| format!("Failed to check jump host ownership: {e}"))?;
+    .map_err(failed("Failed to check jump host ownership"))?;
     if allowed {
         Ok(())
     } else {
@@ -664,13 +697,11 @@ fn note_left_out(table: &str, budget: i64, last: &AtomicI64, seen: i64, read: us
 /// counted them, or as `count` counts them where there is no row.
 async fn seen_rows(pool: &PgPool, rows: &[PgRow], count: &'static str) -> DbResult<i64> {
     match rows.first() {
-        Some(row) => row
-            .try_get("seen")
-            .map_err(|e| format!("Failed to count rows: {e}")),
+        Some(row) => row.try_get("seen").map_err(failed("Failed to count rows")),
         None => sqlx::query_scalar(count)
             .fetch_one(pool)
             .await
-            .map_err(|e| format!("Failed to count rows: {e}")),
+            .map_err(failed("Failed to count rows")),
     }
 }
 
@@ -704,7 +735,7 @@ async fn lock_own_sessions(conn: &mut sqlx::PgConnection, folder: &str) -> DbRes
     .bind(folder)
     .fetch_all(&mut *conn)
     .await
-    .map_err(|e| format!("Failed to lock sessions for reorder: {e}"))?;
+    .map_err(failed("Failed to lock sessions for reorder"))?;
     Ok(())
 }
 
@@ -719,7 +750,7 @@ async fn lock_own_folders(conn: &mut sqlx::PgConnection, parent: Option<&str>) -
     .bind(parent)
     .fetch_all(&mut *conn)
     .await
-    .map_err(|e| format!("Failed to lock folders for reorder: {e}"))?;
+    .map_err(failed("Failed to lock folders for reorder"))?;
     Ok(())
 }
 
@@ -759,7 +790,7 @@ async fn number_own_folders(
         .bind(parent)
         .execute(&mut *conn)
         .await
-        .map_err(|e| format!("Failed to reorder folders: {e}"))?;
+        .map_err(failed("Failed to reorder folders"))?;
     Ok(())
 }
 
@@ -776,7 +807,7 @@ async fn number_own_sessions(
         .bind(folder)
         .execute(&mut *conn)
         .await
-        .map_err(|e| format!("Failed to reorder sessions: {e}"))?;
+        .map_err(failed("Failed to reorder sessions"))?;
     Ok(())
 }
 
@@ -892,7 +923,7 @@ pub(crate) async fn lock_own_sessions_below(
         .bind(jump_host)
         .fetch_all(conn)
         .await
-        .map_err(|e| format!("Failed to lock sessions: {e}"))?;
+        .map_err(failed("Failed to lock sessions"))?;
     Ok(locked
         .into_iter()
         .filter_map(|(id, below)| below.then_some(id))
@@ -1032,11 +1063,10 @@ fn try_failed(what: &'static str) -> impl Fn(sqlx::Error) -> TryFailure {
             &e,
             sqlx::Error::Database(db) if matches!(db.code().as_deref(), Some("40001" | "40P01"))
         );
-        let text = format!("{what}: {e}");
         if conflict {
-            TryFailure::Conflict(text)
+            TryFailure::Conflict(format!("{what}: {e}"))
         } else {
-            TryFailure::Refused(text)
+            TryFailure::Refused(failed(what)(e))
         }
     }
 }
@@ -1408,7 +1438,7 @@ impl DatabaseProvider for PostgresProvider {
             .pool
             .begin()
             .await
-            .map_err(|e| format!("Failed to begin transaction: {e}"))?;
+            .map_err(failed("Failed to begin transaction"))?;
 
         if let Some(ref target) = parent_str {
             if sqlx::query(
@@ -1417,7 +1447,7 @@ impl DatabaseProvider for PostgresProvider {
             .bind(target)
             .fetch_optional(&mut *tx)
             .await
-            .map_err(|e| format!("Failed to check parent folder ownership: {e}"))?
+            .map_err(failed("Failed to check parent folder ownership"))?
             .is_none()
             {
                 return Err("You can only create sub-folders in your own folders".to_string());
@@ -1440,7 +1470,7 @@ impl DatabaseProvider for PostgresProvider {
         .bind(&parent_str)
         .fetch_all(&mut *tx)
         .await
-        .map_err(|e| format!("Failed to lock sibling folders: {e}"))?;
+        .map_err(failed("Failed to lock sibling folders"))?;
 
         let sort_order: i32 = sqlx::query_scalar(concat!(
             "SELECT ",
@@ -1451,7 +1481,7 @@ impl DatabaseProvider for PostgresProvider {
         .bind(&parent_str)
         .fetch_one(&mut *tx)
         .await
-        .map_err(|e| format!("Failed to compute sort_order: {e}"))?;
+        .map_err(failed("Failed to compute sort_order"))?;
 
         // owner defaults to current_user; visibility defaults to 'personal'.
         let row = sqlx::query(
@@ -1465,14 +1495,12 @@ impl DatabaseProvider for PostgresProvider {
         .bind(sort_order)
         .fetch_one(&mut *tx)
         .await
-        .map_err(|e| format!("Failed to create folder: {e}"))?;
+        .map_err(failed("Failed to create folder"))?;
 
         let owner: String = row.get("owner");
         let visibility: String = row.get("visibility");
 
-        tx.commit()
-            .await
-            .map_err(|e| format!("Failed to commit: {e}"))?;
+        tx.commit().await.map_err(failed("Failed to commit"))?;
 
         Ok(Folder {
             id,
@@ -1488,7 +1516,7 @@ impl DatabaseProvider for PostgresProvider {
         let rows = sqlx::query(LIST_FOLDERS)
             .fetch_all(&self.pool)
             .await
-            .map_err(|e| format!("Failed to list folders: {e}"))?;
+            .map_err(failed("Failed to list folders"))?;
         let seen = seen_rows(&self.pool, &rows, COUNT_FOLDERS).await?;
         note_left_out(
             "folders",
@@ -1506,7 +1534,7 @@ impl DatabaseProvider for PostgresProvider {
             .bind(parent.map(|id| id.to_string()))
             .fetch_all(&self.pool)
             .await
-            .map_err(|e| format!("Failed to list folders: {e}"))?;
+            .map_err(failed("Failed to list folders"))?;
         rows.iter()
             .map(|row| Ok((parse_uuid(row.get("id"))?, row.get("owner"))))
             .collect()
@@ -1517,7 +1545,7 @@ impl DatabaseProvider for PostgresProvider {
             .bind(folder.to_string())
             .fetch_all(&self.pool)
             .await
-            .map_err(|e| format!("Failed to list sessions: {e}"))?;
+            .map_err(failed("Failed to list sessions"))?;
         rows.iter()
             .map(|row| Ok((parse_uuid(row.get("id"))?, row.get("owner"))))
             .collect()
@@ -1530,7 +1558,7 @@ impl DatabaseProvider for PostgresProvider {
                 .bind(id.to_string())
                 .execute(&self.pool)
                 .await
-                .map_err(|e| format!("Failed to rename folder: {e}"))?;
+                .map_err(failed("Failed to rename folder"))?;
 
         if result.rows_affected() == 0 {
             return Err("You can only rename folders you own".to_string());
@@ -1565,7 +1593,7 @@ impl DatabaseProvider for PostgresProvider {
             .pool
             .begin()
             .await
-            .map_err(|e| format!("Failed to begin transaction: {e}"))?;
+            .map_err(failed("Failed to begin transaction"))?;
 
         if sqlx::query(
             "SELECT 1 FROM folders WHERE id = $1 AND owner = current_user FOR NO KEY UPDATE",
@@ -1573,7 +1601,7 @@ impl DatabaseProvider for PostgresProvider {
         .bind(&folder_str)
         .fetch_optional(&mut *tx)
         .await
-        .map_err(|e| format!("Failed to check target folder ownership: {e}"))?
+        .map_err(failed("Failed to check target folder ownership"))?
         .is_none()
         {
             return Err("You can only create sessions in your own folders".to_string());
@@ -1592,7 +1620,7 @@ impl DatabaseProvider for PostgresProvider {
             .bind(&folder_str)
             .execute(&mut *tx)
             .await
-            .map_err(|e| format!("Failed to lock sibling sessions: {e}"))?;
+            .map_err(failed("Failed to lock sibling sessions"))?;
 
         let sort_order: i32 = sqlx::query_scalar(concat!(
             "SELECT ",
@@ -1602,7 +1630,7 @@ impl DatabaseProvider for PostgresProvider {
         .bind(&folder_str)
         .fetch_one(&mut *tx)
         .await
-        .map_err(|e| format!("Failed to compute sort_order: {e}"))?;
+        .map_err(failed("Failed to compute sort_order"))?;
 
         let row = sqlx::query(
             "INSERT INTO sessions \
@@ -1632,14 +1660,12 @@ impl DatabaseProvider for PostgresProvider {
         .bind(session.login_sequence_id.map(|u| u.to_string()))
         .fetch_one(&mut *tx)
         .await
-        .map_err(|e| format!("Failed to create session: {e}"))?;
+        .map_err(failed("Failed to create session"))?;
 
         let owner: String = row.get("owner");
         let visibility: String = row.get("visibility");
 
-        tx.commit()
-            .await
-            .map_err(|e| format!("Failed to commit: {e}"))?;
+        tx.commit().await.map_err(failed("Failed to commit"))?;
 
         Ok(Session {
             id,
@@ -1668,7 +1694,7 @@ impl DatabaseProvider for PostgresProvider {
             .bind(id.to_string())
             .fetch_optional(&self.pool)
             .await
-            .map_err(|e| format!("Failed to get session: {e}"))?;
+            .map_err(failed("Failed to get session"))?;
 
         match row {
             Some(r) => Ok(Some(row_to_session(&r)?)),
@@ -1680,7 +1706,7 @@ impl DatabaseProvider for PostgresProvider {
         let rows = sqlx::query(LIST_SESSIONS)
             .fetch_all(&self.pool)
             .await
-            .map_err(|e| format!("Failed to list sessions: {e}"))?;
+            .map_err(failed("Failed to list sessions"))?;
         let seen = seen_rows(&self.pool, &rows, COUNT_SESSIONS).await?;
         note_left_out(
             "sessions",
@@ -1748,7 +1774,7 @@ impl DatabaseProvider for PostgresProvider {
         let result = query
             .execute(&self.pool)
             .await
-            .map_err(|e| format!("Failed to update session: {e}"))?;
+            .map_err(failed("Failed to update session"))?;
 
         if result.rows_affected() == 0 {
             return Err(format!("Session {id} not found"));
@@ -1764,7 +1790,7 @@ impl DatabaseProvider for PostgresProvider {
             .pool
             .begin()
             .await
-            .map_err(|e| format!("Failed to begin transaction: {e}"))?;
+            .map_err(failed("Failed to begin transaction"))?;
 
         // The folder first and then the session, the order in which a sort
         // (`sort_by_name`) and the creation of a session lock them, so that
@@ -1775,7 +1801,7 @@ impl DatabaseProvider for PostgresProvider {
         .bind(&folder_str)
         .fetch_optional(&mut *tx)
         .await
-        .map_err(|e| format!("Failed to check target folder ownership: {e}"))?
+        .map_err(failed("Failed to check target folder ownership"))?
         .is_none()
         {
             return Err("You can only move items into your own folders".to_string());
@@ -1793,7 +1819,7 @@ impl DatabaseProvider for PostgresProvider {
             .bind(&folder_str)
             .fetch_all(&mut *tx)
             .await
-            .map_err(|e| format!("Failed to lock sessions: {e}"))?;
+            .map_err(failed("Failed to lock sessions"))?;
         if !locked.contains(&id_str) {
             return Err("You can only move sessions you own".to_string());
         }
@@ -1806,7 +1832,7 @@ impl DatabaseProvider for PostgresProvider {
         .bind(&folder_str)
         .fetch_one(&mut *tx)
         .await
-        .map_err(|e| format!("Failed to compute sort_order: {e}"))?;
+        .map_err(failed("Failed to compute sort_order"))?;
 
         let result =
             sqlx::query("UPDATE sessions SET folder_id = $1, sort_order = $2 WHERE id = $3")
@@ -1815,15 +1841,13 @@ impl DatabaseProvider for PostgresProvider {
                 .bind(&id_str)
                 .execute(&mut *tx)
                 .await
-                .map_err(|e| format!("Failed to move session: {e}"))?;
+                .map_err(failed("Failed to move session"))?;
 
         if result.rows_affected() == 0 {
             return Err(format!("Session {id} not found"));
         }
 
-        tx.commit()
-            .await
-            .map_err(|e| format!("Failed to commit: {e}"))?;
+        tx.commit().await.map_err(failed("Failed to commit"))?;
         Ok(())
     }
 
@@ -1834,24 +1858,22 @@ impl DatabaseProvider for PostgresProvider {
             .pool
             .begin()
             .await
-            .map_err(|e| format!("Failed to begin transaction: {e}"))?;
+            .map_err(failed("Failed to begin transaction"))?;
         sqlx::query(LOCK_FOR_SESSION_DELETION)
             .bind(&id_str)
             .execute(&mut *tx)
             .await
-            .map_err(|e| format!("Failed to lock sessions: {e}"))?;
+            .map_err(failed("Failed to lock sessions"))?;
         let result = sqlx::query("DELETE FROM sessions WHERE id = $1")
             .bind(&id_str)
             .execute(&mut *tx)
             .await
-            .map_err(|e| format!("Failed to delete session: {e}"))?;
+            .map_err(failed("Failed to delete session"))?;
 
         if result.rows_affected() == 0 {
             return Err(format!("Session {id} not found"));
         }
-        tx.commit()
-            .await
-            .map_err(|e| format!("Failed to commit: {e}"))?;
+        tx.commit().await.map_err(failed("Failed to commit"))?;
         Ok(())
     }
 
@@ -1869,15 +1891,13 @@ impl DatabaseProvider for PostgresProvider {
             .pool
             .begin()
             .await
-            .map_err(|e| format!("Failed to begin transaction: {e}"))?;
+            .map_err(failed("Failed to begin transaction"))?;
 
         lock_own_folders(&mut tx, parent_str.as_deref()).await?;
         let ids: Vec<String> = ordered_ids.iter().map(Uuid::to_string).collect();
         number_own_folders(&mut tx, parent_str.as_deref(), &ids).await?;
 
-        tx.commit()
-            .await
-            .map_err(|e| format!("Failed to commit: {e}"))?;
+        tx.commit().await.map_err(failed("Failed to commit"))?;
         Ok(())
     }
 
@@ -1888,15 +1908,13 @@ impl DatabaseProvider for PostgresProvider {
             .pool
             .begin()
             .await
-            .map_err(|e| format!("Failed to begin transaction: {e}"))?;
+            .map_err(failed("Failed to begin transaction"))?;
 
         lock_own_sessions(&mut tx, &folder_str).await?;
         let ids: Vec<String> = ordered_ids.iter().map(Uuid::to_string).collect();
         number_own_sessions(&mut tx, &folder_str, &ids).await?;
 
-        tx.commit()
-            .await
-            .map_err(|e| format!("Failed to commit: {e}"))?;
+        tx.commit().await.map_err(failed("Failed to commit"))?;
         Ok(())
     }
 
@@ -1922,20 +1940,18 @@ impl DatabaseProvider for PostgresProvider {
             .pool
             .begin()
             .await
-            .map_err(|e| format!("Failed to begin transaction: {e}"))?;
+            .map_err(failed("Failed to begin transaction"))?;
 
         lock_own_sessions(&mut tx, &folder_str).await?;
         let rows = sqlx::query(SESSION_IDS_BY_NAME)
             .bind(&folder_str)
             .fetch_all(&mut *tx)
             .await
-            .map_err(|e| format!("Failed to sort sessions: {e}"))?;
+            .map_err(failed("Failed to sort sessions"))?;
         let ids: Vec<String> = rows.iter().map(|row| row.get("id")).collect();
 
         number_own_sessions(&mut tx, &folder_str, &ids).await?;
-        tx.commit()
-            .await
-            .map_err(|e| format!("Failed to commit: {e}"))?;
+        tx.commit().await.map_err(failed("Failed to commit"))?;
         Ok(parse_ids(&ids))
     }
 
@@ -1946,7 +1962,7 @@ impl DatabaseProvider for PostgresProvider {
             .pool
             .begin()
             .await
-            .map_err(|e| format!("Failed to begin transaction: {e}"))?;
+            .map_err(failed("Failed to begin transaction"))?;
 
         lock_own_sessions(&mut tx, &folder_str).await?;
         // By name first, so that sessions with the same host come in the
@@ -1955,7 +1971,7 @@ impl DatabaseProvider for PostgresProvider {
             .bind(&folder_str)
             .fetch_all(&mut *tx)
             .await
-            .map_err(|e| format!("Failed to sort sessions: {e}"))?;
+            .map_err(failed("Failed to sort sessions"))?;
 
         let mut pairs: Vec<(String, String)> = rows
             .iter()
@@ -1965,9 +1981,7 @@ impl DatabaseProvider for PostgresProvider {
         let ids: Vec<String> = pairs.into_iter().map(|(id, _)| id).collect();
 
         number_own_sessions(&mut tx, &folder_str, &ids).await?;
-        tx.commit()
-            .await
-            .map_err(|e| format!("Failed to commit: {e}"))?;
+        tx.commit().await.map_err(failed("Failed to commit"))?;
         Ok(parse_ids(&ids))
     }
 
@@ -1989,7 +2003,7 @@ impl DatabaseProvider for PostgresProvider {
         .bind(&cred.keychain_ref)
         .execute(&self.pool)
         .await
-        .map_err(|e| format!("Failed to upsert credential: {e}"))?;
+        .map_err(failed("Failed to upsert credential"))?;
 
         Ok(())
     }
@@ -2001,7 +2015,7 @@ impl DatabaseProvider for PostgresProvider {
         .bind(session_id.to_string())
         .fetch_optional(&self.pool)
         .await
-        .map_err(|e| format!("Failed to get credential: {e}"))?;
+        .map_err(failed("Failed to get credential"))?;
 
         match row {
             Some(r) => Ok(Some(row_to_credential(&r)?)),
@@ -2014,7 +2028,7 @@ impl DatabaseProvider for PostgresProvider {
             .bind(session_id.to_string())
             .execute(&self.pool)
             .await
-            .map_err(|e| format!("Failed to delete credential: {e}"))?;
+            .map_err(failed("Failed to delete credential"))?;
 
         Ok(())
     }
@@ -2025,7 +2039,7 @@ impl DatabaseProvider for PostgresProvider {
         )
         .fetch_all(&self.pool)
         .await
-        .map_err(|e| format!("Failed to list credentials: {e}"))?;
+        .map_err(failed("Failed to list credentials"))?;
 
         rows.iter().map(row_to_credential).collect()
     }
@@ -2044,18 +2058,18 @@ impl DatabaseProvider for PostgresProvider {
             .pool
             .begin()
             .await
-            .map_err(|e| format!("Failed to begin transaction: {e}"))?;
+            .map_err(failed("Failed to begin transaction"))?;
 
         sqlx::query("SELECT id FROM credential_profiles FOR UPDATE")
             .fetch_all(&mut *tx)
             .await
-            .map_err(|e| format!("Failed to lock credential profiles: {e}"))?;
+            .map_err(failed("Failed to lock credential profiles"))?;
 
         let sort_order: i32 =
             sqlx::query_scalar("SELECT COALESCE(MAX(sort_order), -1) + 1 FROM credential_profiles")
                 .fetch_one(&mut *tx)
                 .await
-                .map_err(|e| format!("Failed to compute sort_order: {e}"))?;
+                .map_err(failed("Failed to compute sort_order"))?;
 
         sqlx::query(
             "INSERT INTO credential_profiles (id, name, auth_type, username, keychain_ref, key_path, sort_order) \
@@ -2070,11 +2084,9 @@ impl DatabaseProvider for PostgresProvider {
         .bind(sort_order)
         .execute(&mut *tx)
         .await
-        .map_err(|e| format!("Failed to create credential profile: {e}"))?;
+        .map_err(failed("Failed to create credential profile"))?;
 
-        tx.commit()
-            .await
-            .map_err(|e| format!("Failed to commit: {e}"))?;
+        tx.commit().await.map_err(failed("Failed to commit"))?;
 
         Ok(CredentialProfile {
             id,
@@ -2094,7 +2106,7 @@ impl DatabaseProvider for PostgresProvider {
         )
         .fetch_all(&self.pool)
         .await
-        .map_err(|e| format!("Failed to list credential profiles: {e}"))?;
+        .map_err(failed("Failed to list credential profiles"))?;
 
         rows.iter().map(row_to_credential_profile).collect()
     }
@@ -2107,7 +2119,7 @@ impl DatabaseProvider for PostgresProvider {
         .bind(id.to_string())
         .fetch_optional(&self.pool)
         .await
-        .map_err(|e| format!("Failed to get credential profile: {e}"))?;
+        .map_err(failed("Failed to get credential profile"))?;
 
         match row {
             Some(r) => Ok(Some(row_to_credential_profile(&r)?)),
@@ -2162,7 +2174,7 @@ impl DatabaseProvider for PostgresProvider {
         let result = query
             .execute(&self.pool)
             .await
-            .map_err(|e| format!("Failed to update credential profile: {e}"))?;
+            .map_err(failed("Failed to update credential profile"))?;
 
         if result.rows_affected() == 0 {
             return Err(format!("Credential profile {id} not found"));
@@ -2175,7 +2187,7 @@ impl DatabaseProvider for PostgresProvider {
             .bind(id.to_string())
             .execute(&self.pool)
             .await
-            .map_err(|e| format!("Failed to delete credential profile: {e}"))?;
+            .map_err(failed("Failed to delete credential profile"))?;
 
         if result.rows_affected() == 0 {
             return Err(format!("Credential profile {id} not found"));
@@ -2192,7 +2204,7 @@ impl DatabaseProvider for PostgresProvider {
             .pool
             .begin()
             .await
-            .map_err(|e| format!("Failed to begin transaction: {e}"))?;
+            .map_err(failed("Failed to begin transaction"))?;
         let sessions = lock_own_sessions_below(&mut tx, &folder_id.to_string(), None).await?;
         let result = sqlx::query(
             "UPDATE sessions SET credential_profile_id = $1 \
@@ -2203,10 +2215,8 @@ impl DatabaseProvider for PostgresProvider {
         .bind(&sessions)
         .execute(&mut *tx)
         .await
-        .map_err(|e| format!("Failed to bulk set credential profile: {e}"))?;
-        tx.commit()
-            .await
-            .map_err(|e| format!("Failed to commit: {e}"))?;
+        .map_err(failed("Failed to bulk set credential profile"))?;
+        tx.commit().await.map_err(failed("Failed to commit"))?;
 
         Ok(result.rows_affected() as u32)
     }
@@ -2226,7 +2236,7 @@ impl DatabaseProvider for PostgresProvider {
             .pool
             .begin()
             .await
-            .map_err(|e| format!("Failed to begin transaction: {e}"))?;
+            .map_err(failed("Failed to begin transaction"))?;
         let jump_host = edit.jump_host_id.flatten();
         if let Some(jump_host) = jump_host {
             check_own_jump_host(&mut *tx, jump_host, None).await?;
@@ -2273,7 +2283,7 @@ impl DatabaseProvider for PostgresProvider {
             let result = q
                 .execute(&mut *tx)
                 .await
-                .map_err(|e| format!("Failed to bulk edit sessions: {e}"))?;
+                .map_err(failed("Failed to bulk edit sessions"))?;
             total = result.rows_affected();
         }
 
@@ -2288,16 +2298,14 @@ impl DatabaseProvider for PostgresProvider {
             .bind(jh.map(|u| u.to_string()))
             .execute(&mut *tx)
             .await
-            .map_err(|e| format!("Failed to bulk set jump host: {e}"))?;
+            .map_err(failed("Failed to bulk set jump host"))?;
             // See sqlite.rs: report distinct sessions touched, not the
             // sum of both passes (they overlap on SSH rows).
             if setters.is_empty() {
                 total = result.rows_affected();
             }
         }
-        tx.commit()
-            .await
-            .map_err(|e| format!("Failed to commit: {e}"))?;
+        tx.commit().await.map_err(failed("Failed to commit"))?;
 
         Ok(total as u32)
     }
@@ -2315,18 +2323,18 @@ impl DatabaseProvider for PostgresProvider {
             .pool
             .begin()
             .await
-            .map_err(|e| format!("Failed to begin transaction: {e}"))?;
+            .map_err(failed("Failed to begin transaction"))?;
 
         sqlx::query("SELECT id FROM highlight_profiles FOR UPDATE")
             .fetch_all(&mut *tx)
             .await
-            .map_err(|e| format!("Failed to lock highlight profiles: {e}"))?;
+            .map_err(failed("Failed to lock highlight profiles"))?;
 
         let sort_order: i32 =
             sqlx::query_scalar("SELECT COALESCE(MAX(sort_order), -1) + 1 FROM highlight_profiles")
                 .fetch_one(&mut *tx)
                 .await
-                .map_err(|e| format!("Failed to compute sort_order: {e}"))?;
+                .map_err(failed("Failed to compute sort_order"))?;
 
         sqlx::query(
             "INSERT INTO highlight_profiles (id, name, rules, sort_order) VALUES ($1, $2, $3, $4)",
@@ -2337,11 +2345,9 @@ impl DatabaseProvider for PostgresProvider {
         .bind(sort_order)
         .execute(&mut *tx)
         .await
-        .map_err(|e| format!("Failed to create highlight profile: {e}"))?;
+        .map_err(failed("Failed to create highlight profile"))?;
 
-        tx.commit()
-            .await
-            .map_err(|e| format!("Failed to commit: {e}"))?;
+        tx.commit().await.map_err(failed("Failed to commit"))?;
 
         Ok(HighlightProfile {
             id,
@@ -2357,7 +2363,7 @@ impl DatabaseProvider for PostgresProvider {
         )
         .fetch_all(&self.pool)
         .await
-        .map_err(|e| format!("Failed to list highlight profiles: {e}"))?;
+        .map_err(failed("Failed to list highlight profiles"))?;
 
         rows.iter().map(row_to_highlight_profile).collect()
     }
@@ -2368,7 +2374,7 @@ impl DatabaseProvider for PostgresProvider {
                 .bind(id.to_string())
                 .fetch_optional(&self.pool)
                 .await
-                .map_err(|e| format!("Failed to get highlight profile: {e}"))?;
+                .map_err(failed("Failed to get highlight profile"))?;
 
         match row {
             Some(r) => Ok(Some(row_to_highlight_profile(&r)?)),
@@ -2413,7 +2419,7 @@ impl DatabaseProvider for PostgresProvider {
         let result = query
             .execute(&self.pool)
             .await
-            .map_err(|e| format!("Failed to update highlight profile: {e}"))?;
+            .map_err(failed("Failed to update highlight profile"))?;
 
         if result.rows_affected() == 0 {
             return Err(format!("Highlight profile {id} not found"));
@@ -2426,7 +2432,7 @@ impl DatabaseProvider for PostgresProvider {
             .bind(id.to_string())
             .execute(&self.pool)
             .await
-            .map_err(|e| format!("Failed to delete highlight profile: {e}"))?;
+            .map_err(failed("Failed to delete highlight profile"))?;
 
         if result.rows_affected() == 0 {
             return Err(format!("Highlight profile {id} not found"));
@@ -2446,18 +2452,18 @@ impl DatabaseProvider for PostgresProvider {
             .pool
             .begin()
             .await
-            .map_err(|e| format!("Failed to begin transaction: {e}"))?;
+            .map_err(failed("Failed to begin transaction"))?;
 
         sqlx::query("SELECT id FROM login_sequences FOR UPDATE")
             .fetch_all(&mut *tx)
             .await
-            .map_err(|e| format!("Failed to lock login sequences: {e}"))?;
+            .map_err(failed("Failed to lock login sequences"))?;
 
         let sort_order: i32 =
             sqlx::query_scalar("SELECT COALESCE(MAX(sort_order), -1) + 1 FROM login_sequences")
                 .fetch_one(&mut *tx)
                 .await
-                .map_err(|e| format!("Failed to compute sort_order: {e}"))?;
+                .map_err(failed("Failed to compute sort_order"))?;
 
         sqlx::query(
             "INSERT INTO login_sequences (id, name, send_initial_cr, steps, sort_order) \
@@ -2470,11 +2476,9 @@ impl DatabaseProvider for PostgresProvider {
         .bind(sort_order)
         .execute(&mut *tx)
         .await
-        .map_err(|e| format!("Failed to create login sequence: {e}"))?;
+        .map_err(failed("Failed to create login sequence"))?;
 
-        tx.commit()
-            .await
-            .map_err(|e| format!("Failed to commit: {e}"))?;
+        tx.commit().await.map_err(failed("Failed to commit"))?;
 
         Ok(LoginSequence {
             id,
@@ -2492,7 +2496,7 @@ impl DatabaseProvider for PostgresProvider {
         )
         .fetch_all(&self.pool)
         .await
-        .map_err(|e| format!("Failed to list login sequences: {e}"))?;
+        .map_err(failed("Failed to list login sequences"))?;
 
         rows.iter().map(row_to_login_sequence).collect()
     }
@@ -2505,7 +2509,7 @@ impl DatabaseProvider for PostgresProvider {
         .bind(id.to_string())
         .fetch_optional(&self.pool)
         .await
-        .map_err(|e| format!("Failed to get login sequence: {e}"))?;
+        .map_err(failed("Failed to get login sequence"))?;
 
         match row {
             Some(r) => Ok(Some(row_to_login_sequence(&r)?)),
@@ -2560,7 +2564,7 @@ impl DatabaseProvider for PostgresProvider {
         let result = query
             .execute(&self.pool)
             .await
-            .map_err(|e| format!("Failed to update login sequence: {e}"))?;
+            .map_err(failed("Failed to update login sequence"))?;
 
         if result.rows_affected() == 0 {
             return Err(format!("Login sequence {id} not found"));
@@ -2573,7 +2577,7 @@ impl DatabaseProvider for PostgresProvider {
             .bind(id.to_string())
             .execute(&self.pool)
             .await
-            .map_err(|e| format!("Failed to delete login sequence: {e}"))?;
+            .map_err(failed("Failed to delete login sequence"))?;
 
         if result.rows_affected() == 0 {
             return Err(format!("Login sequence {id} not found"));
@@ -2590,7 +2594,7 @@ impl DatabaseProvider for PostgresProvider {
             .pool
             .begin()
             .await
-            .map_err(|e| format!("Failed to begin transaction: {e}"))?;
+            .map_err(failed("Failed to begin transaction"))?;
         let sessions = lock_own_sessions_below(&mut tx, &folder_id.to_string(), None).await?;
         let result = sqlx::query(
             "UPDATE sessions SET login_sequence_id = $1 \
@@ -2600,15 +2604,16 @@ impl DatabaseProvider for PostgresProvider {
         .bind(&sessions)
         .execute(&mut *tx)
         .await
-        .map_err(|e| format!("Failed to bulk set login sequence: {e}"))?;
-        tx.commit()
-            .await
-            .map_err(|e| format!("Failed to commit: {e}"))?;
+        .map_err(failed("Failed to bulk set login sequence"))?;
+        tx.commit().await.map_err(failed("Failed to commit"))?;
 
         Ok(result.rows_affected() as u32)
     }
 
     async fn data_fingerprint(&self) -> DbResult<DataFingerprint> {
+        // Without `failed`: the window asks for this every few seconds or
+        // minutes and shows no error of it, so a lock that is held for long
+        // would fill the application log and be told to no one.
         let folder_rows = sqlx::query(FINGERPRINT_FOLDERS)
             .fetch_all(&self.pool)
             .await
@@ -2656,6 +2661,58 @@ impl DatabaseProvider for PostgresProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An error of the server, in the words of one that is set to German.
+    #[derive(Debug)]
+    struct ServerError(&'static str);
+
+    impl std::fmt::Display for ServerError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(sqlx::error::DatabaseError::message(self))
+        }
+    }
+
+    impl std::error::Error for ServerError {}
+
+    impl sqlx::error::DatabaseError for ServerError {
+        fn message(&self) -> &'static str {
+            "storniere Anfrage"
+        }
+        fn code(&self) -> Option<std::borrow::Cow<'_, str>> {
+            Some(self.0.into())
+        }
+        fn as_error(&self) -> &(dyn std::error::Error + Send + Sync + 'static) {
+            self
+        }
+        fn as_error_mut(&mut self) -> &mut (dyn std::error::Error + Send + Sync + 'static) {
+            self
+        }
+        fn into_error(self: Box<Self>) -> Box<dyn std::error::Error + Send + Sync + 'static> {
+            self
+        }
+        fn kind(&self) -> sqlx::error::ErrorKind {
+            sqlx::error::ErrorKind::Other
+        }
+    }
+
+    #[test]
+    fn a_held_lock_is_told_by_its_code() {
+        let told = |code| {
+            let e = sqlx::Error::Database(Box::new(ServerError(code)));
+            failed("Failed to rename folder")(e)
+        };
+        for code in ["55P03", "40P01"] {
+            assert_eq!(told(code), format!("Failed to rename folder: {LOCK_HELD}"));
+        }
+        // A statement that took too long, and a constraint: as the server
+        // says it.
+        for code in ["57014", "23505"] {
+            let text = told(code);
+            assert!(text.starts_with("Failed to rename folder: "), "{text}");
+            assert!(text.ends_with("storniere Anfrage"), "{text}");
+        }
+        assert!(!failed("Failed to get session")(sqlx::Error::RowNotFound).contains(LOCK_HELD));
+    }
 
     /// `own_folders_below` for folders written as `child<parent`, with `-`
     /// for the top level, as `level:folder`.

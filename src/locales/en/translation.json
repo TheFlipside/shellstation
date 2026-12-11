@@ -588,7 +588,8 @@
     "delete": "Delete",
     "cancel": "Cancel",
     "save": "Save",
-    "closeAllNotifications": "Close all ({{count}})"
+    "closeAllNotifications": "Close all ({{count}})",
+    "databaseBusy": "Another change to the same data in the database is not finished yet. Please try again in a moment."
   },
   "userIdent": {
     "promptTitle": "Set User Identity",

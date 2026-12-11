@@ -587,7 +587,8 @@
     "delete": "削除",
     "cancel": "キャンセル",
     "save": "保存",
-    "closeAllNotifications": "全て閉じる ({{count}})"
+    "closeAllNotifications": "全て閉じる ({{count}})",
+    "databaseBusy": "データベース内の同じデータに対する別の変更がまだ完了していません。しばらくしてからもう一度お試しください。"
   },
   "userIdent": {
     "promptTitle": "ユーザー ID の設定",

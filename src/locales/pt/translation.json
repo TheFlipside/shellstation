@@ -587,7 +587,8 @@
     "delete": "Excluir",
     "cancel": "Cancelar",
     "save": "Salvar",
-    "closeAllNotifications": "Fechar todas ({{count}})"
+    "closeAllNotifications": "Fechar todas ({{count}})",
+    "databaseBusy": "Outra alteração dos mesmos dados no banco de dados ainda não terminou. Tente novamente em instantes."
   },
   "userIdent": {
     "promptTitle": "Definir identidade do usuário",

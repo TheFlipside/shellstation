@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { backendMessage } from "../backendMessage";
 import { messageAsWritten } from "../displayText";
 import { DialogKeys } from "./DialogKeys";
 import { useAppStore } from "../stores/appStore";
@@ -1846,7 +1847,7 @@ export function SettingsDialog({ onClose }: SettingsDialogProps): React.JSX.Elem
           >
             {dataResults.map((line, i) => (
               <p key={i} className={line.ok ? "settings-db-success" : "settings-db-error"}>
-                {messageAsWritten(line.message)}
+                {messageAsWritten(backendMessage(line.message, t))}
               </p>
             ))}
           </div>

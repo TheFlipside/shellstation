@@ -587,7 +587,8 @@
     "delete": "Ta bort",
     "cancel": "Avbryt",
     "save": "Spara",
-    "closeAllNotifications": "Stäng alla ({{count}})"
+    "closeAllNotifications": "Stäng alla ({{count}})",
+    "databaseBusy": "En annan ändring av samma data i databasen är inte klar ännu. Försök igen om en stund."
   },
   "userIdent": {
     "promptTitle": "Ställ in användaridentitet",

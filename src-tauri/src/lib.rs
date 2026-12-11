@@ -4860,7 +4860,7 @@ mod tests {
         let failed = app.sort_by_name(Some(lab), true).await;
         tx.rollback().await.unwrap();
         let failed = failed.unwrap_err();
-        assert!(failed.contains(BY_LOCK_TIMEOUT), "{failed}");
+        assert!(failed.ends_with(db::postgres::LOCK_HELD), "{failed}");
         assert_eq!(numbers().await, before);
 
         // Bob holds the key share lock of a foreign key on a session of
@@ -6132,13 +6132,14 @@ mod tests {
     /// What `PostgreSQL` says when a statement gives up on a lock.
     const BY_LOCK_TIMEOUT: &str = "lock timeout";
 
-    /// Whether `result` failed at a lock, and soon: within a second of the
+    /// Whether `result` failed at a lock, as the server says it in the setup
+    /// and as the app says it to the user, and soon: within a second of the
     /// 300 ms the test sets, far from the 5 s of the app, let alone no end.
     fn gave_up_on_lock<T: std::fmt::Debug>(
         result: &Result<T, String>,
         started: std::time::Instant,
     ) -> bool {
-        matches!(result, Err(e) if e.contains(BY_LOCK_TIMEOUT))
+        matches!(result, Err(e) if e.contains(BY_LOCK_TIMEOUT) || e.ends_with(db::postgres::LOCK_HELD))
             && started.elapsed() < std::time::Duration::from_secs(2)
     }
 
@@ -6280,6 +6281,10 @@ mod tests {
         let started = std::time::Instant::now();
         let renamed = alice_db.rename_folder(of_alice, "again").await;
         assert!(gave_up_on_lock(&renamed, started), "{renamed:?}");
+        assert_eq!(
+            renamed.unwrap_err(),
+            format!("Failed to rename folder: {}", db::postgres::LOCK_HELD)
+        );
         assert_eq!(alice_db.list_folders().await.unwrap().len(), 3);
         held.rollback().await.unwrap();
         alice_db.rename_folder(of_alice, "again").await.unwrap();

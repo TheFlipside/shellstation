@@ -10,6 +10,7 @@ import {
 } from "../stores/sessionStore";
 import { useCredentialProfilesStore } from "../stores/credentialProfilesStore";
 import { useLoginSequenceStore } from "../stores/loginSequenceStore";
+import { backendMessage } from "../backendMessage";
 import { hostAsWritten, shownAsWritten, typedAsWritten } from "../displayText";
 import { CustomSelect } from "./CustomSelect";
 import { changedSince, type Before, type Shown } from "./SessionLoginDialog";
@@ -826,7 +827,7 @@ export function FolderLoginDialog({
           </div>
           {error && (
             <p className="dialog-error" role="alert">
-              {error}
+              {backendMessage(error, t)}
             </p>
           )}
           {failures.length > 0 && (
@@ -835,7 +836,7 @@ export function FolderLoginDialog({
               <ul>
                 {failures.map((f, i) => (
                   <li key={String(i)}>
-                    {shownAsWritten(f.name, MAX_NAME_CHARS)}: {f.why}
+                    {shownAsWritten(f.name, MAX_NAME_CHARS)}: {backendMessage(f.why, t)}
                   </li>
                 ))}
               </ul>

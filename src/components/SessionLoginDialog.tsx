@@ -5,6 +5,7 @@ import { DialogKeys } from "./DialogKeys";
 import { jumpHostChain, type Session } from "../stores/sessionStore";
 import { useCredentialProfilesStore } from "../stores/credentialProfilesStore";
 import { useLoginSequenceStore } from "../stores/loginSequenceStore";
+import { backendMessage } from "../backendMessage";
 import { hostAsWritten, shownAsWritten, typedAsWritten } from "../displayText";
 import { CustomSelect } from "./CustomSelect";
 
@@ -573,7 +574,7 @@ export function SessionLoginDialog({
           </div>
           {error && (
             <p className="dialog-error" role="alert">
-              {error}
+              {backendMessage(error, t)}
             </p>
           )}
           <div className="dialog-actions">

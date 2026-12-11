@@ -13,6 +13,7 @@ import React from "react";
 import ReactDOM from "react-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, fireEvent, render, screen, within } from "@testing-library/react";
+import { LOCK_HELD } from "../backendMessage";
 import { useToastLayer, type ToastLayerHandle } from "../hooks/useToastLayer";
 import i18n from "../i18n";
 import { useSettingsStore } from "../stores/settingsStore";
@@ -53,6 +54,13 @@ describe("ToastContainer", () => {
       vi.advanceTimersByTime(1);
     });
     expect(screen.queryByText("passing")).not.toBeInTheDocument();
+  });
+
+  it("shows a lock that someone else holds in the app's language", async () => {
+    await i18n.changeLanguage("de");
+    render(<ToastContainer />);
+    show(`Failed to rename folder: ${LOCK_HELD}`);
+    expect(document.querySelector(".toast-message")?.textContent).toMatch(/^Eine andere Änderung/);
   });
 
   it("keeps a sticky toast until it is dismissed", () => {

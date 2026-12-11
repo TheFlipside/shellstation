@@ -587,7 +587,8 @@
     "delete": "삭제",
     "cancel": "취소",
     "save": "저장",
-    "closeAllNotifications": "모두 닫기 ({{count}})"
+    "closeAllNotifications": "모두 닫기 ({{count}})",
+    "databaseBusy": "데이터베이스의 같은 데이터에 대한 다른 변경이 아직 끝나지 않았습니다. 잠시 후 다시 시도하세요."
   },
   "userIdent": {
     "promptTitle": "사용자 ID 설정",

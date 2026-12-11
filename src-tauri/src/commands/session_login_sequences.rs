@@ -2,7 +2,7 @@ use sqlx::Row;
 use tauri::State;
 
 use crate::config::ConfigState;
-use crate::db::postgres::lock_own_sessions_below;
+use crate::db::postgres::{failed, lock_own_sessions_below};
 use crate::db::PgPoolState;
 
 fn require_pg_pool(pg: &PgPoolState) -> Result<&sqlx::PgPool, String> {
@@ -80,7 +80,7 @@ pub(crate) async fn set_user_login_sequence(
             .bind(seq_id)
             .execute(pool)
             .await
-            .map_err(|e| format!("Failed to set session login sequence: {e}"))?;
+            .map_err(failed("Failed to set session login sequence"))?;
             if result.rows_affected() == 0 {
                 return Err(format!("Session {session_id} not found"));
             }
@@ -94,7 +94,7 @@ pub(crate) async fn set_user_login_sequence(
             .bind(user_ident)
             .execute(pool)
             .await
-            .map_err(|e| format!("Failed to clear session login sequence: {e}"))?;
+            .map_err(failed("Failed to clear session login sequence"))?;
         }
     }
     Ok(())
@@ -118,7 +118,7 @@ pub async fn get_session_login_sequence(
     .bind(&user_ident)
     .fetch_optional(pool)
     .await
-    .map_err(|e| format!("Failed to get session login sequence: {e}"))?;
+    .map_err(failed("Failed to get session login sequence"))?;
 
     Ok(row.map(|r| r.get::<String, _>("login_sequence_id")))
 }
@@ -162,7 +162,7 @@ pub(crate) async fn bulk_set_user_login_sequences(
     let mut tx = pool
         .begin()
         .await
-        .map_err(|e| format!("Failed to begin transaction: {e}"))?;
+        .map_err(failed("Failed to begin transaction"))?;
     let sessions = lock_own_sessions_below(&mut tx, folder_id, None).await?;
     let written = if let Some(seq_id) = login_sequence_id {
         sqlx::query(
@@ -177,7 +177,7 @@ pub(crate) async fn bulk_set_user_login_sequences(
         .bind(&sessions)
         .execute(&mut *tx)
         .await
-        .map_err(|e| format!("Failed to bulk set session login sequences: {e}"))?
+        .map_err(failed("Failed to bulk set session login sequences"))?
     } else {
         sqlx::query(
             "DELETE FROM session_login_sequences \
@@ -188,11 +188,9 @@ pub(crate) async fn bulk_set_user_login_sequences(
         .bind(&sessions)
         .execute(&mut *tx)
         .await
-        .map_err(|e| format!("Failed to bulk clear session login sequences: {e}"))?
+        .map_err(failed("Failed to bulk clear session login sequences"))?
     };
-    tx.commit()
-        .await
-        .map_err(|e| format!("Failed to commit: {e}"))?;
+    tx.commit().await.map_err(failed("Failed to commit"))?;
     Ok(written.rows_affected() as u32)
 }
 
@@ -209,7 +207,7 @@ pub(crate) async fn query_user_login_sequence(
     .bind(user_ident)
     .fetch_optional(pool)
     .await
-    .map_err(|e| format!("Failed to query session login sequence: {e}"))?;
+    .map_err(failed("Failed to query session login sequence"))?;
 
     match row {
         Some(r) => {

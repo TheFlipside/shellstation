@@ -713,7 +713,7 @@ pub(crate) async fn set_item_visibility(
             .bind(id.to_string())
             .execute(pool)
             .await
-            .map_err(|e| format!("Failed to set visibility: {e}"))?;
+            .map_err(crate::db::postgres::failed("Failed to set visibility"))?;
             if result.rows_affected() == 0 {
                 return Err(NOT_FOUND_OR_NOT_OWNER.to_string());
             }
