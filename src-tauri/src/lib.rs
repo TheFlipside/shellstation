@@ -4316,7 +4316,8 @@ mod tests {
 
     /// What the app reads of other roles' rows, against a real server: one
     /// with a text longer than the app writes is left out, the role's own
-    /// are always read, and the others only as far as the budget goes.
+    /// are always read, and the others only as far as the budget goes, in
+    /// turns, so that a role that shares too much keeps out only its own.
     /// Same server as for `shared_rows_keep_their_owner`; run with
     /// `--ignored long_rows`.
     #[tokio::test]
@@ -4496,8 +4497,30 @@ mod tests {
         ] {
             pg_exec(&pool, &sql).await.expect(&sql);
         }
+        // The admin role shares a folder with a session, after all of those
+        // by place and by name.
+        let (last, last_session) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+        for sql in [
+            format!(
+                "INSERT INTO folders (id, name, parent_id, sort_order, owner, visibility) VALUES \
+                 ('{last}', 'zz', NULL, 20, '{admin}', 'shared')"
+            ),
+            format!(
+                "INSERT INTO sessions (id, folder_id, name, hostname, username, tags, sort_order, owner, visibility) VALUES \
+                 ('{last_session}', '{last}', 'zz', 'h', '', '[]', 20, '{admin}', 'shared')"
+            ),
+        ] {
+            pg_exec(&pool, &sql).await.expect(&sql);
+        }
         pg_exec(&pool, &format!("SET ROLE {alice}")).await.unwrap();
         let folders = app.list_folders().await.unwrap();
+        assert!(folders.iter().any(|f| f.id == last));
+        assert!(app
+            .folder_owners_in(None)
+            .await
+            .unwrap()
+            .contains(&(last, admin.clone())));
+        assert_eq!(app.session_owners_in(last).await.unwrap().len(), 1);
         let read = folders.iter().filter(|f| f.name.starts_with("bbb")).count();
         assert!(read > 0 && read < folder_bulk, "{read}");
         assert!(folders.iter().any(|f| f.id == own));
@@ -4515,6 +4538,38 @@ mod tests {
         assert!(read > 0 && read < session_bulk, "{read}");
         assert!(sessions.iter().any(|s| s.id == alices_long));
         assert!(sessions.iter().any(|s| s.name == "bob-fits"));
+        assert!(sessions.iter().any(|s| s.id == last_session));
+        let text: usize = sessions
+            .iter()
+            .filter(|s| s.id != alices_long)
+            .map(|s| s.name.len() + s.hostname.len() + s.username.len())
+            .sum();
+        assert!(text <= 64 * 1024 * 1024, "{text}");
+        // With a second role that shares more than its part, after bob's by
+        // place, the two share the budget evenly: each row is of one size,
+        // but for the digits at its end and the length of the owner's name.
+        pg_exec(&pool, "RESET ROLE").await.unwrap();
+        pg_exec(
+            &pool,
+            &format!(
+                "INSERT INTO folders (id, name, parent_id, sort_order, owner, visibility) \
+                 SELECT gen_random_uuid()::text, repeat('c', 1000) || i, NULL, 30, '{admin}', 'shared' \
+                 FROM generate_series(1, {folder_bulk}) i"
+            ),
+        )
+        .await
+        .unwrap();
+        pg_exec(&pool, &format!("SET ROLE {alice}")).await.unwrap();
+        let folders = app.list_folders().await.unwrap();
+        let read = |start: &str| folders.iter().filter(|f| f.name.starts_with(start)).count();
+        let (bobs, admins) = (read("bbb"), read("ccc"));
+        assert!(
+            bobs > 1000 && bobs.abs_diff(admins) < 100,
+            "{bobs} {admins}"
+        );
+        assert!(folders.iter().any(|f| f.id == own));
+
+        // Bob's own rows are more than the budgets, so he reads no others.
         pg_exec(&pool, &format!("SET ROLE {bob}")).await.unwrap();
         assert_eq!(app.list_folders().await.unwrap().len(), folder_bulk + 2);
         assert_eq!(

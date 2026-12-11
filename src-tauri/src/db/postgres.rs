@@ -358,8 +358,10 @@ fn row_to_credential(row: &PgRow) -> DbResult<Credential> {
 /// [`SESSION_TEXT_BUDGET`] bytes. The role's own rows are always read, as
 /// they always were: no one else writes them. They count first, so that
 /// they leave less of the budget to the others and are never pushed out by
-/// them; the others count by their place and name. A row that is left out
-/// is not listed, not searched, not connected to and not exported, and the
+/// them. What they leave the other roles take in turns
+/// ([`in_turns_of_owners!`]), so that one that shares more than its part
+/// keeps its own rows out and no one else's. A row that is left out is not
+/// listed, not searched, not connected to and not exported, and the
 /// application log says how many were ([`note_left_out`]).
 ///
 /// The limits are in bytes, which `octet_length` counts whatever the
@@ -439,23 +441,43 @@ macro_rules! folder_size {
     };
 }
 
-/// The folders the app may read, as `readable`: the role's own, and the
-/// others that fit. With each, whether it is the role's own (`own`) and the
-/// bytes read up to and with it (`read_up_to`); a statement keeps to the
-/// budget with [`within_folder_budget!`]. The window goes over every such
-/// folder, so a row's place in it does not depend on what else the
-/// statement asks for.
+/// The rows of `sized`, as `readable`, each with the bytes read up to and
+/// with it (`read_up_to`): the role's own first, and then the other roles'
+/// in turns. `sized` has the bytes of each row's texts (`text_bytes`) and
+/// whether the row is the role's own (`own`).
+///
+/// A row's turn is at the bytes its owner has up to and with it, by place
+/// and name (`owner_up_to`). Before the last row of an owner that shares
+/// `n` bytes there are thus no more than `n` bytes of any other owner, so
+/// all of its rows are read if `n` is no more than an equal part of what the
+/// role's own rows leave of the budget, however much the others share. What
+/// an owner leaves of its part goes to those that share more.
+macro_rules! in_turns_of_owners {
+    () => {
+        ", by_owner AS (SELECT sized.*, (pg_catalog.sum(text_bytes) \
+             OVER (PARTITION BY owner ORDER BY sort_order, name, id \
+                 ROWS UNBOUNDED PRECEDING))::pg_catalog.int8 AS owner_up_to FROM sized), \
+         readable AS (SELECT by_owner.*, (pg_catalog.sum(text_bytes) \
+             OVER (ORDER BY own DESC, owner_up_to, sort_order, name, id \
+                 ROWS UNBOUNDED PRECEDING))::pg_catalog.int8 AS read_up_to FROM by_owner) "
+    };
+}
+
+/// The folders the app may read, as `readable` ([`in_turns_of_owners!`]):
+/// the role's own, and the others that fit. A statement keeps to the budget
+/// with [`within_folder_budget!`]. The windows go over every such folder, so
+/// a row's place in them does not depend on what else the statement asks
+/// for.
 macro_rules! readable_folders {
     () => {
         concat!(
-            "WITH readable AS (SELECT f.id, f.name, f.parent_id, f.sort_order, f.owner, \
-                 f.visibility, (f.owner = current_user) AS own, (pg_catalog.sum(",
+            "WITH sized AS (SELECT f.id, f.name, f.parent_id, f.sort_order, f.owner, \
+                 f.visibility, (f.owner = current_user) AS own, (",
             folder_size!(),
-            ") OVER (ORDER BY (f.owner = current_user) DESC, f.sort_order, f.name, f.id \
-                 ROWS UNBOUNDED PRECEDING))::pg_catalog.int8 AS read_up_to \
-             FROM folders f WHERE f.owner = current_user OR (",
+            ") AS text_bytes FROM folders f WHERE f.owner = current_user OR (",
             folder_fits!(),
-            ")) "
+            "))",
+            in_turns_of_owners!()
         )
     };
 }
@@ -532,15 +554,14 @@ macro_rules! session_columns {
 macro_rules! readable_sessions {
     () => {
         concat!(
-            "WITH readable AS (SELECT ",
+            "WITH sized AS (SELECT ",
             session_columns!(),
-            ", (s.owner = current_user) AS own, (pg_catalog.sum(",
+            ", (s.owner = current_user) AS own, (",
             session_size!(),
-            ") OVER (ORDER BY (s.owner = current_user) DESC, s.sort_order, s.name, s.id \
-                 ROWS UNBOUNDED PRECEDING))::pg_catalog.int8 AS read_up_to \
-             FROM sessions s WHERE s.owner = current_user OR (",
+            ") AS text_bytes FROM sessions s WHERE s.owner = current_user OR (",
             session_fits!(),
-            ")) "
+            "))",
+            in_turns_of_owners!()
         )
     };
 }
@@ -2801,6 +2822,7 @@ mod tests {
         ] {
             assert!(statement.contains(&folders), "{statement}");
             assert!(statement.contains(folder_fits!()), "{statement}");
+            assert!(statement.contains(in_turns_of_owners!()), "{statement}");
         }
         for statement in [
             LIST_SESSIONS,
@@ -2812,6 +2834,7 @@ mod tests {
         ] {
             assert!(statement.contains(&sessions), "{statement}");
             assert!(statement.contains(session_fits!()), "{statement}");
+            assert!(statement.contains(in_turns_of_owners!()), "{statement}");
         }
         assert!(GET_SESSION.contains(session_fits!()));
     }
