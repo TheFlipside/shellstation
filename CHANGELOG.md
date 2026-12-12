@@ -201,27 +201,6 @@ Issues that are still to be addressed. Those that are kept as they are, by decis
 
 - In PostgreSQL mode, a session that named another user's session as its jump host before that was refused (see **Fixed** of 0.40.0) keeps it until its owner picks one of their own. Where the owner's app reads the tree while the session names it, it notes the session, names it at each start and refuses to connect it directly, or through it, once the jump host is deleted (see **Fixed** above). The note is in that machine's local database: a machine or account of the owner's that has not read the tree while the session named the jump host, as one set up after the deletion, knows nothing of it, and connects the session directly, and nobody is told. And each machine asks for a save of its own: the one where the owner saved a jump host, or none, forgets the note, and another still refuses the session until it is saved there as well. `docs/ADMIN_GUIDE.md` §5 has a query for a superuser that lists these sessions, with what to tell their owners. Refusing the deletion would let one user's session keep another user from deleting their own. Left over from the jump host fix; found by its pre-commit audit.
 
-- On Windows, any user of the machine who can read the system-wide `known_hosts` can still hide its revocations from a user whose ShellStation has nothing stored from it (see **Fixed** of 0.40.0). That is the case when:
-  - the user's ShellStation has never read the file whole, such as for a new user, or
-  - nothing could be stored: there is no local data directory, or writing failed, both of which are logged.
-
-  To hide them, a local user holds the file open without sharing it for reading, from before the victim's first connection on. They would also have to do that while a network attacker presents the revoked key, which the victim had already trusted in their own `known_hosts`. For a user whose ShellStation has read the file whole and stored what it read, a hold keeps the revocations last read, and a change since leaves the key unchecked.
-
-  "Unchecked" is a warning, not a refusal. While the file is held after an administrator has changed it, every connection that would not already be refused or warned about warns, first connections and keys the user's own `known_hosts` trusts alike, and accepting takes a click. A user who clicks through accepts a key that the new revocation might name. The hold can keep these warnings up until it ends, for every user of the machine, but only after an administrator's edit, which the hold also keeps every ShellStation from reading. The alternatives would be trusting the key, which would hide the revocation, or refusing every connection, which would let the hold shut users out.
-
-  Three smaller limits remain:
-  - **Revocations removed since.** A revocation that an administrator has taken out still refuses its key while the file is held, until it can be read again.
-  - **Edits too close together.** Two edits within the same tick of the clock, by default about 16 ms on Windows (not measured here), leave the same last-written time. If ShellStation read the file between them, and the second keeps its size, the second goes unnoticed.
-  - **Entries other than revocations.** While the file is held, a key on record in it neither trusts the key nor makes the prompt a warning, as before.
-
-  Rejected alternatives:
-  - **Leaving the key unchecked whenever the file is held and nothing is stored.** This would let any user put a warning on the connections of every user whose ShellStation has not read the file.
-  - **Keeping the file open while the app runs.** This would stop administrators' `Set-Content` and `move /y` on the file, and would not help a user whose ShellStation has not read it yet.
-
-  Found by the pre-commit audit of the system-wide `known_hosts` change, and narrowed by the fix under **Fixed** of 0.40.0.
-
-- In PostgreSQL mode the app can need several times the memory of what it reads of other users' folders and sessions, which is at most 16 MiB and 64 MiB of text. It holds that text more than once, as rows, as the window's data and as JSON between the two. Pre-existing; found by the pre-commit audit of the row limits.
-
 ## 0.50.0 - 2026-12-09
 
 ### Added
