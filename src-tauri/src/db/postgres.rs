@@ -1482,8 +1482,9 @@ impl DatabaseProvider for PostgresProvider {
     // ── Folders ──────────────────────────────────────────────────────────
 
     async fn create_folder(&self, folder: NewFolder) -> DbResult<Folder> {
-        let id = Uuid::new_v4();
-        let id_str = id.to_string();
+        // The ID the row gets is drawn by the database, for every role but
+        // the table owner (`shellstation_draw_id`), and read back.
+        let id_str = Uuid::new_v4().to_string();
         let parent_str = folder.parent_id.map(|u| u.to_string());
 
         let mut tx = self
@@ -1539,7 +1540,7 @@ impl DatabaseProvider for PostgresProvider {
         let row = sqlx::query(
             "INSERT INTO folders (id, name, parent_id, sort_order, owner, visibility) \
              VALUES ($1, $2, $3, $4, current_user, 'personal') \
-             RETURNING owner, visibility",
+             RETURNING id, owner, visibility",
         )
         .bind(&id_str)
         .bind(&folder.name)
@@ -1549,6 +1550,7 @@ impl DatabaseProvider for PostgresProvider {
         .await
         .map_err(failed("Failed to create folder"))?;
 
+        let id = parse_uuid(row.get("id"))?;
         let owner: String = row.get("owner");
         let visibility: String = row.get("visibility");
 
@@ -1636,8 +1638,8 @@ impl DatabaseProvider for PostgresProvider {
     // ── Sessions ─────────────────────────────────────────────────────────
 
     async fn create_session(&self, session: NewSession) -> DbResult<Session> {
-        let id = Uuid::new_v4();
-        let id_str = id.to_string();
+        // Drawn by the database and read back, as a folder's.
+        let id_str = Uuid::new_v4().to_string();
         let folder_str = session.folder_id.to_string();
         let jump_str = session.jump_host_id.map(|u| u.to_string());
 
@@ -1692,7 +1694,7 @@ impl DatabaseProvider for PostgresProvider {
                  login_sequence_id, owner, visibility) \
              VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16, \
                      current_user, 'personal') \
-             RETURNING owner, visibility",
+             RETURNING id, owner, visibility",
         )
         .bind(&id_str)
         .bind(&folder_str)
@@ -1714,6 +1716,7 @@ impl DatabaseProvider for PostgresProvider {
         .await
         .map_err(failed("Failed to create session"))?;
 
+        let id = parse_uuid(row.get("id"))?;
         let owner: String = row.get("owner");
         let visibility: String = row.get("visibility");
 

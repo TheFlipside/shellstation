@@ -86,11 +86,12 @@ GRANT shellstation_users TO jdoe;
 
 The PostgreSQL role name becomes the `owner` value in RLS — each user sees their own personal items and all shared items.
 
-Three things to avoid:
+Four things to avoid:
 
 - **A role named `local`.** That is the placeholder owner of rows from before RLS was set up. A role with that name would own all such rows, personal ones included. Nobody else can claim one once row-level security is on. Per-user mappings from before they had an owner carry the same placeholder (section 5). There a role with that name gets no more than any other role, but it cannot save a mapping of its own.
 - **Granting `shellstation_admin` to regular users.** Members of the role that owns the tables have its rights over them. They get past the triggers, so they can put their rows into anyone's folder, and they can change the row-level security itself.
 - **More than the four privileges above.** `GRANT ALL PRIVILEGES` on the tables includes `TRIGGER` and `TRUNCATE`, which reach past row-level security: a trigger of a user's own runs when other users write, as those users, and `TRUNCATE` empties a table whatever its policies say. `CREATE` on the schema `public` lets a user put operators and functions there that other users' statements may run in place of the built-in ones. ShellStation needs none of these as a regular user.
+- **Letting a regular user set `session_replication_role`.** From PostgreSQL 15 on, `GRANT SET ON PARAMETER session_replication_role` lets a role that is no superuser set it to `replica` for its own sessions, and then none of the triggers of the setup fire for what it writes: it can hand its rows to another role, put them into anyone's folder, name another user's session as a jump host and choose the ID of a new row. ShellStation never sets it.
 
 ### 2.2 Per-User Grants (Alternative)
 
@@ -269,7 +270,7 @@ WITH RECURSIVE has(member) AS (
 SELECT member::regrole AS member FROM has;
 ```
 
-And three that should list only what you set up yourself. A role that bypasses row-level security reads and writes every user's items. Before PostgreSQL 16, one that may create roles can make itself a member of the admin role and set its password. The predefined roles that read and write the server's files or run its programs reach past the database altogether. And a setting stored for a role, such as a search path for the admin role, applies at each of its connections:
+And four that should list only what you set up yourself. A role that bypasses row-level security reads and writes every user's items. A role that may set `session_replication_role` stops the triggers of the setup for what it writes (section 2.1); the last query lists the settings anyone has been granted, from PostgreSQL 15 on. Before PostgreSQL 16, one that may create roles can make itself a member of the admin role and set its password. The predefined roles that read and write the server's files or run its programs reach past the database altogether. And a setting stored for a role, such as a search path for the admin role, applies at each of its connections:
 
 ```sql
 -- Your superusers and no one else
@@ -284,6 +285,9 @@ FROM pg_auth_members m WHERE m.roleid::regrole::text ~ '^pg_';
 SELECT CASE WHEN s.setrole = 0::oid THEN 'every role' ELSE s.setrole::regrole::text END AS for_role,
        COALESCE(d.datname::text, 'every database') AS in_database, s.setconfig AS settings
 FROM pg_db_role_setting s LEFT JOIN pg_database d ON d.oid = s.setdatabase;
+
+-- Settings that someone who is no superuser has been granted (PostgreSQL 15+)
+SELECT p.parname, p.paracl FROM pg_parameter_acl p;
 ```
 
 And the table that says which migrations are applied, which every user could write to under Option B, as regular users could until the release that leaves it to the admin role (section 5). It should have one row for each migration of the newest ShellStation version the admin role has started, each with `success` true, and no other. Start that version once against an empty database of its own if you need something to compare with:
@@ -494,6 +498,8 @@ FROM sessions s JOIN folders f ON f.id = s.folder_id WHERE s.owner <> f.owner;
 SELECT c.id, c.name, c.owner, p.name AS folder, p.owner AS folder_owner
 FROM folders c JOIN folders p ON p.id = c.parent_id WHERE c.owner <> p.owner;
 ```
+
+**IDs (the release that has the database draw them):** The database draws the ID of every new folder and session, for every role but the admin role, its members and superusers, and refuses a change of an ID by anyone else ([DESIGN.md §4.5.1](DESIGN.md#451-how-rls-works)). Until then a user who added a row under an ID that was taken was refused, also where the row of that ID was another user's and one they cannot see, which told whether it exists. It takes effect at the admin role's first start of this release, like any change to the setup. Restore a backup as a superuser, as section 6 does: a restore by a regular role would get new IDs for its rows, and the rows that refer to them would not be restored.
 
 **Jump hosts (the release that keeps them with their session's owner):** Until this release a session could name any session as its jump host, another user's included, and for a statement of a user's own the ID was enough, shared or not. The owner of a shared session thereby chose which of another user's sessions that user went through when opening it, and the owner of a jump host could take it from under another user's session by deleting it. From this release on a session's jump host is one of its owner's own sessions ([DESIGN.md §4.5.1](DESIGN.md#451-how-rls-works)). ShellStation offers no other for a new choice and accepts no other for a session that does not have it already, and it opens no connection through one, whatever the database holds. The start of the owning role adds the trigger that makes the database refuse it as well, `sessions_own_jump_host` in the triggers query above.
 

@@ -682,15 +682,28 @@ async fn warn_of_migrations_not_of_this_build(pool: &sqlx::PgPool) {
     }
 }
 
+/// The ID that `shellstation_draw_id` draws on a server without
+/// `gen_random_uuid`, which PostgreSQL has from version 13 on: 32 hexadecimal
+/// digits of an MD5 sum, with dashes where a UUID has them. What it is summed
+/// from can be guessed, but no role but the table owner chooses an ID with
+/// it, so a guessed one is of no use.
+const DRAWN_ID_FALLBACK: &str =
+    "(SELECT pg_catalog.substr(m.h, 1, 8) || '-' || pg_catalog.substr(m.h, 9, 4) \
+     || '-' || pg_catalog.substr(m.h, 13, 4) || '-' || pg_catalog.substr(m.h, 17, 4) \
+     || '-' || pg_catalog.substr(m.h, 21, 12) \
+     FROM (SELECT pg_catalog.md5(pg_catalog.random()::pg_catalog.text \
+                  || pg_catalog.clock_timestamp()::pg_catalog.text \
+                  || pg_catalog.pg_backend_pid()::pg_catalog.text) AS h) m)";
+
 /// The trigger functions of [`setup_postgres_rls`], each with its name and
 /// its body, in the order the setup creates them.
-fn rls_functions() -> [(&'static str, String); 4] {
+fn rls_functions() -> [(&'static str, String); 5] {
     // Triggers keep a row with its owner, in a folder of its owner's, and
     // behind a jump host of its owner's.
     //
     // A shared row can be changed by its owner alone: the policies give no
     // one else an UPDATE on it (see `OBSOLETE_POLICIES` for when they did).
-    // What the policies cannot say is left to four functions:
+    // What the policies cannot say is left to five functions:
     //
     // - `shellstation_keep_owner`: an owner cannot hand a row to another
     //   role. Owner changes are left to superusers (who reassign a removed
@@ -734,6 +747,17 @@ fn rls_functions() -> [(&'static str, String); 4] {
     //   it. `session_connect` holds a chain to the same rule
     //   (`commands::session::jump_host_is_its_owners`), for what was named
     //   before this function refused it.
+    // - `shellstation_draw_id`: the database draws the ID of a new folder or
+    //   session, and no one changes one. A primary key is checked without
+    //   row-level security, as every unique constraint is, so a role that
+    //   chose the ID of a new row was refused where it was taken, also by a
+    //   row it cannot see: the refusal told whether a folder or session with
+    //   that ID exists. With the ID drawn, the ID a role gives is not used,
+    //   and a new row under a taken one is made under another. The app reads
+    //   back the ID its row got. The table owner, its members and superusers
+    //   keep the ID they give, so that a restore keeps its rows' IDs. Its
+    //   triggers come first of a table's, by their names, so that the
+    //   functions after it see the ID the row gets.
     //
     // The first two were all that kept a shared row from being taken over
     // or moved away while anyone could update it. They stay for a database
@@ -861,6 +885,32 @@ fn rls_functions() -> [(&'static str, String); 4] {
                  END"
             ),
         ),
+        // A change of an ID that leaves it as it was is let through.
+        (
+            "shellstation_draw_id",
+            format!(
+                "DECLARE drawn text; \
+                 BEGIN \
+                     IF {table_owner} THEN \
+                         RETURN NEW; \
+                     END IF; \
+                     IF TG_OP = 'UPDATE' THEN \
+                         IF NEW.id IS DISTINCT FROM OLD.id THEN \
+                             RAISE EXCEPTION 'only the table owner can change the id of a % row', \
+                                 TG_TABLE_NAME USING ERRCODE = 'insufficient_privilege'; \
+                         END IF; \
+                         RETURN NEW; \
+                     END IF; \
+                     IF pg_catalog.current_setting('server_version_num')::pg_catalog.int4 >= 130000 THEN \
+                         EXECUTE 'SELECT pg_catalog.gen_random_uuid()::pg_catalog.text' INTO drawn; \
+                     ELSE \
+                         drawn := {DRAWN_ID_FALLBACK}; \
+                     END IF; \
+                     NEW.id := drawn; \
+                     RETURN NEW; \
+                 END"
+            ),
+        ),
     ]
 }
 
@@ -876,20 +926,30 @@ type RlsTrigger = (
 );
 
 /// The triggers of [`setup_postgres_rls`].
-fn rls_triggers() -> [RlsTrigger; 7] {
+fn rls_triggers() -> [RlsTrigger; 9] {
     // Each trigger with its table, its function, when it fires, that last
     // as `pg_trigger.tgtype` has it (`ON_CHANGE`, `ON_PLACING`), and its
     // column. The first two functions are for updates that change their
-    // column. The other two are for new rows as well and look at the column
+    // column. The next two are for new rows as well and look at the column
     // themselves: `shellstation_own_folder` is told which as its argument,
     // and `shellstation_own_jump_host`, which has one column to look at, is
     // called only for a row that names a jump host. A foreign key that
     // clears the column of a deleted jump host therefore does not call it.
+    // `shellstation_draw_id` is for new rows and for an update that names
+    // `id`, and looks at the operation itself. Its triggers come first of
+    // their tables', as triggers of the same kind fire in the order of their
+    // names, so the others see the ID a new row gets.
     let on_change = |column: &str, table: &str, function: &str| {
         format!(
             "BEFORE UPDATE OF {column} ON {table} FOR EACH ROW \
              WHEN (OLD.{column} IS DISTINCT FROM NEW.{column}) \
              EXECUTE FUNCTION {RLS_SCHEMA}.{function}()"
+        )
+    };
+    let drawing = |table: &str| {
+        format!(
+            "BEFORE INSERT OR UPDATE OF id ON {table} FOR EACH ROW \
+             EXECUTE FUNCTION {RLS_SCHEMA}.shellstation_draw_id()"
         )
     };
     let on_placing = |column: &str, table: &str| {
@@ -899,6 +959,22 @@ fn rls_triggers() -> [RlsTrigger; 7] {
         )
     };
     [
+        (
+            "folders_draw_id",
+            "folders",
+            "shellstation_draw_id",
+            drawing("folders"),
+            ON_PLACING,
+            "id",
+        ),
+        (
+            "sessions_draw_id",
+            "sessions",
+            "shellstation_draw_id",
+            drawing("sessions"),
+            ON_PLACING,
+            "id",
+        ),
         (
             "folders_keep_owner",
             "folders",
@@ -971,7 +1047,8 @@ fn rls_trigger_shape((_, _, _, definition, tgtype, column): &RlsTrigger) -> Stri
     // Whether a trigger has an argument and a condition is read off the
     // definition it is created with, so the two cannot differ:
     // `shellstation_own_folder` has its column as its argument and no
-    // condition, the other functions a condition and no argument.
+    // condition, `shellstation_draw_id` neither, the other functions a
+    // condition and no argument.
     //
     // The argument is kept as its bytes with a zero byte after it, which
     // `encode` writes as a backslash and three zeros. The text to compare it
@@ -3406,6 +3483,18 @@ mod tests {
     const BY_MOVE_TRIGGER: &str = "only its owner can move";
     const BY_FOLDER_TRIGGER: &str = "can only be put into one's own folders";
     const BY_RING: &str = "cannot be put into itself or below itself";
+    const BY_ID_TRIGGER: &str = "only the table owner can change the id";
+
+    /// Run `sql`, the `INSERT` of one row into `folders` or `sessions`, and
+    /// return the ID the row got: the database draws it for every role but
+    /// the table owner (`shellstation_draw_id`), whatever `sql` gives.
+    async fn inserted(pool: &sqlx::PgPool, sql: &str) -> uuid::Uuid {
+        let id: String = sqlx::query_scalar(sqlx::AssertSqlSafe(format!("{sql} RETURNING id")))
+            .fetch_one(pool)
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+        id.parse().unwrap()
+    }
 
     fn refused(result: Result<sqlx::postgres::PgQueryResult, sqlx::Error>, by: &str) -> bool {
         matches!(result, Err(sqlx::Error::Database(e))
@@ -3417,18 +3506,19 @@ mod tests {
         parent: Option<uuid::Uuid>,
         visibility: &str,
     ) -> uuid::Uuid {
-        let id = uuid::Uuid::new_v4();
-        sqlx::query(
+        // The ID the row gets, which the database draws for every role but
+        // the table owner (`shellstation_draw_id`).
+        let id: String = sqlx::query_scalar(
             "INSERT INTO folders (id, name, parent_id, sort_order, owner, visibility) \
-             VALUES ($1, 'folder', $2, 0, current_user, $3)",
+             VALUES ($1, 'folder', $2, 0, current_user, $3) RETURNING id",
         )
-        .bind(id)
+        .bind(uuid::Uuid::new_v4())
         .bind(parent)
         .bind(visibility)
-        .execute(pool)
+        .fetch_one(pool)
         .await
         .unwrap();
-        id
+        id.parse().unwrap()
     }
 
     /// `setup_postgres_rls` against a real server, with the roles the admin
@@ -6080,8 +6170,7 @@ mod tests {
         pg_exec(&pool, &role(&alice)).await.unwrap();
         let folder = insert_folder(&pool, None, "shared").await;
         let subfolder = insert_folder(&pool, Some(folder), "shared").await;
-        let (session, sql) = new_session(folder, "shared");
-        pg_exec(&pool, &sql).await.unwrap();
+        let session = inserted(&pool, &new_session(folder, "shared").1).await;
         let take_folder = format!("UPDATE folders SET owner = current_user WHERE id = '{folder}'");
         let take_session =
             format!("UPDATE sessions SET owner = current_user WHERE id = '{session}'");
@@ -6205,8 +6294,7 @@ mod tests {
         // where it would show among hers: not a new session or folder, and
         // not one of his that he moves there. In a folder of his own, and at
         // the top level, he can.
-        let (in_own, sql) = new_session(own, "shared");
-        pg_exec(&pool, &sql).await.unwrap();
+        let in_own = inserted(&pool, &new_session(own, "shared").1).await;
         let below_own = insert_folder(&pool, Some(own), "shared").await;
         let folder_into = |parent: uuid::Uuid| {
             format!(
@@ -6760,9 +6848,11 @@ mod tests {
         let in_public = "SELECT count(*) FROM pg_proc \
                          WHERE pronamespace = 'public'::regnamespace \
                            AND proname LIKE 'shellstation\\_%'";
+        let all_functions = i64::try_from(rls_functions().len()).unwrap();
+        let all_triggers = i64::try_from(rls_triggers().len()).unwrap();
         assert_eq!(pg_count(&pool, &schema_owner).await, 1);
-        assert_eq!(pg_count(&pool, &functions_owner).await, 4);
-        assert_eq!(pg_count(&pool, &triggers).await, 7);
+        assert_eq!(pg_count(&pool, &functions_owner).await, all_functions);
+        assert_eq!(pg_count(&pool, &triggers).await, all_triggers);
         assert_eq!(pg_count(&pool, in_public).await, 0);
 
         // A start that finds the triggers as they should be leaves them: a
@@ -6799,9 +6889,9 @@ mod tests {
             ))
             .await;
         }
-        assert_eq!(pg_count(&pool, &triggers).await, 5);
+        assert_eq!(pg_count(&pool, &triggers).await, all_triggers - 2);
         setup_postgres_rls(&pool).await.unwrap();
-        assert_eq!(pg_count(&pool, &triggers).await, 7);
+        assert_eq!(pg_count(&pool, &triggers).await, all_triggers);
         assert_eq!(pg_count(&pool, in_public).await, 0);
 
         // While something else still calls the old function, it stays.
@@ -6819,7 +6909,7 @@ mod tests {
             .await;
         }
         setup_postgres_rls(&pool).await.unwrap();
-        assert_eq!(pg_count(&pool, &triggers).await, 7);
+        assert_eq!(pg_count(&pool, &triggers).await, all_triggers);
         assert_eq!(pg_count(&pool, in_public).await, 1);
         run("DROP TRIGGER another ON sessions".to_string()).await;
         run("DROP FUNCTION public.shellstation_keep_place()".to_string()).await;
@@ -6868,9 +6958,9 @@ mod tests {
 
         // A trigger that is switched off is put back as well.
         run("ALTER TABLE folders DISABLE TRIGGER folders_keep_place".to_string()).await;
-        assert_eq!(pg_count(&pool, &triggers).await, 6);
+        assert_eq!(pg_count(&pool, &triggers).await, all_triggers - 1);
         setup_postgres_rls(&pool).await.unwrap();
-        assert_eq!(pg_count(&pool, &triggers).await, 7);
+        assert_eq!(pg_count(&pool, &triggers).await, all_triggers);
 
         // The jump host's trigger is held to a shape of its own: for new
         // rows as well as updates of its column, with a condition and
@@ -6903,7 +6993,7 @@ mod tests {
             setup_postgres_rls(&pool).await.unwrap();
             assert_eq!(pg_count(&pool, as_it_should_be).await, 1, "{when_and_for}");
         }
-        assert_eq!(pg_count(&pool, &triggers).await, 7);
+        assert_eq!(pg_count(&pool, &triggers).await, all_triggers);
 
         // Bob may create functions in `public`, as every role could before
         // PostgreSQL 15, and triggers on `sessions`, as under Option B. He
@@ -6956,9 +7046,9 @@ mod tests {
         // The owning role's start replaces his trigger by one that calls its
         // own function. His function stays, with nothing calling it.
         pg_exec(&pool, &role(&admin)).await.unwrap();
-        assert_eq!(pg_count(&pool, &triggers).await, 6);
+        assert_eq!(pg_count(&pool, &triggers).await, all_triggers - 1);
         setup_postgres_rls(&pool).await.unwrap();
-        assert_eq!(pg_count(&pool, &triggers).await, 7);
+        assert_eq!(pg_count(&pool, &triggers).await, all_triggers);
         assert_eq!(pg_count(&pool, in_public).await, 1);
         pg_exec(&pool, &role(&bob)).await.unwrap();
         assert!(refused(
@@ -6979,8 +7069,8 @@ mod tests {
         pg_exec(&pool, &role(&heir)).await.unwrap();
         setup_postgres_rls(&pool).await.unwrap();
         assert_eq!(pg_count(&pool, &schema_owner).await, 1);
-        assert_eq!(pg_count(&pool, &functions_owner).await, 4);
-        assert_eq!(pg_count(&pool, &triggers).await, 7);
+        assert_eq!(pg_count(&pool, &functions_owner).await, all_functions);
+        assert_eq!(pg_count(&pool, &triggers).await, all_triggers);
         pg_exec(&pool, "RESET ROLE").await.unwrap();
         run(format!("DROP ROLE {heir}")).await;
 
@@ -6996,12 +7086,12 @@ mod tests {
         );
         assert!(!failure.contains("function "), "{failure}");
         assert_eq!(pg_count(&pool, &schema_owner).await, 0);
-        assert_eq!(pg_count(&pool, &triggers).await, 7);
+        assert_eq!(pg_count(&pool, &triggers).await, all_triggers);
         pg_exec(&pool, "RESET ROLE").await.unwrap();
         setup_postgres_rls(&pool).await.unwrap();
         assert_eq!(pg_count(&pool, &schema_owner).await, 1);
-        assert_eq!(pg_count(&pool, &functions_owner).await, 4);
-        assert_eq!(pg_count(&pool, &triggers).await, 7);
+        assert_eq!(pg_count(&pool, &functions_owner).await, all_functions);
+        assert_eq!(pg_count(&pool, &triggers).await, all_triggers);
 
         // What anyone else was granted on the schema is taken back.
         let granted = format!(
@@ -7061,7 +7151,7 @@ mod tests {
         for name in ["class", "procedure", "namespace", "number"] {
             run(format!("DROP FUNCTION public.planted_{name} CASCADE")).await;
         }
-        assert_eq!(pg_count(&pool, &triggers).await, 7);
+        assert_eq!(pg_count(&pool, &triggers).await, all_triggers);
         assert_eq!(pg_count(&pool, &granted).await, 0);
         let restored = "SELECT (SELECT count(*) FROM pg_policies \
                                 WHERE policyname = 'folders_shared_read') \
@@ -7075,6 +7165,166 @@ mod tests {
 
     /// The refusal of the trigger for jump hosts.
     const BY_JUMP_HOST_TRIGGER: &str = "can only name one of one's own sessions as its jump host";
+
+    /// The database draws the ID of a new folder or session for every role
+    /// but the table owner, and no one else changes one, against a real
+    /// server: so a taken ID, of a row one cannot see as well, is not
+    /// refused. Same server as for `shared_rows_keep_their_owner`; run with
+    /// `--ignored ids_are_drawn`.
+    #[tokio::test]
+    #[ignore = "needs a throwaway PostgreSQL server in SHELLSTATION_TEST_PG_URL"]
+    async fn ids_are_drawn_by_the_database() {
+        with_rls_test_database(check_ids_are_drawn_by_the_database).await;
+    }
+
+    async fn check_ids_are_drawn_by_the_database(
+        opts: sqlx::postgres::PgConnectOptions,
+        admin: String,
+        alice: String,
+        bob: String,
+    ) {
+        use db::models::{NewFolder, NewSession};
+        use db::DatabaseProvider;
+
+        // One connection, so each SET ROLE holds for the statements after
+        // it, the app's own included.
+        let pool = PgPoolOptions::new()
+            .max_connections(1)
+            .connect_with(opts)
+            .await
+            .unwrap();
+        prepare_rls_test_database(&pool, &admin, &alice, &bob).await;
+        let app = PostgresProvider::new(pool.clone());
+        let role = |role: &str| format!("SET ROLE {role}");
+        let folder_sql = |id: uuid::Uuid| {
+            format!(
+                "INSERT INTO folders (id, name, owner, visibility) \
+                 VALUES ('{id}', 'f', current_user, 'personal')"
+            )
+        };
+        let session_sql = |id: uuid::Uuid, folder: uuid::Uuid| {
+            format!(
+                "INSERT INTO sessions (id, folder_id, name, hostname, username, owner, visibility) \
+                 VALUES ('{id}', '{folder}', 's', 'h', '', current_user, 'personal')"
+            )
+        };
+        let exists =
+            |table: &str, id: uuid::Uuid| format!("SELECT count(*) FROM {table} WHERE id = '{id}'");
+
+        // Bob's personal folder and session, which alice cannot see.
+        pg_exec(&pool, &role(&bob)).await.unwrap();
+        let his_folder = inserted(&pool, &folder_sql(uuid::Uuid::new_v4())).await;
+        let his_session = inserted(&pool, &session_sql(uuid::Uuid::new_v4(), his_folder)).await;
+
+        // Alice gives his IDs, and a free one: none of them is refused, and
+        // each row gets an ID of the database's, in the shape of the app's.
+        pg_exec(&pool, &role(&alice)).await.unwrap();
+        assert_eq!(pg_count(&pool, &exists("folders", his_folder)).await, 0);
+        let free = uuid::Uuid::new_v4();
+        let mut hers = Vec::new();
+        for given in [his_folder, free] {
+            let got = inserted(&pool, &folder_sql(given)).await;
+            assert_ne!(got, given);
+            hers.push(got);
+        }
+        let her_folder = hers[0];
+        for given in [his_session, free] {
+            let got = inserted(&pool, &session_sql(given, her_folder)).await;
+            assert_ne!(got, given);
+            assert_ne!(got, his_session);
+        }
+        let drawn: Vec<String> = sqlx::query_scalar("SELECT id FROM folders ORDER BY id")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert_eq!(drawn.len(), 2);
+        for id in &drawn {
+            assert_eq!(id.len(), 36, "{id}");
+            assert_eq!(uuid::Uuid::parse_str(id).unwrap().to_string(), *id);
+        }
+
+        // The ID is drawn before the triggers after it look at the row: a
+        // folder given the ID of its own parent is no ring, and gets a
+        // drawn one, where the look up the tree would otherwise have
+        // refused it, and told so whether the ID is taken.
+        let below = inserted(
+            &pool,
+            &format!(
+                "INSERT INTO folders (id, name, parent_id, owner, visibility) \
+                 VALUES ('{her_folder}', 'b', '{her_folder}', current_user, 'personal')"
+            ),
+        )
+        .await;
+        assert_ne!(below, her_folder);
+        pg_exec(&pool, &format!("DELETE FROM folders WHERE id = '{below}'"))
+            .await
+            .unwrap();
+
+        // She changes the ID of no row of hers, to his or to a free one;
+        // an update that leaves it as it is goes through.
+        for to in [his_folder, uuid::Uuid::new_v4()] {
+            let sql = format!("UPDATE folders SET id = '{to}' WHERE id = '{her_folder}'");
+            assert!(refused(pg_exec(&pool, &sql).await, BY_ID_TRIGGER), "{sql}");
+        }
+        let same = format!("UPDATE folders SET id = id, name = 'g' WHERE id = '{her_folder}'");
+        assert_eq!(pg_exec(&pool, &same).await.unwrap().rows_affected(), 1);
+
+        // The app reads back the ID its rows got, and goes on with it.
+        let folder = app
+            .create_folder(NewFolder {
+                name: "from the app".to_string(),
+                parent_id: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(pg_count(&pool, &exists("folders", folder.id)).await, 1);
+        let session = app
+            .create_session(NewSession {
+                folder_id: folder.id,
+                name: "from the app".to_string(),
+                hostname: "host.example".to_string(),
+                port: 22,
+                protocol: "ssh".to_string(),
+                username: String::new(),
+                auth_method: "profile".to_string(),
+                jump_host_id: None,
+                tags: "[]".to_string(),
+                icon: "desktop".to_string(),
+                highlight_profile_id: None,
+                credential_profile_id: None,
+                legacy_algorithms: false,
+                login_sequence_id: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            app.get_session(session.id).await.unwrap().unwrap().id,
+            session.id
+        );
+
+        // The table owner keeps the ID it gives, as a superuser does, so
+        // that a restore keeps its rows' IDs; its own taken ID is refused.
+        pg_exec(&pool, &role(&admin)).await.unwrap();
+        let given = uuid::Uuid::new_v4();
+        assert_eq!(inserted(&pool, &folder_sql(given)).await, given);
+        pg_exec(&pool, "RESET ROLE").await.unwrap();
+        let given = uuid::Uuid::new_v4();
+        assert_eq!(inserted(&pool, &folder_sql(given)).await, given);
+        assert!(pg_exec(&pool, &folder_sql(given)).await.is_err());
+
+        // What a server before version 13 draws: the shape of a UUID, and
+        // another each time.
+        let fallback = format!("SELECT {DRAWN_ID_FALLBACK}");
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..3 {
+            let id: String = sqlx::query_scalar(sqlx::AssertSqlSafe(fallback.clone()))
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            assert_eq!(uuid::Uuid::parse_str(&id).unwrap().to_string(), id);
+            assert!(seen.insert(id));
+        }
+    }
 
     async fn check_jump_hosts_stay_with_their_owner(
         opts: sqlx::postgres::PgConnectOptions,
@@ -7127,21 +7377,16 @@ mod tests {
         // Bob has two bastions, one shared and one that only he sees.
         pg_exec(&pool, &role(&bob)).await.unwrap();
         let of_bob = insert_folder(&pool, None, "shared").await;
-        let (his_shared, sql) = new_session(of_bob, "shared", None);
-        pg_exec(&pool, &sql).await.unwrap();
-        let (his_personal, sql) = new_session(of_bob, "personal", None);
-        pg_exec(&pool, &sql).await.unwrap();
+        let his_shared = inserted(&pool, &new_session(of_bob, "shared", None).1).await;
+        let his_personal = inserted(&pool, &new_session(of_bob, "personal", None).1).await;
 
         // Alice names a bastion of her own as a jump host, for a new session
         // and for one she has.
         pg_exec(&pool, &role(&alice)).await.unwrap();
         let of_alice = insert_folder(&pool, None, "shared").await;
-        let (hers, sql) = new_session(of_alice, "personal", None);
-        pg_exec(&pool, &sql).await.unwrap();
-        let (target, sql) = new_session(of_alice, "shared", Some(hers));
-        pg_exec(&pool, &sql).await.unwrap();
-        let (other, sql) = new_session(of_alice, "shared", None);
-        pg_exec(&pool, &sql).await.unwrap();
+        let hers = inserted(&pool, &new_session(of_alice, "personal", None).1).await;
+        let target = inserted(&pool, &new_session(of_alice, "shared", Some(hers)).1).await;
+        let other = inserted(&pool, &new_session(of_alice, "shared", None).1).await;
         assert_eq!(affected(set_jump(other, hers)).await, 1);
 
         // She names none of bob's: not the one he shares, and not the one
@@ -7166,8 +7411,7 @@ mod tests {
         // another of her own in place of the one a session has.
         let clear = format!("UPDATE sessions SET jump_host_id = NULL WHERE id = '{other}'");
         assert_eq!(affected(clear).await, 1);
-        let (hers_too, sql) = new_session(of_alice, "personal", None);
-        pg_exec(&pool, &sql).await.unwrap();
+        let hers_too = inserted(&pool, &new_session(of_alice, "personal", None).1).await;
         assert_eq!(affected(set_jump(target, hers_too)).await, 1);
         assert_eq!(jump_of(target).await, Some(hers_too.to_string()));
         assert_eq!(affected(set_jump(target, hers)).await, 1);
@@ -7319,10 +7563,12 @@ mod tests {
         // session is not its to update.
         pg_exec(&pool, &role(&admin)).await.unwrap();
         let of_admin = insert_folder(&pool, None, "personal").await;
-        let (_, sql) = new_session(of_admin, "personal", Some(his_personal));
-        pg_exec(&pool, &sql).await.unwrap();
-        let (its_own, sql) = new_session(of_admin, "personal", None);
-        pg_exec(&pool, &sql).await.unwrap();
+        let _ = inserted(
+            &pool,
+            &new_session(of_admin, "personal", Some(his_personal)).1,
+        )
+        .await;
+        let its_own = inserted(&pool, &new_session(of_admin, "personal", None).1).await;
         assert_eq!(affected(set_jump(its_own, his_personal)).await, 1);
         assert_eq!(jump_of(its_own).await, Some(his_personal.to_string()));
         assert_eq!(affected(set_jump(target, his_personal)).await, 0);
@@ -8082,15 +8328,15 @@ mod tests {
         };
 
         // A database the setup has never been applied to, as one is whose
-        // first setup failed: the schema and the four functions, and on the
-        // tables two constraints, two primary keys, seven triggers, eight
+        // first setup failed: the schema and the five functions, and on the
+        // tables two constraints, two primary keys, nine triggers, eight
         // policies and row-level security four times. None of it is there
         // in another version's shape, and nothing is there that is to go.
         // And the grant above, as the admin guide had it, lets the two users
         // write to the table of applied migrations, and to the tables the
         // app does not use.
         let gaps = check_postgres_rls(&user).await.unwrap();
-        assert_eq!(gaps.len(), 5 + 2 + 2 + 7 + 8 + 4 + 4, "{gaps:?}");
+        assert_eq!(gaps.len(), 6 + 2 + 2 + 9 + 8 + 4 + 4, "{gaps:?}");
         assert!(gaps.iter().all(|gap| !gap.what.contains(", which is")));
         let granted_on_all_tables = [
             "privileges on _sqlx_migrations",
@@ -8514,24 +8760,36 @@ mod tests {
         }
         // A session of the user's own that has a row there, from before, can
         // still be deleted by them, and the row goes with it.
-        for sql in [
+        // Their IDs are drawn by the database (`shellstation_draw_id`).
+        let folder = inserted(
+            &user,
             "INSERT INTO folders (id, name, owner) VALUES ('f', 'f', current_user)",
-            "INSERT INTO sessions (id, folder_id, name, hostname, username, owner) \
-             VALUES ('s', 'f', 's', 'h', '', current_user)",
-        ] {
-            pg_exec(&user, sql).await.unwrap();
-        }
+        )
+        .await;
+        let session = inserted(
+            &user,
+            &format!(
+                "INSERT INTO sessions (id, folder_id, name, hostname, username, owner) \
+                 VALUES ('s', '{folder}', 's', 'h', '', current_user)"
+            ),
+        )
+        .await;
         pg_exec(
             &server,
-            "INSERT INTO credentials (id, session_id, username, auth_type, keychain_ref) \
-             VALUES ('c', 's', '', 'password', '')",
+            &format!(
+                "INSERT INTO credentials (id, session_id, username, auth_type, keychain_ref) \
+                 VALUES ('c', '{session}', '', 'password', '')"
+            ),
         )
         .await
         .unwrap();
-        pg_exec(&user, "DELETE FROM sessions WHERE id = 's'")
-            .await
-            .unwrap();
-        pg_exec(&user, "DELETE FROM folders WHERE id = 'f'")
+        pg_exec(
+            &user,
+            &format!("DELETE FROM sessions WHERE id = '{session}'"),
+        )
+        .await
+        .unwrap();
+        pg_exec(&user, &format!("DELETE FROM folders WHERE id = '{folder}'"))
             .await
             .unwrap();
         assert_eq!(pg_count(&server, "SELECT count(*) FROM sessions").await, 0);
