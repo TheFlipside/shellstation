@@ -15,7 +15,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { useSessionStore, type Session } from "../stores/sessionStore";
 import { useTerminalStore } from "../stores/terminalStore";
 import { useToastStore } from "../stores/toastStore";
-import { TerminalTabs, keepInsertionOrder } from "./TerminalTabs";
+import { TerminalTabs, keepInsertionOrder, quickConnectTitle } from "./TerminalTabs";
 
 interface StubTerminalProps {
   sessionId: string;
@@ -448,6 +448,31 @@ describe("TerminalTabs tab strip", () => {
     expect(scrollIntoView).toHaveBeenCalledTimes(1);
     expect(scrollIntoView).toHaveBeenCalledWith({ block: "nearest", inline: "nearest" });
     expect(scrollIntoView.mock.contexts[0]).toBe(screen.getByTitle("db-server"));
+  });
+});
+
+describe("quickConnectTitle", () => {
+  const params = {
+    protocol: "ssh" as const,
+    host: "example.com",
+    port: 22,
+    username: "admin",
+    authMethod: "password" as const,
+    authCredential: "",
+  };
+
+  it("names the user and host, or the host and port over Telnet", () => {
+    expect(quickConnectTitle(params)).toBe("admin@example.com");
+    expect(quickConnectTitle({ ...params, protocol: "telnet", port: 23 })).toBe("example.com:23");
+  });
+
+  it("writes a host in another script out, as the app shows hosts elsewhere", () => {
+    // A Cyrillic a in place of the Latin one.
+    const host = `ex${String.fromCodePoint(0x430)}mple.com`;
+    expect(quickConnectTitle({ ...params, host })).toBe("admin@ex\\u{0430}mple.com");
+    expect(quickConnectTitle({ ...params, host, protocol: "telnet", port: 23 })).toBe(
+      "ex\\u{0430}mple.com:23",
+    );
   });
 });
 

@@ -817,6 +817,8 @@ pub async fn db_import(
     data: ExportData,
 ) -> Result<String, String> {
     validate_import_data(&data)?;
+    // Before anything is written, so that what is left out is settled first.
+    let left_out = sessions_left_out(&data.sessions);
 
     let mut folder_count = 0u32;
     let mut skipped_folders = 0u32;
@@ -894,6 +896,9 @@ pub async fn db_import(
     let mut created_sessions: HashMap<Uuid, Uuid> = HashMap::new();
     let mut cleared_usernames = 0u32;
     for session in &data.sessions {
+        if left_out.contains(&session.id) {
+            continue;
+        }
         let Some(remapped_folder) = folder_id_map.get(&session.folder_id).copied() else {
             return Err(format!(
                 "Failed to import session '{}': parent folder was not imported",
@@ -1093,6 +1098,7 @@ pub async fn db_import(
              {skipped_profiles} duplicate highlight profiles, {skipped_sequences} duplicate login sequences)"
         );
     }
+    summary.push_str(&left_out_note(left_out.len()));
     summary.push_str(&cleared_usernames_note(cleared_usernames));
     summary.push_str(&refused_jump_hosts_note(refused_jump_hosts));
     summary.push_str(&over_limit_profiles_note(over_limit_profiles));
@@ -1126,6 +1132,62 @@ fn session_fields_to_import(session: &Session) -> SessionFields {
         name: crate::import::strip_imported_text(&session.name),
         hostname: crate::import::strip_imported_host(&session.hostname),
         username: crate::import::sanitize_imported_username(&session.username),
+    }
+}
+
+/// The sessions of the file that are not imported: those whose host is
+/// empty, as the mRemoteNG and `SecureCRT` imports skip one; those whose
+/// jump host is no session of the file; and those that go through one of
+/// these as a jump host, or through one of those. Each of the last two
+/// kinds would otherwise be imported without its jump host, and connect
+/// directly to a host that was to be reached through one. Taken for one by host, folder
+/// and port, sessions without a host were all but the first dropped without
+/// a word, as duplicates of each other.
+fn sessions_left_out(sessions: &[Session]) -> HashSet<Uuid> {
+    // Telnet sessions too: one that is another's jump host is connected to
+    // over SSH, through its own jump host, so without it the chain would
+    // connect directly as well.
+    let mut going_through: HashMap<Uuid, Vec<Uuid>> = HashMap::new();
+    for session in sessions {
+        if let Some(jump) = session.jump_host_id {
+            going_through.entry(jump).or_default().push(session.id);
+        }
+    }
+    let in_file: HashSet<Uuid> = sessions.iter().map(|s| s.id).collect();
+    let mut left_out: HashSet<Uuid> = HashSet::new();
+    let mut waiting: Vec<Uuid> = sessions
+        .iter()
+        .filter(|s| {
+            crate::import::strip_imported_host(&s.hostname).is_empty()
+                || s.jump_host_id.is_some_and(|j| !in_file.contains(&j))
+        })
+        .map(|s| s.id)
+        .collect();
+    // Each session is taken once, however the file orders them and however
+    // long a chain is, and a loop of jump hosts ends the walk where it
+    // comes back to one taken already.
+    while let Some(id) = waiting.pop() {
+        if left_out.insert(id) {
+            if let Some(next) = going_through.get(&id) {
+                waiting.extend(next.iter().copied());
+            }
+        }
+    }
+    left_out
+}
+
+/// What the import's summary says about the sessions it left out; see
+/// [`sessions_left_out`]. Nothing if there are none.
+fn left_out_note(left_out: usize) -> String {
+    match left_out {
+        0 => String::new(),
+        1 => ". 1 session was not imported, as it has no host, or goes through a \
+              jump host that has none or is not in the file"
+            .to_string(),
+        n => format!(
+            ". {n} sessions were not imported, as they have no host, or go \
+             through a jump host that has none or is not in the file"
+        ),
     }
 }
 
@@ -1939,6 +2001,66 @@ mod tests {
         let (rows, _) = credentials_to_import(&[spoofed, long], &created_sessions);
         assert_eq!(rows[0].username, "admin");
         assert_eq!(rows[1].username, "");
+    }
+
+    #[test]
+    fn sessions_without_a_host_or_jump_host_are_left_out_with_what_goes_through_them() {
+        let empty = session("empty", "", 22);
+        let other_empty = session("other empty", "", 22);
+        let mut through = session("through", "web.example", 22);
+        through.jump_host_id = Some(empty.id);
+        let mut further = session("further", "app.example", 22);
+        further.jump_host_id = Some(through.id);
+        let bastion = session("bastion", "bastion.example", 22);
+        let mut fine = session("fine", "db.example", 22);
+        fine.jump_host_id = Some(bastion.id);
+        // A jump host that is no session of the file, and what goes
+        // through the session that names it.
+        let mut elsewhere = session("elsewhere", "x.example", 22);
+        elsewhere.jump_host_id = Some(Uuid::new_v4());
+        let mut behind = session("behind", "y.example", 22);
+        behind.jump_host_id = Some(elsewhere.id);
+        // A loop of jump hosts that goes through none without a host is
+        // imported, and the walk ends on it.
+        let mut ring_a = session("ring a", "a.example", 22);
+        let mut ring_b = session("ring b", "b.example", 22);
+        ring_a.jump_host_id = Some(ring_b.id);
+        ring_b.jump_host_id = Some(ring_a.id);
+
+        // Listed in an order in which a link comes before what it goes
+        // through, so that one round would not be enough.
+        let sessions = [
+            further.clone(),
+            through.clone(),
+            empty.clone(),
+            fine,
+            bastion,
+            behind.clone(),
+            elsewhere.clone(),
+            ring_a,
+            ring_b,
+            other_empty.clone(),
+        ];
+        let left_out = sessions_left_out(&sessions);
+        let expected: HashSet<Uuid> = [
+            empty.id,
+            through.id,
+            further.id,
+            other_empty.id,
+            elsewhere.id,
+            behind.id,
+        ]
+        .into();
+        assert_eq!(left_out, expected);
+    }
+
+    #[test]
+    fn the_summary_says_how_many_sessions_were_left_out() {
+        assert_eq!(left_out_note(0), "");
+        assert!(left_out_note(1).starts_with(". 1 session was not imported, as it has no host"));
+        assert!(
+            left_out_note(4).starts_with(". 4 sessions were not imported, as they have no host")
+        );
     }
 
     #[test]

@@ -14,7 +14,7 @@ import { useSettingsStore } from "../stores/settingsStore";
 import { useToastStore } from "../stores/toastStore";
 import { usePromptQueue } from "../hooks/usePromptQueue";
 import { CommandBar } from "./CommandBar";
-import { listedName } from "../displayText";
+import { hostAsWritten, listedName } from "../displayText";
 import { invokeConnect } from "../page";
 
 // eslint-disable-next-line @typescript-eslint/no-empty-function
@@ -33,6 +33,19 @@ async function disconnectSession(id: string, type: SessionType): Promise<void> {
 
 interface TerminalTabsProps {
   uiScale: number;
+}
+
+/**
+ * The title of a tab that Quick Connect opens: the host as the app shows a
+ * host everywhere else, in printable ASCII, so that one in another script
+ * reads as what it is (`hostAsWritten`). The user name is shown as a tab's
+ * title is, which writes out what changes how text displays.
+ */
+export function quickConnectTitle(params: QuickConnectParams): string {
+  const host = hostAsWritten(params.host);
+  return params.protocol === "telnet"
+    ? `${host}:${String(params.port)}`
+    : `${params.username}@${host}`;
 }
 
 /**
@@ -212,7 +225,7 @@ export function TerminalTabs({ uiScale }: TerminalTabsProps): React.JSX.Element 
             cols: 80,
             rows: 24,
           });
-          addTab(id, `${params.host}:${String(params.port)}`, "telnet", {
+          addTab(id, quickConnectTitle(params), "telnet", {
             host: params.host,
             port: params.port,
           });
@@ -226,7 +239,7 @@ export function TerminalTabs({ uiScale }: TerminalTabsProps): React.JSX.Element 
             cols: 80,
             rows: 24,
           });
-          addTab(id, `${params.username}@${params.host}`, "ssh", {
+          addTab(id, quickConnectTitle(params), "ssh", {
             host: params.host,
             username: params.username,
           });
