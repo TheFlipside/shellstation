@@ -1786,7 +1786,7 @@ mod tests {
                     .contains("has a host made only of"),
                 "{invisible:?}"
             );
-            // A name keeps them (see the Known issues of `CHANGELOG.md`).
+            // A name keeps them (see `KNOWN_ISSUES.md`).
             assert_eq!(
                 import_of_session(session(invisible, "h", 22)),
                 Ok(()),
