@@ -19,20 +19,22 @@ import { NO_CODES, type CodeState } from "./terminalCodes";
 /**
  * What the window sends a worker: first the rules, then a text at a time.
  * `unread` is the output right before it that no worker has seen, and `codes`
- * is where the session's output was before that.
+ * is where the session's output was before that. With `hold`, the worker
+ * holds back the end of the line the text ends in (`HighlightEngine.process`).
  */
 export type HighlightRequest =
   | { kind: "rules"; rules: HighlightRule[] }
-  | { kind: "text"; text: string; unread: string; codes: CodeState };
+  | { kind: "text"; text: string; unread: string; codes: CodeState; hold: boolean };
 
 /**
  * What a worker answers: `rule` comes right before that rule runs, and `done`
- * says where the session's output is after the text.
+ * says where the session's output is after the text, but for the `held` units
+ * at its end, which the text it answers with leaves out.
  */
 export type HighlightAnswer =
   | { kind: "ready" }
   | { kind: "rule"; index: number }
-  | { kind: "done"; text: string; codes: CodeState };
+  | { kind: "done"; text: string; codes: CodeState; held: number };
 
 /** How long one rule may take on one text. */
 export const RULE_LIMIT_MS = 1_000;
@@ -73,6 +75,42 @@ export const MAX_UNREAD = 16_384;
  * such text after the other.
  */
 export const MAX_WAITING_MS = 5_000;
+
+/**
+ * How long the end of a line that an output ends in waits for the next output
+ * before it is shown by itself. The parts of what a host sends at once come
+ * right after each other; a prompt, or the echo of what is typed, is shown so
+ * much later.
+ */
+export const MAX_HOLD_MS = 20;
+
+/**
+ * How long the end of one line is held at the most, over the outputs that add
+ * to it. A host that sends a character at a time, each within `MAX_HOLD_MS`,
+ * would otherwise keep it from being shown.
+ */
+export const MAX_HELD_FOR_MS = 1_000;
+
+/**
+ * How much of a session's output that waits goes to the worker as one text, in
+ * UTF-16 units: all of it up to this, and at least one output, so that a host
+ * that sends a character at a time costs no worker run for each.
+ */
+export const MAX_MERGED = 16_384;
+
+/**
+ * How many outputs of one session may wait for its rules. Past it, what waits
+ * is shown without highlighting, as past `MAX_WAITING`: a host that sends a
+ * character at a time would otherwise keep an object for each.
+ */
+export const MAX_WAITING_OUTPUTS = 4_096;
+
+/**
+ * How much output a held end of a line waits for before it goes to the worker
+ * with it, unless its `MAX_HOLD_MS` are over first: the held end is gone
+ * through again with what follows it, and so with no less than about as much.
+ */
+export const MIN_AFTER_HELD = 1_024;
 
 /** How much of a name and of a pattern the notice quotes, in characters. */
 const MAX_NOTICE_CHARS = 64;
@@ -251,7 +289,7 @@ class RulesRunner {
         this.current = null;
         // Behind the others: a session that puts out a lot does not keep
         // them waiting.
-        if (output?.show(answer.text, answer.codes)) this.turns.add(output);
+        if (output?.show(answer.text, answer.codes, answer.held)) this.turns.add(output);
         break;
       }
     }
@@ -338,6 +376,11 @@ interface Waiting {
   asIs: boolean;
   /** The runner's clock when it came. */
   since: number;
+  /**
+   * The end of a line that the worker held back, which goes in front of the
+   * next output. Only the first can be one.
+   */
+  held?: boolean;
 }
 
 /**
@@ -355,6 +398,14 @@ export class HighlightedOutput {
   private unread = "";
   /** Where the session's output was before `unread`. */
   private codes = NO_CODES;
+  /** How many of `waiting` the text given out last is made of. */
+  private given = 0;
+  /** Ends the wait of a held end of a line for the next output. */
+  private holdTimer: number | undefined;
+  /** A held end of a line has waited long enough and is to be shown by itself. */
+  private holdOver = false;
+  /** When the line that is held was first held, or null. */
+  private holdingSince: number | null = null;
 
   constructor(private readonly writeToTerminal: (text: string) => void) {}
 
@@ -395,35 +446,97 @@ export class HighlightedOutput {
     if (text === "") return;
     this.waiting.push({ text, asIs, since: this.runner?.clock ?? 0 });
     this.waitingLength += text.length;
-    if (this.waitingLength > MAX_WAITING) {
+    if (this.waitingLength > MAX_WAITING || this.waiting.length > MAX_WAITING_OUTPUTS) {
       this.showAsIs();
     } else {
       this.runner?.request(this);
     }
   }
 
-  /** The text the rules are for next, or null if nothing waits. */
-  nextText(): { text: string; unread: string; codes: CodeState } | null {
+  /**
+   * The text the rules are for next, or null if nothing is for them now: the
+   * session's output that waits, up to `MAX_MERGED`. A held end of a line
+   * goes with what follows it once that is `MIN_AFTER_HELD`, before a text of
+   * the app's own, or once it has waited `MAX_HOLD_MS`, and by itself only in
+   * the last two cases.
+   */
+  nextText(): { text: string; unread: string; codes: CodeState; hold: boolean } | null {
+    this.given = 0;
     if (this.waiting.length === 0) return null;
-    return { text: this.waiting[0].text, unread: this.unread, codes: this.codes };
+    const first = this.waiting[0];
+    let text = "";
+    let given = 0;
+    const least = first.held ? 2 : 1;
+    while (given < this.waiting.length) {
+      const next = this.waiting[given];
+      if (next.asIs || (given >= least && text.length + next.text.length > MAX_MERGED)) break;
+      text += next.text;
+      given++;
+    }
+    // The app's own text comes when the session's output has ended.
+    const beforeOwn = given < this.waiting.length && this.waiting[given].asIs;
+    const all = given === this.waiting.length;
+    if (first.held && !this.holdOver && all && text.length - first.text.length < MIN_AFTER_HELD) {
+      return null;
+    }
+    this.given = given;
+    const hold =
+      !beforeOwn &&
+      (given > 1 || !first.held) &&
+      (this.holdingSince === null || performance.now() - this.holdingSince < MAX_HELD_FOR_MS);
+    return { text, unread: this.unread, codes: this.codes, hold };
   }
 
   /**
-   * Show the first text as the rules made it, and what of the app's own came
-   * right after it. `codes` is where the session's output is then. Returns
-   * whether another text waits.
+   * Show the text given out last as the rules made it, but for the `held`
+   * units at its end, which wait for the next output, and what of the app's
+   * own came right after it. `codes` is where the session's output is before
+   * what is held. Returns whether another text is for the rules now.
    */
-  show(highlighted: string, codes: CodeState): boolean {
-    this.shift();
+  show(highlighted: string, codes: CodeState, held: number): boolean {
+    this.stopHolding();
+    const given = this.waiting.splice(0, this.given);
+    this.given = 0;
+    const text = given.map((waiting) => waiting.text).join("");
+    this.waitingLength -= text.length;
+    this.holdOver = false;
     this.unread = "";
     this.codes = codes;
-    this.write(highlighted);
+    // All of it can be held.
+    if (highlighted !== "") this.write(highlighted);
+    if (held > 0) {
+      // It waits since the oldest output it is from.
+      let since = 0;
+      for (let i = given.length - 1, left = held; i >= 0 && left > 0; i--) {
+        since = given[i].since;
+        left -= given[i].text.length;
+      }
+      // The same line goes on where what was held before is still in it.
+      const before = given.length > 0 && given[0].held ? given[0].text.length : 0;
+      if (this.holdingSince === null || held <= text.length - before) {
+        this.holdingSince = performance.now();
+      }
+      this.waiting.unshift({ text: text.slice(-held), asIs: false, since, held: true });
+      this.waitingLength += held;
+    } else {
+      this.holdingSince = null;
+    }
     while (this.waiting[0]?.asIs) this.write(this.shift());
+    if (this.waiting[0]?.held) {
+      this.holdTimer = window.setTimeout(() => {
+        this.holdTimer = undefined;
+        this.holdOver = true;
+        this.runner?.request(this);
+      }, MAX_HOLD_MS);
+    }
     return this.waiting.length > 0;
   }
 
   /** Show everything that waits, without the rules. */
   showAsIs(): void {
+    this.stopHolding();
+    this.holdOver = false;
+    this.holdingSince = null;
     this.runner?.withdraw(this);
     while (this.waiting.length > 0) {
       const { asIs } = this.waiting[0];
@@ -440,11 +553,17 @@ export class HighlightedOutput {
 
   /** The terminal is gone: what waits is dropped. */
   dispose(): void {
+    this.stopHolding();
     this.waiting = [];
     this.waitingLength = 0;
     this.runner?.detach(this);
     this.runner = null;
     this.runnerKey = null;
+  }
+
+  private stopHolding(): void {
+    window.clearTimeout(this.holdTimer);
+    this.holdTimer = undefined;
   }
 
   private keepUnread(text: string): void {

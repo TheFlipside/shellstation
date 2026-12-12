@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { HighlightEngine, isValidPattern } from "./highlightEngine";
+import { HighlightEngine, isValidPattern, MAX_HELD } from "./highlightEngine";
 import type { HighlightRule } from "./stores/highlightStore";
 import { NO_CODES, readCodes } from "./terminalCodes";
 import cisco from "../tools/highlight_profiles/cisco.ini?raw";
@@ -111,6 +111,47 @@ describe("HighlightEngine", () => {
     expect(engine.highlight(";12m2 b", readCodes(first, NO_CODES))).toBe(
       `;12m${GREEN}2\x1b[38;5;12m b`,
     );
+  });
+
+  it("holds back the end of the line a text ends in, and finds a word it cut in two", () => {
+    const engine = new HighlightEngine([rule("Gigabit\\S+")]);
+    const first = engine.process("up\r\nGigabitEth", NO_CODES, undefined, true);
+    expect(first).toEqual({ text: "up\r\n", codes: readCodes("up\r\n", NO_CODES), held: 10 });
+    const second = engine.process("GigabitEthernet0/1\r\n", first.codes, undefined, true);
+    expect(second.text).toBe(`${GREEN}GigabitEthernet0/1${END}\r\n`);
+    expect(second.held).toBe(0);
+    // Without a line break, all of it; after a code that moves the cursor, what follows.
+    expect(engine.process("\x1b[1mGig", NO_CODES, undefined, true)).toMatchObject({
+      text: "",
+      held: 7,
+    });
+    expect(engine.process("a\x1b[2;3HGig", NO_CODES, undefined, true)).toMatchObject({
+      text: "a\x1b[2;3H",
+      held: 3,
+    });
+    // A code cut in two goes with the line, also one with a line break in it.
+    expect(engine.process("a\nb\x1b[3", NO_CODES, undefined, true).held).toBe(4);
+    expect(engine.process("a\nb\x1b]0;t\nx", NO_CODES, undefined, true).held).toBe(8);
+    // As does the rest of one from the text before, where it has no line break.
+    const open = readCodes("\x1b]0;t", NO_CODES);
+    expect(engine.process("itle\x07Gig", open, undefined, true)).toEqual({
+      text: "",
+      codes: open,
+      held: 8,
+    });
+    const closed = engine.process("itle\x07\nGig", open, undefined, true);
+    expect(closed).toEqual({ text: "itle\x07\n", codes: readCodes("itle\x07\n", open), held: 3 });
+    // Not without being asked to, and not a line that is too long.
+    expect(engine.process("up\r\nGig", NO_CODES).held).toBe(0);
+    const long = `up\r\n${"G".repeat(MAX_HELD + 1)}`;
+    expect(engine.process(long, NO_CODES, undefined, true).held).toBe(0);
+    expect(engine.process(long.slice(0, -1), NO_CODES, undefined, true).held).toBe(MAX_HELD);
+  });
+
+  it("runs no rule on a text that is all held", () => {
+    const onRule = vi.fn();
+    new HighlightEngine([rule("a")]).process("abc", NO_CODES, onRule, true);
+    expect(onRule).not.toHaveBeenCalled();
   });
 
   describe("where rules overlap", () => {

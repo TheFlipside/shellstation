@@ -1,10 +1,15 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   HighlightedOutput,
+  MAX_HELD_FOR_MS,
+  MAX_HOLD_MS,
+  MAX_MERGED,
+  MIN_AFTER_HELD,
   MAX_SLOW_RULES,
   MAX_UNREAD,
   MAX_WAITING,
   MAX_WAITING_MS,
+  MAX_WAITING_OUTPUTS,
   RULE_LIMIT_MS,
   START_LIMIT_MS,
   type HighlightAnswer,
@@ -59,10 +64,22 @@ class FakeWorker {
     return this.requests.flatMap((r) => (r.kind === "rules" ? r.rules.map((x) => x.pattern) : []));
   }
 
+  /** Whether it was asked to hold back the end of each text. */
+  get holds(): boolean[] {
+    return this.requests.flatMap((r) => (r.kind === "text" ? [r.hold] : []));
+  }
+
+  /** Answer the text it was given last, in capitals, but for its last `held` units. */
+  hold(held: number): void {
+    const text = this.texts[this.texts.length - 1];
+    const shown = text.slice(0, text.length - held);
+    this.answer({ kind: "done", text: shown.toUpperCase(), codes: after(shown), held });
+  }
+
   /** Answer the text it was given last, in capitals. */
   finish(): void {
     const text = this.texts[this.texts.length - 1];
-    this.answer({ kind: "done", text: text.toUpperCase(), codes: after(text) });
+    this.answer({ kind: "done", text: text.toUpperCase(), codes: after(text), held: 0 });
   }
 }
 
@@ -126,18 +143,20 @@ describe("HighlightedOutput", () => {
     expect(FakeWorker.all).toHaveLength(0);
   });
 
-  it("gives the worker a text at a time, and shows them in order", () => {
+  it("gives the worker a text at a time, of what waits, and shows them in order", () => {
     const { output, shown } = shownWith(profile(["up"]));
     output.push("one");
     output.push("two");
     expect(worker().texts).toEqual([]);
     worker().answer({ kind: "ready" });
-    expect(worker().texts).toEqual(["one"]);
+    expect(worker().texts).toEqual(["onetwo"]);
+    output.push("three");
+    output.push("four");
     worker().finish();
-    expect(worker().texts).toEqual(["one", "two"]);
-    expect(shown).toEqual(["ONE"]);
+    expect(worker().texts).toEqual(["onetwo", "threefour"]);
+    expect(shown).toEqual(["ONETWO"]);
     worker().finish();
-    expect(shown).toEqual(["ONE", "TWO"]);
+    expect(shown).toEqual(["ONETWO", "THREEFOUR"]);
   });
 
   it("shows the app's own text as it is, after the output before it", () => {
@@ -160,10 +179,11 @@ describe("HighlightedOutput", () => {
     const other = shownWith(profile(["down"], "Linux"));
     expect(FakeWorker.all).toHaveLength(2);
     worker(0).answer({ kind: "ready" });
-    for (const text of ["a1", "a2", "a3"]) a.output.push(text);
+    a.output.push("a1");
+    for (const text of ["a2", "a3"]) a.output.push(text);
     b.output.push("b1");
-    for (let i = 0; i < 4; i++) worker(0).finish();
-    expect(worker(0).texts).toEqual(["a1", "b1", "a2", "a3"]);
+    for (let i = 0; i < 3; i++) worker(0).finish();
+    expect(worker(0).texts).toEqual(["a1", "b1", "a2a3"]);
     expect(b.shown).toEqual(["B1"]);
     expect(other.shown).toEqual([]);
     // The worker ends with the last of its sessions.
@@ -411,6 +431,176 @@ describe("HighlightedOutput", () => {
       ["", "two", after("one")],
       ["two", "three", after("one")],
     ]);
+  });
+
+  it("puts the end of a line that the worker held back in front of the next output", () => {
+    const { output, shown } = shownWith(profile(["up"]));
+    worker().answer({ kind: "ready" });
+    output.push("a\r\nGig");
+    worker().hold(3);
+    expect(shown).toEqual(["A\r\n"]);
+    output.push("abit up\r\n");
+    // It waits for more, or for its time to be up.
+    expect(worker().texts).toEqual(["a\r\nGig"]);
+    vi.advanceTimersByTime(MAX_HOLD_MS);
+    expect(worker().texts).toEqual(["a\r\nGig", "Gigabit up\r\n"]);
+    expect(worker().holds).toEqual([true, true]);
+    // Where the output was before what was held.
+    expect(worker().requests[worker().requests.length - 1]).toMatchObject({
+      codes: after("a\r\n"),
+      unread: "",
+    });
+    worker().finish();
+    expect(shown).toEqual(["A\r\n", "GIGABIT UP\r\n"]);
+    vi.advanceTimersByTime(10 * MAX_HOLD_MS);
+    expect(worker().texts).toHaveLength(2);
+  });
+
+  it("shows a held end of a line by itself when nothing follows it in time", () => {
+    const { output, shown } = shownWith(profile(["up"]));
+    worker().answer({ kind: "ready" });
+    output.push("Router#");
+    worker().hold(7);
+    expect(shown).toEqual([]);
+    vi.advanceTimersByTime(MAX_HOLD_MS - 1);
+    expect(worker().texts).toEqual(["Router#"]);
+    vi.advanceTimersByTime(1);
+    expect(worker().texts).toEqual(["Router#", "Router#"]);
+    expect(worker().holds).toEqual([true, false]);
+    worker().finish();
+    expect(shown).toEqual(["ROUTER#"]);
+    // An output that comes while one waits goes with it once its time is up.
+    output.push("sh");
+    worker().hold(2);
+    vi.advanceTimersByTime(MAX_HOLD_MS - 1);
+    output.push("ow");
+    vi.advanceTimersByTime(MAX_HOLD_MS);
+    expect(worker().texts.slice(2)).toEqual(["sh", "show"]);
+  });
+
+  it("shows a held end of a line before the app's own text, and without waiting", () => {
+    const { output, shown } = shownWith(profile(["up"]));
+    worker().answer({ kind: "ready" });
+    output.push("Router#");
+    output.push("ended", true);
+    worker().hold(7);
+    expect(worker().texts).toEqual(["Router#", "Router#"]);
+    expect(worker().holds).toEqual([true, false]);
+    expect(shown).toEqual([]);
+    worker().finish();
+    expect(shown).toEqual(["ROUTER#", "ended"]);
+  });
+
+  it("shows a held end of a line as it is with what waits, and keeps it for the next worker", () => {
+    const { output, shown } = shownWith(profile(["a"]));
+    worker().answer({ kind: "ready" });
+    output.push("x\r\nRouter#");
+    worker().hold(7);
+    output.setProfile(null);
+    expect(shown).toEqual(["X\r\n", "Router#"]);
+    vi.advanceTimersByTime(MAX_HOLD_MS);
+    output.setProfile(profile(["b"]));
+    output.push("next");
+    worker().answer({ kind: "ready" });
+    expect(worker().requests[worker().requests.length - 1]).toMatchObject({
+      unread: "Router#",
+      codes: after("x\r\n"),
+    });
+  });
+
+  it("gives the worker a held end of a line with all the output behind it, up to a limit", () => {
+    const { output, shown } = shownWith(profile(["up"]));
+    worker().answer({ kind: "ready" });
+    output.push("Gig");
+    // What comes while the worker is at work.
+    for (const part of ["a", "b", "i", "t"]) output.push(part);
+    output.push("x".repeat(MAX_MERGED));
+    output.push("ended", true);
+    worker().hold(3);
+    expect(worker().texts).toEqual(["Gig", "Gigabit"]);
+    worker().finish();
+    expect(worker().texts.slice(2)).toEqual(["x".repeat(MAX_MERGED)]);
+    worker().finish();
+    expect(shown.slice(-2)).toEqual(["X".repeat(MAX_MERGED), "ended"]);
+  });
+
+  it("holds the end of one line no longer than a limit, however often the host adds to it", () => {
+    const { output, shown } = shownWith(profile(["up"]));
+    worker().answer({ kind: "ready" });
+    let line = "";
+    let answered = 0;
+    for (let ms = 0; ms < MAX_HELD_FOR_MS + 200; ms += 10) {
+      output.push(".");
+      line += ".";
+      vi.advanceTimersByTime(10);
+      const { texts, holds } = worker();
+      if (texts.length === answered) continue;
+      if (!holds[holds.length - 1]) break;
+      answered = texts.length;
+      worker().hold(texts[texts.length - 1].length);
+    }
+    expect(worker().holds[worker().holds.length - 1]).toBe(false);
+    expect(worker().texts.length).toBeGreaterThan(MAX_HELD_FOR_MS / (4 * MAX_HOLD_MS));
+    worker().finish();
+    expect(shown).toEqual([line]);
+    // A new line is held from the start again.
+    output.push("next");
+    expect(worker().holds[worker().holds.length - 1]).toBe(true);
+  });
+
+  it("gives a held end of a line again to the worker that goes on after a slow rule", () => {
+    const { output, shown } = shownWith(profile(["slow", "up"]));
+    worker().answer({ kind: "ready" });
+    output.push("Gig");
+    worker().hold(3);
+    output.push("abit");
+    vi.advanceTimersByTime(MAX_HOLD_MS);
+    worker().answer({ kind: "rule", index: 0 });
+    vi.advanceTimersByTime(RULE_LIMIT_MS);
+    worker().answer({ kind: "ready" });
+    // The rule took the second that the line may be held.
+    expect(worker().texts).toEqual(["Gigabit"]);
+    worker().finish();
+    expect(shown).toEqual(["GIGABIT"]);
+  });
+
+  it("gives a held end of a line to the worker without waiting once enough follows it", () => {
+    const { output } = shownWith(profile(["up"]));
+    worker().answer({ kind: "ready" });
+    output.push("Gig");
+    worker().hold(3);
+    output.push("x".repeat(MIN_AFTER_HELD - 1));
+    expect(worker().texts).toHaveLength(1);
+    output.push("y");
+    expect(worker().texts).toEqual(["Gig", `Gig${"x".repeat(MIN_AFTER_HELD - 1)}y`]);
+  });
+
+  it("shows what waits as it is once too many outputs wait", () => {
+    const { output, shown } = shownWith(profile(["up"]));
+    worker().answer({ kind: "ready" });
+    for (let i = 0; i < MAX_WAITING_OUTPUTS; i++) output.push(".");
+    expect(shown).toEqual([]);
+    output.push(".");
+    expect(shown.join("")).toBe(".".repeat(MAX_WAITING_OUTPUTS + 1));
+  });
+
+  it("shows a held end of a line as it is with output that its rules do not keep up with", () => {
+    const { output, shown } = shownWith(profile(["up"]));
+    worker().answer({ kind: "ready" });
+    output.push("a\nGig");
+    worker().hold(3);
+    output.push("x".repeat(MAX_WAITING));
+    expect(shown).toEqual(["A\n", "Gig", "x".repeat(MAX_WAITING)]);
+  });
+
+  it("asks nothing more of the worker for a held end of a line once the terminal is gone", () => {
+    const { output } = shownWith(profile(["up"]));
+    worker().answer({ kind: "ready" });
+    output.push("Router#");
+    worker().hold(7);
+    output.dispose();
+    vi.advanceTimersByTime(10 * MAX_HOLD_MS);
+    expect(worker().texts).toEqual(["Router#"]);
   });
 
   it("keeps only the end of what no worker has read", () => {

@@ -27,5 +27,5 @@ worker.onmessage = ({ data }) => {
   };
   if (engine === null) return;
   const before = readCodes(data.unread, data.codes);
-  worker.postMessage({ kind: "done", ...engine.process(data.text, before, onRule) });
+  worker.postMessage({ kind: "done", ...engine.process(data.text, before, onRule, data.hold) });
 };

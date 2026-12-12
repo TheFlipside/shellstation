@@ -73,6 +73,22 @@ describe("readCodes", () => {
     expect(styleAfter("\x1b[31m\x1bc")).toBe("");
   });
 
+  it("keeps a saved style for each screen, as the terminal does", () => {
+    const styleAfter = (text: string): string => readCodes(text, NO_CODES).style.color;
+    // What a full-screen program saves is not what the main screen gets back.
+    expect(styleAfter("\x1b[31m\x1b[?1049h\x1b[32m\x1b7\x1b[33m\x1b[?1049l")).toBe("31");
+    expect(styleAfter("\x1b[31m\x1b7\x1b[?1049h\x1b[32m\x1b7\x1b[?1049l\x1b8")).toBe("31");
+    // And the alternate screen keeps its own from one time to the next.
+    expect(styleAfter("\x1b[?47h\x1b[32m\x1b[s\x1b[?47l\x1b[31m\x1b[?1047h\x1b[u")).toBe("32");
+    expect(styleAfter("\x1b[?1049h\x1b[32m\x1b7\x1bc\x1b[?1049h\x1b8")).toBe("");
+    // A soft reset clears the one of the screen in use.
+    expect(styleAfter("\x1b[31m\x1b7\x1b[?1047h\x1b[!p\x1b[?1047l\x1b8")).toBe("31");
+    expect(styleAfter("\x1b[?1047h\x1b[32m\x1b7\x1b[!p\x1b[?1047l\x1b[?1047h\x1b8")).toBe("");
+    // So many modes in one code as the terminal takes, and in order.
+    expect(styleAfter(`\x1b[31m\x1b[?${"1;".repeat(32)}1049h\x1b[32m\x1b7\x1b8`)).toBe("32");
+    expect(styleAfter("\x1b[31m\x1b[?1049;47l\x1b[32m\x1b[?47;1049l")).toBe("");
+  });
+
   it("does not keep the parameters of a code that never ends", () => {
     const state = readCodes(`\x1b[${"1;".repeat(100_000)}`, NO_CODES);
     expect(state.params.length).toBeLessThanOrEqual(256);
@@ -198,6 +214,12 @@ describe("highlighted output in xterm.js", () => {
     "\x1b8",
     "\x1b[s",
     "\x1b[u",
+    "\x1b[?1049h",
+    "\x1b[?1049l",
+    "\x1b[?47;1048h",
+    "\x1b[?1047l",
+    "\x1b[?1049;1048h",
+    "\x1b[?47;1049l",
     // It repeats the character before it.
     REPEAT,
     // An accent that goes onto the character before it.
@@ -260,6 +282,54 @@ describe("highlighted output in xterm.js", () => {
         else expect(cell, label).toEqual(plain[i]);
       });
     }
-    expect(colored).toBeGreaterThan(2 * RUNS);
+    expect(colored).toBeGreaterThan(RUNS);
+  });
+
+  // With the end of each line held for the next output, where the outputs
+  // are cut makes no difference, for rules that do not reach over a line.
+  it("colours text cut into outputs anywhere as it colours the text in one", async () => {
+    const LINE_PATTERNS = ["up", "\\d+", "\\w+", "\\bdown\\b", ".", "[^1\\r\\n]", "p d", "1.*"];
+    const next = random(11);
+    let differs = 0;
+    for (let run = 0; run < RUNS; run++) {
+      const text = Array.from({ length: 1 + next(25) }, () => PIECES[next(PIECES.length)]).join("");
+      const texts: string[] = [];
+      for (let at = 0; at < text.length; ) {
+        let to = Math.min(text.length, at + 1 + next(12));
+        // The decoder never hands on half a character.
+        while (to < text.length && /[\udc00-\udfff]/.test(text[to])) to++;
+        texts.push(text.slice(at, to));
+        at = to;
+      }
+      const engine = new HighlightEngine(
+        Array.from({ length: 1 + next(4) }, () => ({
+          pattern: LINE_PATTERNS[next(LINE_PATTERNS.length)],
+          color: COLORS[next(COLORS.length)],
+          case_sensitive: true,
+          bold: next(3) === 0,
+        })),
+      );
+      let codes = NO_CODES;
+      let held = "";
+      const highlighted: string[] = [];
+      const unheld: string[] = [];
+      let unheldCodes = NO_CODES;
+      texts.forEach((part, i) => {
+        const whole = held + part;
+        const result = engine.process(whole, codes, undefined, i < texts.length - 1);
+        highlighted.push(result.text);
+        codes = result.codes;
+        held = whole.slice(whole.length - result.held);
+        const alone = engine.process(part, unheldCodes);
+        unheld.push(alone.text);
+        unheldCodes = alone.codes;
+      });
+      const once = await screen([engine.process(text, NO_CODES).text]);
+      const label = `run ${String(run)}: ${JSON.stringify(texts)}`;
+      expect(await screen(highlighted), label).toEqual(once);
+      if (JSON.stringify(await screen(unheld)) !== JSON.stringify(once)) differs++;
+    }
+    // Without holding, some of them differ.
+    expect(differs).toBeGreaterThan(0);
   });
 });

@@ -24,8 +24,14 @@ export interface CodeState {
   /** What came of an open CSI code's parameters. */
   readonly params: string;
   readonly style: TextStyle;
-  /** The style that was saved with the cursor and comes back with it. */
+  /**
+   * The style that was saved with the cursor and comes back with it, on the
+   * main screen and on the alternate one: the terminal keeps one for each.
+   */
   readonly saved: TextStyle;
+  readonly savedAlt: TextStyle;
+  /** The alternate screen is the one in use. */
+  readonly alt: boolean;
 }
 
 const PLAIN: TextStyle = { color: "", bold: false, dim: false };
@@ -35,6 +41,8 @@ export const NO_CODES: CodeState = {
   params: "",
   style: PLAIN,
   saved: PLAIN,
+  savedAlt: PLAIN,
+  alt: false,
 };
 
 /**
@@ -206,16 +214,33 @@ function isMisplaced(params: string, c: number): boolean {
   return c >= 0x30 && params !== "" && params.charCodeAt(params.length - 1) < 0x30;
 }
 
-/** Whether a private mode saves the cursor when it is set (`CSI ? … h`). */
-function savesCursor(mode: string): boolean {
-  return mode === "1048" || mode === "1049";
-}
-
 /** Read `text`, which comes after what `state` is the end of. */
 export function readCodes(text: string, state: CodeState, onCode?: OnCode): CodeState {
-  let { open, params, style, saved } = state;
+  let { open, params, style, saved, savedAlt, alt } = state;
   let start = 0;
   let at = 0;
+  // As xterm.js does: on the screen in use.
+  const save = (): void => {
+    if (alt) savedAlt = style;
+    else saved = style;
+  };
+  const restore = (): void => {
+    style = alt ? savedAlt : saved;
+  };
+  /** A private mode set (`CSI ? … h`) or reset (`l`). */
+  const setMode = (mode: number, set: boolean): void => {
+    if (mode === 1048) {
+      if (set) save();
+      else restore();
+    } else if (mode === 1049) {
+      // Full-screen programs save the cursor this way and bring it back.
+      if (set) save();
+      alt = set;
+      if (!set) restore();
+    } else if (mode === 47 || mode === 1047) {
+      alt = set;
+    }
+  };
   const end = (effect: CodeEffect): void => {
     open = null;
     params = "";
@@ -247,22 +272,27 @@ export function readCodes(text: string, state: CodeState, onCode?: OnCode): Code
       let effect: CodeEffect = "none";
       if (open === "escape") {
         if (ESCAPE_MOVES.includes(final)) effect = "moves";
-        if (final === "7") saved = style;
-        if (final === "8") style = saved;
-        if (final === "c") style = saved = PLAIN;
+        if (final === "7") save();
+        if (final === "8") restore();
+        if (final === "c") {
+          style = saved = savedAlt = PLAIN;
+          alt = false;
+        }
       } else if (open === "csi") {
         if (final === "b") effect = "repeats";
         else if (CSI_MOVES.includes(final)) effect = "moves";
         if (/^[\d:;]*$/.test(params)) {
           if (final === "m") style = styleAfter(style, params);
-          if (final === "s") saved = style;
-          if (final === "u") style = saved;
-        } else if (params.startsWith("?") && params.slice(1).split(";").some(savesCursor)) {
-          // Full-screen programs save the cursor this way and bring it back.
-          if (final === "h") saved = style;
-          if (final === "l") style = saved;
+          if (final === "s") save();
+          if (final === "u") restore();
+        } else if (/^\?[\d;]*$/.test(params) && (final === "h" || final === "l")) {
+          // As many as xterm.js takes.
+          for (const mode of params.slice(1).split(";", MAX_SGR_PARAMS)) {
+            setMode(Number(mode), final === "h");
+          }
         } else if (params === "!" && final === "p") {
-          style = saved = PLAIN;
+          style = PLAIN;
+          save();
         }
       }
       end(effect);
@@ -273,5 +303,5 @@ export function readCodes(text: string, state: CodeState, onCode?: OnCode): Code
     }
   }
   if (open !== null && text.length > 0) onCode?.(start, text.length, "none", style);
-  return { open, params, style, saved };
+  return { open, params, style, saved, savedAlt, alt };
 }

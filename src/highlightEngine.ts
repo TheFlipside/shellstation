@@ -56,6 +56,13 @@ const GROWTH_FREE = 4_096;
  */
 const AGAIN_PER_CHAR = 64;
 
+/**
+ * How much of a line that an output ends in may be held back for the next
+ * output, in UTF-16 units. A longer one is not: it would be gone through again
+ * with each output that adds to it.
+ */
+export const MAX_HELD = 1_024;
+
 function hexToRgb(hex: string): string | null {
   if (!/^#[0-9a-fA-F]{6}$/.test(hex)) return null;
   const r = parseInt(hex.slice(1, 3), 16);
@@ -98,17 +105,30 @@ export class HighlightEngine {
    * after it. `codes` is where it was before (`readCodes`). `onRule` is told of each rule right
    * before it runs, by its place in the profile, so that whoever waits for
    * this knows which one it waits for.
+   *
+   * With `hold`, the end of the line that `text` ends in is not coloured but
+   * `held`: so many units at its end are left out of the answer, and `codes`
+   * is where the output is before them. They are for the next text, which
+   * they go in front of, so that a word that the end of an output cuts in two
+   * is found, and a code, an accent or a joiner there goes with what came
+   * before it. A line longer than `MAX_HELD` is not held.
    */
   process(
     text: string,
     codes: CodeState = NO_CODES,
     onRule?: (index: number) => void,
-  ): { text: string; codes: CodeState } {
+    hold = false,
+  ): { text: string; codes: CodeState; held: number } {
     const start = performance.now();
-    const { visible, parts, after } = split(text, codes);
+    const whole = split(text, codes);
+    const lastLine = text.length - whole.lineStart;
+    const held = hold && lastLine <= MAX_HELD ? lastLine : 0;
+    const shown = held > 0 ? text.slice(0, whole.lineStart) : text;
+    const { visible, parts, after } = held > 0 ? split(shown, codes) : whole;
     /** For each character of `visible`, the rule that colours it, or -1. */
     const owners = new Int32Array(visible.length).fill(-1);
     for (const [index, rule] of this.rules.entries()) {
+      if (visible === "") break;
       if (rule === null) continue;
       if (performance.now() - start > TEXT_LIMIT_MS) break;
       onRule?.(index);
@@ -119,9 +139,9 @@ export class HighlightEngine {
         // compile. It is left out for this text.
       }
     }
-    const limit = text.length * (1 + GROWTH_PER_CHAR) + GROWTH_FREE;
+    const limit = shown.length * (1 + GROWTH_PER_CHAR) + GROWTH_FREE;
     const result = this.compose(visible, parts, owners, codes.style, limit);
-    return { text: result ?? text, codes: after };
+    return { text: result ?? shown, codes: after, held };
   }
 
   /** The output with its colours, or null if it gets longer than `limit`. */
@@ -189,28 +209,41 @@ function switchCode(from: CompiledRule | null, to: CompiledRule | null, host: Te
  * What the terminal shows of `text`, the parts it is made of, and where the
  * session's output is after it. Where a
  * code moves the cursor, `visible` has a line feed that is in no part: what
- * comes after it does not stand beside what came before.
+ * comes after it does not stand beside what came before. `lineStart` is where
+ * in `text` the last line begins: after the last line break that is shown, or
+ * the last code that moves the cursor or repeats a character.
  */
 function split(
   text: string,
   codes: CodeState,
-): { visible: string; parts: Part[]; after: CodeState } {
+): { visible: string; parts: Part[]; after: CodeState; lineStart: number } {
   const parts: Part[] = [];
   let visible = "";
   let shown = 0;
+  let lineStart = 0;
   const addText = (end: number): void => {
     if (end <= shown) return;
     parts.push({ kind: "text", at: visible.length, length: end - shown });
-    visible += text.slice(shown, end);
+    const part = text.slice(shown, end);
+    visible += part;
+    for (let i = part.length - 1; i >= 0; i--) {
+      if ("\n\v\f\r".includes(part[i])) {
+        lineStart = shown + i + 1;
+        break;
+      }
+    }
   };
   const after = readCodes(text, codes, (start, end, effect, style) => {
     addText(start);
     shown = end;
     parts.push({ kind: "code", code: text.slice(start, end), effect, style });
-    if (effect !== "none") visible += "\n";
+    if (effect !== "none") {
+      visible += "\n";
+      lineStart = end;
+    }
   });
   addText(text.length);
-  return { visible, parts, after };
+  return { visible, parts, after, lineStart };
 }
 
 /**
