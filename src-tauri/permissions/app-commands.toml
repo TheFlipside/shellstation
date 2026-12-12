@@ -53,6 +53,8 @@ commands.allow = [
   "session_delete",
   "session_data_fingerprint",
   "session_connect",
+  "session_jump_host_notes",
+  "session_jump_host_lost",
   # Reordering
   "folder_reorder",
   "session_reorder",

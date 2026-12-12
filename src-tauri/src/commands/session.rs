@@ -7,6 +7,7 @@ use zeroize::Zeroizing;
 
 use tracing::debug;
 
+use crate::db::jump_host_watch::{JumpHostNotes, JumpHostWatchState};
 use crate::db::models::{
     CredentialProfile, DataFingerprint, Folder, NewFolder, NewSession, Session, UpdateSession,
 };
@@ -235,6 +236,7 @@ pub async fn folder_bulk_edit_sessions(
     state: State<'_, DbState>,
     profiles: State<'_, HighlightDbState>,
     highlights: State<'_, SessionHighlightState>,
+    watch: State<'_, JumpHostWatchState>,
     pg_user: State<'_, PgUserState>,
     folder_id: String,
     set_jump_host: bool,
@@ -278,7 +280,8 @@ pub async fn folder_bulk_edit_sessions(
             ));
         }
     }
-    bulk_edit_sessions(
+    let saves_jump_host = jump_host.is_some();
+    let edited = bulk_edit_sessions(
         &*state.0,
         &profiles,
         highlights.0.as_ref(),
@@ -291,7 +294,28 @@ pub async fn folder_bulk_edit_sessions(
             icon,
         },
     )
-    .await
+    .await?;
+    if let (Some(watch), true) = (watch.0.as_ref(), saves_jump_host) {
+        let own = own_sessions_below(&*state.0, folder_uuid, pg_user.0.as_deref()).await;
+        forget_lost_jump_hosts(watch, own).await;
+    }
+    Ok(edited)
+}
+
+/// Forget that `sessions` named another user's jump host, now that their
+/// owner has saved one for them, or none (`jump_host_watch`). Where that
+/// fails, they stay refused at connecting until a save gets through.
+async fn forget_lost_jump_hosts(
+    watch: &crate::db::jump_host_watch::JumpHostWatch,
+    sessions: Result<Vec<Uuid>, String>,
+) {
+    let result = match sessions {
+        Ok(sessions) => watch.forget(&sessions).await,
+        Err(e) => Err(e),
+    };
+    if let Err(e) = result {
+        tracing::warn!("Could not forget the jump host of another user that sessions named: {e}");
+    }
 }
 
 /// A Bulk Edit of the sessions in `folder` and below it. `local` is `None`
@@ -495,9 +519,18 @@ pub async fn session_list_all(
     state: State<'_, DbState>,
     highlights: State<'_, SessionHighlightState>,
     tree_order: State<'_, TreeOrderState>,
+    watch: State<'_, JumpHostWatchState>,
     pg_user: State<'_, PgUserState>,
 ) -> Result<Vec<Session>, String> {
+    let mark = watch.0.as_ref().map(|w| w.mark());
     let mut sessions = state.0.list_all_sessions().await?;
+    if let (Some(watch), Some(role), Some(mark)) = (watch.0.as_ref(), pg_user.0.as_deref(), mark) {
+        if let Err(e) = watch.note(&sessions, role, mark).await {
+            tracing::warn!(
+                "Could not note the sessions that go through another user's jump host: {e}"
+            );
+        }
+    }
     if let Some(local) = highlights.0.as_ref() {
         local.overlay(&mut sessions).await;
     }
@@ -509,12 +542,49 @@ pub async fn session_list_all(
     Ok(sessions)
 }
 
+/// In `PostgreSQL` mode, the user's own sessions that go through another
+/// user's jump host, and those whose such jump host is gone
+/// (`jump_host_watch`). Nothing in `SQLite` mode, or while the role the app
+/// connected as is not known.
+#[tauri::command]
+pub async fn session_jump_host_notes(
+    state: State<'_, DbState>,
+    watch: State<'_, JumpHostWatchState>,
+    pg_user: State<'_, PgUserState>,
+) -> Result<JumpHostNotes, String> {
+    let (Some(watch), Some(role)) = (watch.0.as_ref(), pg_user.0.as_deref()) else {
+        return Ok(JumpHostNotes::default());
+    };
+    let mark = watch.mark();
+    let sessions = state.0.list_all_sessions().await?;
+    watch.note(&sessions, role, mark).await
+}
+
+/// Whether the session `id` has lost the jump host of another user that it
+/// went through, and so is not connected to until a jump host, or none, is
+/// saved for it (`jump_host_watch`).
+#[tauri::command]
+pub async fn session_jump_host_lost(
+    state: State<'_, DbState>,
+    watch: State<'_, JumpHostWatchState>,
+    id: String,
+) -> Result<bool, String> {
+    let Some(watch) = watch.0.as_ref() else {
+        return Ok(false);
+    };
+    match state.0.get_session(parse_uuid(&id)?).await? {
+        Some(session) => watch.lost(&session).await,
+        None => Ok(false),
+    }
+}
+
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub async fn session_update(
     state: State<'_, DbState>,
     profiles: State<'_, HighlightDbState>,
     highlights: State<'_, SessionHighlightState>,
+    watch: State<'_, JumpHostWatchState>,
     id: String,
     name: Option<String>,
     hostname: Option<String>,
@@ -572,7 +642,7 @@ pub async fn session_update(
         None => None,
     });
 
-    update_session(
+    let updated = update_session(
         &*state.0,
         &profiles,
         highlights.0.as_ref(),
@@ -593,7 +663,12 @@ pub async fn session_update(
             legacy_algorithms,
         },
     )
-    .await
+    .await?;
+    // The jump host is always saved here, whether it is one or none.
+    if let Some(watch) = watch.0.as_ref() {
+        forget_lost_jump_hosts(watch, Ok(vec![session_id])).await;
+    }
+    Ok(updated)
 }
 
 /// Update a session. `local` is `None` in `SQLite` mode, where the row names
@@ -1001,6 +1076,7 @@ pub async fn session_connect(
     pg_user: State<'_, crate::db::PgUserState>,
     config: State<'_, crate::config::ConfigState>,
     pins: State<'_, LoginPinState>,
+    watch: State<'_, JumpHostWatchState>,
     page: String,
     id: String,
     cols: u16,
@@ -1143,6 +1219,14 @@ pub async fn session_connect(
         return Ok(conn_id);
     }
 
+    // A session of the user's own whose jump host was another user's, and
+    // has been deleted since, is not connected to directly in its place.
+    if let Some(watch) = watch.0.as_ref() {
+        if watch.lost(&session).await? {
+            return Err(lost_jump_host_message(&session.name));
+        }
+    }
+
     // SSH path (default). In PG mode, the per-user credential mapping first
     // (checked above); fall back to session's own credential_profile_id,
     // then keyboard-interactive.
@@ -1192,6 +1276,7 @@ pub async fn session_connect(
         &mappings,
         pg_user.0.as_deref(),
         &pins,
+        watch.0.as_ref(),
     )
     .await?;
     if jump_hops.len() > MAX_JUMP_HOPS {
@@ -1408,6 +1493,19 @@ fn jump_host_is_its_owners(pg_mode: bool, named_by_owner: &str, jump_host_owner:
     !pg_mode || named_by_owner == jump_host_owner
 }
 
+/// The refusal for a session that lost the jump host of another user it went
+/// through (`jump_host_watch`). That is most often a deletion, but can be the
+/// owner's change on another machine, which this one has no save of.
+fn lost_jump_host_message(name: &str) -> String {
+    let name = name_for_message(name);
+    format!(
+        "\"{name}\" went through a jump host that was a session of another user, \
+         and names none any more, as when that session is deleted. It is not \
+         connected to directly in its place: edit \"{name}\", pick a jump host \
+         of your own for it, or none, and save it."
+    )
+}
+
 /// Walk the `jump_host_id` chain in the database to build a list of `JumpHop`
 /// entries for the SSH connect call. Each hop pulls its own profile. In
 /// `PostgreSQL` mode the walk fails at a hop that is not a session of the
@@ -1436,6 +1534,7 @@ async fn resolve_jump_chain(
     mappings: &CredentialMappings<'_>,
     pg_user: Option<&str>,
     pins: &LoginPinState,
+    watch: Option<&crate::db::jump_host_watch::JumpHostWatch>,
 ) -> Result<Vec<crate::ssh::JumpHop>, String> {
     let mut hops = Vec::new();
     let mut visited = HashSet::new();
@@ -1484,6 +1583,16 @@ async fn resolve_jump_chain(
                 name_for_message(&jump_session.name),
                 name_for_message(&named_by.0)
             ));
+        }
+
+        // A jump host of the user's own that lost the jump host of another
+        // user it went through is not connected to directly either, as the
+        // session connected to is not (`jump_host_watch`).
+        if let Some(watch) = watch {
+            if watch.lost(&jump_session).await? {
+                debug!(hop = hops.len(), jump_id = %jump_id, "Jump hop lost the jump host of another user");
+                return Err(lost_jump_host_message(&jump_session.name));
+            }
         }
 
         debug!(
@@ -1568,6 +1677,14 @@ mod tests {
     use crate::db::models::NewCredentialProfile;
     use crate::db::sqlite::SqliteProvider;
     use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+
+    #[test]
+    fn the_refusal_for_a_lost_jump_host_names_the_session_as_written() {
+        let message = lost_jump_host_message("core\u{202e}lab");
+        assert!(message.starts_with("\"core\\u{202E}lab\" went through a jump host"));
+        assert!(!message.contains('\u{202e}'));
+        assert!(message.contains("pick a jump host of your own for it, or none"));
+    }
 
     fn session_of(owner: &str) -> Session {
         Session {
@@ -1710,6 +1827,7 @@ mod tests {
             &CredentialMappings::None,
             Some("alice"),
             &no_pins(),
+            None,
         )
         .await
         .err()
@@ -1940,11 +2058,58 @@ mod tests {
             &CredentialMappings::None,
             Some("alice"),
             &no_pins(),
+            None,
         )
         .await
         .expect("a chain of one owner did not resolve");
         let hosts: Vec<&str> = hops.iter().map(|hop| hop.host.as_str()).collect();
         assert_eq!(hosts, ["far2.example", "near2.example"]);
+
+        // A jump host of the user's own that lost the jump host of another
+        // user it went through is not connected to directly, as the session
+        // connected to is not, and the error names it to be saved.
+        let near = session("near3", "alice", None, Some(profile)).await;
+        let target = session("target3", "alice", Some(near), None).await;
+        let target = db.get_session(target).await.unwrap().unwrap();
+        let watch = crate::db::jump_host_watch::JumpHostWatch::open(pool.clone())
+            .await
+            .unwrap();
+        let mut as_it_was = db.get_session(near).await.unwrap().unwrap();
+        as_it_was.jump_host_id = Some(Uuid::new_v4());
+        watch
+            .note(&[as_it_was], "alice", watch.mark())
+            .await
+            .unwrap();
+        let through = |watch| {
+            let (db, target, pg) = (&db, &target, &pg);
+            async move {
+                resolve_jump_chain(
+                    db,
+                    db,
+                    target,
+                    Assigned::NONE,
+                    Some(pg),
+                    &CredentialMappings::None,
+                    Some("alice"),
+                    &no_pins(),
+                    watch,
+                )
+                .await
+            }
+        };
+        let error = through(Some(&watch))
+            .await
+            .err()
+            .expect("the chain resolved");
+        assert!(
+            error.starts_with(
+                "\"near3\" went through a jump host that was a session of another user"
+            ),
+            "{error}"
+        );
+        assert_eq!(through(None).await.unwrap().len(), 1);
+        watch.forget(&[near]).await.unwrap();
+        assert_eq!(through(Some(&watch)).await.unwrap().len(), 1);
 
         // Another user's shared session and its jump host, which `alice`
         // connects to with a profile of her own assigned to the jump host.
@@ -1968,6 +2133,7 @@ mod tests {
                     assigned,
                     Some("alice"),
                     pins,
+                    None,
                 )
                 .await
             }
@@ -2026,6 +2192,7 @@ mod tests {
             &reassigned,
             Some("alice"),
             &pins,
+            None,
         )
         .await
         .err()
@@ -2049,6 +2216,7 @@ mod tests {
             &assigned,
             Some("alice"),
             &pins,
+            None,
         )
         .await
         .err()
@@ -2072,6 +2240,7 @@ mod tests {
             &assigned,
             Some("alice"),
             &pins,
+            None,
         )
         .await
         .err()
@@ -2092,6 +2261,7 @@ mod tests {
             &assigned,
             Some("alice"),
             &pins,
+            None,
         )
         .await
         .err()
@@ -2118,6 +2288,7 @@ mod tests {
             &assigned,
             None,
             &pins,
+            None,
         )
         .await
         .err()
@@ -2134,6 +2305,7 @@ mod tests {
             &CredentialMappings::None,
             Some("alice"),
             &pins,
+            None,
         )
         .await
         .err()
@@ -2154,6 +2326,7 @@ mod tests {
             &CredentialMappings::None,
             Some("alice"),
             &pins,
+            None,
         )
         .await
         .err()

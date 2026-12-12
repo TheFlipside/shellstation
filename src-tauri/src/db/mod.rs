@@ -1,3 +1,4 @@
+pub mod jump_host_watch;
 pub mod migration_record;
 pub mod models;
 pub mod postgres;

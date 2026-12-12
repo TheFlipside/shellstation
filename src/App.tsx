@@ -15,6 +15,7 @@ import { useAppQuit } from "./hooks/useAppQuit";
 import { useTheme } from "./hooks/useTheme";
 import { showPrivateIpCheckOffNotice } from "./privateIpCheckNotice";
 import { showRlsSetupNotice, type RlsSetupStatus } from "./rlsSetupNotice";
+import { showJumpHostNotice } from "./jumpHostNotice";
 import { useAppStore } from "./stores/appStore";
 import { startUpConnectionSettings, useSettingsStore } from "./stores/settingsStore";
 import { useTerminalStore } from "./stores/terminalStore";
@@ -74,6 +75,10 @@ function App(): React.JSX.Element {
         setPgUser(status.pgUser ?? null);
         if (backend === "postgres" && status.healthy) {
           void loadUserIdent();
+          // Which of the user's own sessions go through another user's
+          // jump host, or have lost it. A remount shows the same sticky
+          // toasts, which the toast store shows once.
+          void showJumpHostNotice();
         }
         // In PostgreSQL mode, whether the row-level security setup is in
         // the database. A remount shows the same notice, not a second one.

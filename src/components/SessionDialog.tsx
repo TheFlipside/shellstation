@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
 import { flushSync } from "react-dom";
 import { useTranslation } from "react-i18next";
 import { DialogKeys } from "./DialogKeys";
@@ -134,6 +135,27 @@ export function SessionDialog({
       cancelled = true;
     };
   }, [isPg, sessionId]);
+
+  // In PostgreSQL mode, whether the session went through another user's jump
+  // host that has been deleted since: it is not connected to until a jump
+  // host, or none, is saved for it here (`jump_host_watch.rs`).
+  const [jumpHostLost, setJumpHostLost] = useState(false);
+  const namesNoJumpHost = !initial?.jumpHostId;
+  useEffect(() => {
+    if (!isPg || sessionId === undefined || !namesNoJumpHost) return;
+    let cancelled = false;
+    invoke<boolean>("session_jump_host_lost", { id: sessionId }).then(
+      (lost) => {
+        if (!cancelled) setJumpHostLost(lost);
+      },
+      () => {
+        // The connect says so as well.
+      },
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [isPg, sessionId, namesNoJumpHost]);
 
   const highlightProfiles = useHighlightStore((s) => s.profiles);
   const credentialProfiles = useCredentialProfilesStore((s) => s.profiles);
@@ -407,6 +429,11 @@ export function SessionDialog({
                       ),
                     ]}
                   />
+                  {jumpHostLost && (
+                    <span className="dialog-hint dialog-warning" role="note">
+                      {t("session.jumpHostLostHint")}
+                    </span>
+                  )}
                 </div>
                 <div className="dialog-field">
                   <label

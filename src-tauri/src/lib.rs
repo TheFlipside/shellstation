@@ -49,6 +49,7 @@ use std::sync::Arc;
 
 use commands::{DbStatusState, TerminalReadyState};
 use config::{ConfigState, DbBackend};
+use db::jump_host_watch::{JumpHostWatch, JumpHostWatchState};
 use db::postgres::PostgresProvider;
 use db::session_highlights::{SessionHighlightState, SessionHighlights};
 use db::sqlite::SqliteProvider;
@@ -2592,6 +2593,7 @@ pub fn run() {
                     ));
                     app.manage(SessionHighlightState(None));
                     app.manage(TreeOrderState(None));
+                    app.manage(JumpHostWatchState(None));
                     app.manage(PgPoolState(None));
                     app.manage(PgUserState(None));
                     app.manage(DbStatusState(commands::DbStatus {
@@ -2624,6 +2626,12 @@ pub fn run() {
                     let tree_order =
                         tauri::async_runtime::block_on(TreeOrder::open(local_pool.clone()))
                             .map_err(std::io::Error::other)?;
+                    // Which of the user's own sessions go through another
+                    // user's jump host, so that one whose jump host is
+                    // deleted does not connect directly without a word.
+                    let jump_host_watch =
+                        tauri::async_runtime::block_on(JumpHostWatch::open(local_pool.clone()))
+                            .map_err(std::io::Error::other)?;
                     let cred_provider =
                         Arc::new(SqliteProvider::new(local_pool)) as Arc<dyn db::DatabaseProvider>;
                     app.manage(CredentialDbState(cred_provider.clone()));
@@ -2631,6 +2639,7 @@ pub fn run() {
                     app.manage(HighlightDbState(cred_provider.clone()));
                     app.manage(SessionHighlightState(Some(session_highlights.clone())));
                     app.manage(TreeOrderState(Some(tree_order)));
+                    app.manage(JumpHostWatchState(Some(jump_host_watch)));
 
                     // Host and database are whatever the config file holds,
                     // so they are logged escaped.
@@ -2843,6 +2852,8 @@ pub fn run() {
             commands::session_create,
             commands::session_get,
             commands::session_list_all,
+            commands::session_jump_host_notes,
+            commands::session_jump_host_lost,
             commands::session_update,
             commands::session_move,
             commands::session_delete,

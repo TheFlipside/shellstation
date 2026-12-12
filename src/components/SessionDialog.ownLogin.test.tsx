@@ -319,6 +319,50 @@ describe("a session that is there already", () => {
   });
 });
 
+describe("a session whose jump host of another user was deleted", () => {
+  const HINT =
+    "This session went through a jump host of another user and names none any more, as when that session is deleted. It is not connected to directly until you save it with a jump host of your own, or none.";
+
+  function lost(answer: boolean): void {
+    vi.mocked(invoke).mockImplementation((command: string, args?: unknown) =>
+      command === "session_jump_host_lost"
+        ? Promise.resolve(answer && (args as { id: string }).id === SESSION)
+        : backend(command),
+    );
+  }
+
+  it("says that it is not connected to until a jump host, or none, is saved", async () => {
+    lost(true);
+    open(SESSION, { jumpHostId: null });
+    expect(await screen.findByText(HINT)).toBeInTheDocument();
+  });
+
+  it("says nothing of a session that has not lost one", async () => {
+    lost(false);
+    open(SESSION, { jumpHostId: null });
+    await opened();
+    expect(vi.mocked(invoke)).toHaveBeenCalledWith("session_jump_host_lost", { id: SESSION });
+    expect(screen.queryByText(HINT)).not.toBeInTheDocument();
+  });
+
+  it("does not ask for a session that names a jump host, or a new one", async () => {
+    lost(true);
+    open(SESSION, { jumpHostId: "00000000-0000-4000-8000-0000000000d1" });
+    await opened();
+    open();
+    expect(vi.mocked(invoke)).not.toHaveBeenCalledWith("session_jump_host_lost", expect.anything());
+    expect(screen.queryByText(HINT)).not.toBeInTheDocument();
+  });
+
+  it("does not ask in SQLite mode", async () => {
+    useAppStore.setState({ dbBackend: "sqlite", pgUser: null });
+    lost(true);
+    open(SESSION, { jumpHostId: null });
+    await opened();
+    expect(vi.mocked(invoke)).not.toHaveBeenCalledWith("session_jump_host_lost", expect.anything());
+  });
+});
+
 describe("a new session", () => {
   it("is handed over with what was picked for it, apart from its row", () => {
     const { onSubmit } = open();
