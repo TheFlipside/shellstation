@@ -145,8 +145,9 @@ function isControl(text: string, index: number): boolean {
  * (`isDroppedFromQuery`) are left out wherever they are, and take no room; in
  * a run of line breaks they are part of the run.
  *
- * One pass over the text, which ends once the room is filled: what is on the
- * clipboard can be megabytes of anything. Not a pattern, since one anchored
+ * One pass over the text, which ends once the room is filled, or at the end
+ * of a text that is mostly characters the field drops or line breaks, which
+ * fill none of it: what is on the clipboard can be megabytes of anything. Not a pattern, since one anchored
  * at the end (`/[\r\n]+$/`) starts over at every line break of a run that is
  * not at the end, and takes time by the square of that run's length.
  */
@@ -233,7 +234,9 @@ interface SearchFieldProps {
  * pasted nothing. This menu is the app's, like the one of a session or a tab,
  * and holds only the two entries. It reads and writes the clipboard through
  * the clipboard plugin, as the terminal does, and reads it only on a click on
- * Paste.
+ * Paste. A paste from the keyboard is taken the same way, from the paste's
+ * own text: as one line, and as far as the field has room once it has
+ * dropped what it drops. The webview's undo does not take it back.
  */
 export function SearchField({
   value,
@@ -263,30 +266,37 @@ export function SearchField({
     input.focus();
   };
 
+  // Puts text from the clipboard where the caret is, over the selection, as
+  // one line and as far as the field has room. The room is counted after the
+  // field has dropped what it drops, so that those characters take none.
+  const insert = (clipboard: string): void => {
+    const input = inputRef.current;
+    if (!input) return;
+    // The field as it is now, not as it was at the click.
+    const current = input.value;
+    const start = input.selectionStart ?? current.length;
+    const end = input.selectionEnd ?? start;
+    // What the field has room for, with the selection gone.
+    const room = MAX_QUERY_LENGTH - (current.length - (end - start));
+    if (room <= 0) return;
+    const text = singleLine(clipboard, room);
+    if (!text) return;
+    // The parent has the new text in place when this returns, as the
+    // sidebar's store has: the caret is set against the text of the render
+    // that follows.
+    onChange(current.slice(0, start) + text + current.slice(end));
+    setCaret({ at: start + text.length });
+    input.focus();
+  };
+
   const paste = (): void => {
     readText()
       .then((clipboard) => {
-        const input = inputRef.current;
-        if (!input?.isConnected) return;
+        if (!inputRef.current?.isConnected) return;
         // The clipboard answers later. A dialog that has opened by then lies
         // over the field, and nothing is typed into what is behind a dialog.
         if (dialogOpen()) return;
-        // The field as it is now, not as it was at the click.
-        const current = input.value;
-        const start = input.selectionStart ?? current.length;
-        const end = input.selectionEnd ?? start;
-        // As much as a paste from the keyboard would put in: what the field
-        // has room for, with the selection gone.
-        const room = MAX_QUERY_LENGTH - (current.length - (end - start));
-        if (room <= 0) return;
-        const text = singleLine(clipboard, room);
-        if (!text) return;
-        // The parent has the new text in place when this returns, as the
-        // sidebar's store has: the caret is set against the text of the
-        // render that follows.
-        onChange(current.slice(0, start) + text + current.slice(end));
-        setCaret({ at: start + text.length });
-        input.focus();
+        insert(clipboard);
       })
       .catch(noop);
   };
@@ -315,6 +325,15 @@ export function SearchField({
           const kept = withoutDropped(typed, input.selectionStart ?? typed.length);
           onChange(kept.text);
           if (kept.text !== typed) setCaret({ at: kept.caret });
+        }}
+        onPaste={(e) => {
+          // A paste from the keyboard is taken as the menu's Paste takes
+          // one. Left to the webview, it is cut to the field's length
+          // before the field drops anything, so what is dropped took room.
+          e.preventDefault();
+          setMenu(null);
+          if (dialogOpen()) return;
+          insert(e.clipboardData.getData("text/plain"));
         }}
         onKeyDown={(e) => {
           if (e.key === "Escape") {

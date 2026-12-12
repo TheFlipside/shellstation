@@ -422,6 +422,46 @@ describe("SearchField", () => {
     expect(field()).toHaveValue(BLACK_FLAG);
   });
 
+  it("takes a paste from the keyboard as the menu's Paste does", () => {
+    const almost = "a".repeat(MAX_QUERY_LENGTH - 4);
+    render(<Sidebar initial={almost} />);
+    field().setSelectionRange(almost.length, almost.length);
+    // Four places left, and the dropped characters take none of them; a
+    // line break at the end goes, as from the menu.
+    const pasted = fireEvent.paste(field(), {
+      clipboardData: { getData: () => `${ISOLATE}ro${ZERO_WIDTH}ut${POP_ISOLATE}er\r\n` },
+    });
+    expect(pasted).toBe(false);
+    expect(field()).toHaveValue(`${almost}rout`);
+    expect(field().selectionStart).toBe(MAX_QUERY_LENGTH);
+
+    // Over a selection, at its place, with the room the selection makes.
+    field().setSelectionRange(0, 2);
+    fireEvent.paste(field(), { clipboardData: { getData: () => "\r\nedge\r\n" } });
+    expect(field()).toHaveValue(`ed${almost.slice(2)}rout`);
+    expect(field().selectionStart).toBe(2);
+  });
+
+  it("takes nothing from a paste without text, or into a full field", () => {
+    const full = "a".repeat(MAX_QUERY_LENGTH);
+    render(<Sidebar initial="core" />);
+    // An image or files: there is no text, and nothing goes in.
+    expect(fireEvent.paste(field(), { clipboardData: { getData: () => "" } })).toBe(false);
+    expect(field()).toHaveValue("core");
+
+    fireEvent.change(field(), { target: { value: full } });
+    field().setSelectionRange(full.length, full.length);
+    fireEvent.paste(field(), { clipboardData: { getData: () => "edge" } });
+    expect(field()).toHaveValue(full);
+  });
+
+  it("takes no paste from the keyboard while a dialog is open", () => {
+    render(<Sidebar initial="core" dialog={true} />);
+    const pasted = fireEvent.paste(field(), { clipboardData: { getData: () => "edge" } });
+    expect(pasted).toBe(false);
+    expect(field()).toHaveValue("core");
+  });
+
   it("takes what is typed as it is where nothing is dropped", () => {
     render(<Sidebar />);
     const typed = `Z${String.fromCodePoint(0xfc)}rich ${MARKS}`;
