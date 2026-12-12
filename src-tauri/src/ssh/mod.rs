@@ -289,6 +289,19 @@ impl<H: client::Handler + 'static> PendingChain<H> {
             .expect("only used once a connection is in")
     }
 
+    /// Close the connection farthest from the client at once, without the
+    /// disconnect message that [`Self::close`] sends and waits for. For one
+    /// whose login was given up while russh waits for an answer: it takes
+    /// nothing from the handle then but that answer, and drops a disconnect,
+    /// so waiting for one to close would take [`DISCONNECT_TIMEOUT`] for
+    /// nothing. Dropping the handle ends russh's wait, and with it the
+    /// connection, but only while it is the one sender russh's wait reads
+    /// from: before any channel is opened on it, as during a login. A
+    /// channel holds a sender of its own and would keep the wait alive.
+    fn drop_last(&mut self) {
+        self.0.pop();
+    }
+
     /// Disconnect every connection now, the farthest first, waiting as
     /// [`SshConnection::close`] does. The connections stay in until then, so
     /// should this be dropped part way, `Drop` still closes them.
@@ -627,7 +640,7 @@ pub async fn establish_ssh_connection(
     // already up; should this future be dropped part way, the chain's `Drop`
     // does.
     let opened = async {
-        authenticate_handle(
+        let logged_in = authenticate_handle(
             chain.last_mut(),
             &username,
             &auth_method,
@@ -637,7 +650,8 @@ pub async fn establish_ssh_connection(
             &app_handle,
             &kbd_interactive_senders,
         )
-        .await?;
+        .await;
+        after_login(&mut chain, logged_in)?;
 
         info!(session_id = %id, "SSH authenticated");
 
@@ -3113,7 +3127,7 @@ async fn connect_with_hops(
     // Authenticate the first hop.
     {
         let hop_id = format!("{session_id}-hop0");
-        authenticate_handle(
+        let logged_in = authenticate_handle(
             chain.push(first_handle),
             &first_hop.username,
             &first_hop.auth_method,
@@ -3123,7 +3137,8 @@ async fn connect_with_hops(
             app_handle,
             kbd_interactive_senders,
         )
-        .await?;
+        .await;
+        after_login(&mut chain, logged_in)?;
     }
 
     info!(hop = 0, host = %first_hop.host, "Jump host authenticated");
@@ -3183,7 +3198,7 @@ async fn connect_with_hops(
             )
         })?;
 
-        authenticate_handle(
+        let logged_in = authenticate_handle(
             chain.push(hop_handle),
             &hop.username,
             &hop.auth_method,
@@ -3193,7 +3208,8 @@ async fn connect_with_hops(
             app_handle,
             kbd_interactive_senders,
         )
-        .await?;
+        .await;
+        after_login(&mut chain, logged_in)?;
 
         info!(hop = i, host = %hop.host, "Jump host authenticated");
     }
@@ -3263,6 +3279,49 @@ async fn connect_with_hops(
     Ok(chain)
 }
 
+/// Why a login failed, and whether it was given up while the host waits for
+/// the answer to a keyboard-interactive request: then russh waits for it as
+/// well, and the connection is closed at once ([`PendingChain::drop_last`]).
+#[derive(Debug, PartialEq, Eq)]
+struct LoginFailed {
+    message: String,
+    unanswered: bool,
+}
+
+impl From<String> for LoginFailed {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            unanswered: false,
+        }
+    }
+}
+
+impl LoginFailed {
+    /// A login given up with a request of the host's unanswered.
+    fn unanswered(message: String) -> Self {
+        Self {
+            message,
+            unanswered: true,
+        }
+    }
+}
+
+/// The message of a login that `logged_in` says failed, after closing at
+/// once the connection it was for, the last of `chain`, where it was given up
+/// with a request unanswered.
+fn after_login<H: client::Handler + 'static>(
+    chain: &mut PendingChain<H>,
+    logged_in: Result<(), LoginFailed>,
+) -> Result<(), String> {
+    logged_in.map_err(|failed| {
+        if failed.unanswered {
+            chain.drop_last();
+        }
+        failed.message
+    })
+}
+
 /// Authenticate an SSH handle using the specified method.
 ///
 /// `server` is the host and port of the server the handle is connected to,
@@ -3277,7 +3336,7 @@ async fn authenticate_handle(
     session_id: &str,
     app_handle: &AppHandle,
     kbd_interactive_senders: &KbdInteractiveSenders,
-) -> Result<(), String> {
+) -> Result<(), LoginFailed> {
     debug!(session_id = %session_id, auth_method = %auth_method, "Authenticating SSH session");
 
     // RFC 4252 §5.2: try "none" first. Some devices (e.g. Cisco SG350, Catalyst 1300)
@@ -3357,11 +3416,11 @@ async fn authenticate_handle(
             )
             .await;
         }
-        other => return Err(format!("Unsupported auth method: {other}")),
+        other => return Err(format!("Unsupported auth method: {other}").into()),
     };
 
     if !auth_ok {
-        return Err("Authentication rejected by server".to_string());
+        return Err("Authentication rejected by server".to_string().into());
     }
 
     Ok(())
@@ -3424,14 +3483,15 @@ fn login_error(what: &str, error: &russh::Error) -> String {
 /// returns. Supports multiple prompt rounds. A round with nothing in it is
 /// answered without `ask`. `server` is the host and port that ask. While
 /// `ask` runs, russh reads nothing from the server, so one that hangs up
-/// meanwhile shows only at the answer.
+/// meanwhile shows only at the answer; a login given up then fails as
+/// `unanswered` ([`LoginFailed`]).
 async fn authenticate_keyboard_interactive<H, Asked>(
     handle: &mut client::Handle<H>,
     username: &str,
     server: (&str, u16),
     session_id: &str,
     ask: impl Fn(KbdInteractivePayload) -> Asked,
-) -> Result<(), String>
+) -> Result<(), LoginFailed>
 where
     H: client::Handler,
     Asked: std::future::Future<Output = Result<Zeroizing<Vec<String>>, String>>,
@@ -3460,7 +3520,8 @@ where
                 return Err("Server rejected keyboard-interactive authentication. \
                      The server may not support this method — assign a \
                      credential profile with password or key authentication instead."
-                    .to_string());
+                    .to_string()
+                    .into());
             }
             KeyboardInteractiveAuthResponse::InfoRequest {
                 name,
@@ -3472,15 +3533,19 @@ where
                     prompt_count = prompts.len(),
                     "Keyboard-interactive prompt round received"
                 );
-                check_kbd_interactive_prompts(prompts.len())?;
+                // From here until the answers are sent, russh waits for
+                // them, so a login given up meanwhile is `unanswered`.
+                check_kbd_interactive_prompts(prompts.len()).map_err(LoginFailed::unanswered)?;
 
                 let mut responses = if is_empty_kbd_interactive(&name, &instructions, prompts.len())
                 {
                     empty_rounds += 1;
                     if empty_rounds > MAX_EMPTY_KBD_INTERACTIVE_ROUNDS {
-                        return Err("Keyboard-interactive auth failed: \
+                        return Err(LoginFailed::unanswered(
+                            "Keyboard-interactive auth failed: \
                              the server kept sending requests with nothing in them"
-                            .to_string());
+                                .to_string(),
+                        ));
                     }
                     Zeroizing::default()
                 } else {
@@ -3499,7 +3564,8 @@ where
                             })
                             .collect(),
                     })
-                    .await?
+                    .await
+                    .map_err(LoginFailed::unanswered)?
                 };
 
                 debug!(
@@ -3521,12 +3587,12 @@ where
 /// Some devices (e.g. Cisco Small Business) reject `userauth_password` and only
 /// accept `keyboard-interactive`. When password auth fails, this function
 /// retries via keyboard-interactive and answers every prompt with the password.
-async fn authenticate_keyboard_interactive_with_password(
-    handle: &mut client::Handle<SshHandler>,
+async fn authenticate_keyboard_interactive_with_password<H: client::Handler>(
+    handle: &mut client::Handle<H>,
     username: &str,
     password: &str,
     session_id: &str,
-) -> Result<(), String> {
+) -> Result<(), LoginFailed> {
     const MAX_ROUNDS: u8 = 3;
     debug!(session_id = %session_id, "Attempting keyboard-interactive fallback with stored password");
 
@@ -3545,16 +3611,18 @@ async fn authenticate_keyboard_interactive_with_password(
             KeyboardInteractiveAuthResponse::Failure { .. } => {
                 return Err(
                     "Authentication rejected by server (password and keyboard-interactive fallback both failed)"
-                        .to_string(),
+                        .to_string()
+                        .into(),
                 );
             }
             KeyboardInteractiveAuthResponse::InfoRequest { prompts, .. } => {
-                check_kbd_interactive_prompts(prompts.len())?;
+                // Until the answers are sent, russh waits for them.
+                check_kbd_interactive_prompts(prompts.len()).map_err(LoginFailed::unanswered)?;
                 round += 1;
                 if round > MAX_ROUNDS {
-                    return Err(
+                    return Err(LoginFailed::unanswered(
                         "Keyboard-interactive fallback exceeded maximum prompt rounds".to_string(),
-                    );
+                    ));
                 }
                 let answers: Vec<String> = prompts.iter().map(|_| password.to_string()).collect();
                 debug!(
@@ -6450,6 +6518,7 @@ mod tests {
         )
         .await;
         let answers = answers.lock().unwrap().clone();
+        let result = result.map_err(|failed| failed.message);
         (result, shown.into_inner().unwrap(), answers)
     }
 
@@ -6519,14 +6588,135 @@ mod tests {
             },
         )
         .await;
+        // The answers were sent, so nothing is left unanswered.
         assert_eq!(
             result,
-            Err(
+            Err(LoginFailed::from(
                 "Keyboard-interactive auth failed: the connection was closed before the login \
                  was complete. The host may have stopped waiting for it."
                     .to_string()
-            )
+            ))
         );
+    }
+
+    /// A login at a server that asks one question, given up in `ask`, and
+    /// how long the connection then took to close once its chain was, and
+    /// whether the server saw it close within a second.
+    async fn give_up_login(
+        ask: Result<Zeroizing<Vec<String>>, String>,
+    ) -> (Result<(), String>, std::time::Duration, bool) {
+        let server = AskingServer {
+            rounds: vec![("", "", vec!["Code: "])].into(),
+            asked: false,
+            answers: Arc::default(),
+        };
+        let (addr, ended) = spawn_test_server(server).await;
+        let handle = client::connect(Arc::new(client::Config::default()), addr, TestClient)
+            .await
+            .unwrap();
+        let mut chain = PendingChain::default();
+        chain.push(handle);
+        let logged_in = authenticate_keyboard_interactive(
+            chain.last_mut(),
+            "jdoe",
+            ("device.example", 22),
+            "s1",
+            |_| std::future::ready(ask.clone()),
+        )
+        .await;
+        let result = after_login(&mut chain, logged_in);
+        let started = std::time::Instant::now();
+        chain.close().await;
+        let took = started.elapsed();
+        let seen = tokio::time::timeout(std::time::Duration::from_secs(1), ended)
+            .await
+            .is_ok();
+        (result, took, seen)
+    }
+
+    #[tokio::test]
+    async fn a_login_given_up_at_a_request_closes_the_connection_at_once() {
+        // russh drops the disconnect message while it waits for the answer,
+        // and the chain's close waited for the connection to end for
+        // nothing, for `DISCONNECT_TIMEOUT`.
+        let (result, took, seen) =
+            give_up_login(Err("Keyboard-interactive authentication cancelled".into())).await;
+        assert_eq!(
+            result,
+            Err("Keyboard-interactive authentication cancelled".to_string())
+        );
+        assert!(took < std::time::Duration::from_secs(1), "took {took:?}");
+        assert!(seen, "the server did not see the connection close");
+    }
+
+    /// How a keyboard-interactive login at a server with `rounds` fails,
+    /// answering each question with `answer`, or the password fallback with
+    /// `password` where `password` is set.
+    async fn login_failure(
+        rounds: Vec<(&'static str, &'static str, Vec<&'static str>)>,
+        answer: Option<&'static str>,
+        password: Option<&'static str>,
+    ) -> LoginFailed {
+        let server = AskingServer {
+            rounds: rounds.into(),
+            asked: false,
+            answers: Arc::default(),
+        };
+        let (addr, _ended) = spawn_test_server(server).await;
+        let mut handle = client::connect(Arc::new(client::Config::default()), addr, TestClient)
+            .await
+            .unwrap();
+        let result = match password {
+            Some(password) => {
+                authenticate_keyboard_interactive_with_password(&mut handle, "jdoe", password, "s1")
+                    .await
+            }
+            None => {
+                authenticate_keyboard_interactive(
+                    &mut handle,
+                    "jdoe",
+                    ("device.example", 22),
+                    "s1",
+                    |payload| {
+                        std::future::ready(
+                            answer
+                                .map(|a| Zeroizing::new(vec![a.to_string(); payload.prompts.len()]))
+                                .ok_or_else(|| "cancelled".to_string()),
+                        )
+                    },
+                )
+                .await
+            }
+        };
+        result.expect_err("the login went through")
+    }
+
+    #[tokio::test]
+    async fn a_login_given_up_with_a_request_waiting_is_unanswered() {
+        // Cancelled by the user.
+        assert!(
+            login_failure(vec![("", "", vec!["Code: "])], None, None)
+                .await
+                .unanswered
+        );
+        // More questions than are taken.
+        let many = vec!["Q: "; MAX_KBD_INTERACTIVE_PROMPTS + 1];
+        assert!(
+            login_failure(vec![("", "", many.clone())], Some("x"), None)
+                .await
+                .unanswered
+        );
+        assert!(
+            login_failure(vec![("", "", many)], None, Some("pw"))
+                .await
+                .unanswered
+        );
+        // Too many requests with nothing in them.
+        let empty = vec![("", "", vec![]); usize::from(MAX_EMPTY_KBD_INTERACTIVE_ROUNDS) + 1];
+        assert!(login_failure(empty, Some("x"), None).await.unanswered);
+        // The password fallback asked more rounds than it answers.
+        let rounds = vec![("", "", vec!["Password: "]); 4];
+        assert!(login_failure(rounds, None, Some("pw")).await.unanswered);
     }
 
     #[tokio::test]
