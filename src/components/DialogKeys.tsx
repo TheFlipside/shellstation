@@ -208,8 +208,14 @@ const BEHIND_EVENTS = [
   "compositionend",
 ] as const;
 
+/**
+ * The one event of the window behind a dialog that is let through: the end
+ * of a terminal's composition that a dialog sends itself (`endComposition`).
+ */
+let passing: Event | null = null;
+
 function handleBehind(event: Event): void {
-  if (!behindDialog(event)) return;
+  if (event === passing || !behindDialog(event)) return;
   event.preventDefault();
   // Also from a listener that was put on the document after this one.
   event.stopImmediatePropagation();
@@ -417,7 +423,35 @@ function focusBox(box: HTMLElement, from: Element | null, overTerminal = false):
   // What an input method was composing there is kept from the terminal's
   // remote host while the dialog is open; it must not wait in the
   // terminal's input field to be sent once it is closed.
-  if (fromTerminal && from.classList.contains("xterm-helper-textarea")) from.value = "";
+  if (fromTerminal && from.classList.contains("xterm-helper-textarea")) {
+    from.value = "";
+    endComposition(from);
+  }
+}
+
+/**
+ * End the composition of an input method in a terminal that a dialog has
+ * taken the focus from. The webview ends it as the focus leaves, with a
+ * `compositionend` at the terminal, which is behind the dialog by then and
+ * kept from it. The terminal then went on composing: it kept showing what
+ * was composed, and took the next key for the end, sending whatever its
+ * input field held by then, read at the places the composition had had in
+ * it. So it is told here, with its input field empty: it ends the
+ * composition, hides it, and has nothing to send. That is how xterm.js 6
+ * ends one (`CompositionHelper.compositionend`): it reads the field a task
+ * later and sends what it finds there, which is nothing. An update of
+ * xterm.js is to be held to it again.
+ */
+function endComposition(textarea: HTMLTextAreaElement): void {
+  if (!textarea.parentElement?.querySelector(".composition-view.active")) return;
+  const end = new CompositionEvent("compositionend", { data: "" });
+  const before = passing;
+  passing = end;
+  try {
+    textarea.dispatchEvent(end);
+  } finally {
+    passing = before;
+  }
 }
 
 /**

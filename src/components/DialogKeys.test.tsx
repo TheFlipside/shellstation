@@ -665,6 +665,30 @@ describe("the window behind a dialog", () => {
   });
 });
 
+/** A terminal as xterm.js lays out its input, and a dialog over it. */
+function Composing({
+  open,
+  composing = true,
+}: {
+  open: boolean;
+  composing?: boolean;
+}): React.JSX.Element {
+  return (
+    <>
+      <div className="xterm-helpers">
+        <textarea data-testid="terminal" className="xterm-helper-textarea" />
+        <div className={composing ? "composition-view active" : "composition-view"} />
+      </div>
+      {open && (
+        <div className="dialog-overlay">
+          <DialogKeys onEscape={vi.fn()} />
+          <div className="dialog" />
+        </div>
+      )}
+    </>
+  );
+}
+
 /** A terminal, and a dialog over it whose field may take the focus itself. */
 function Prompt({
   open,
@@ -772,6 +796,33 @@ describe("the focus of a dialog", () => {
 
     rerender(<Prompt open={true} />);
     expect(terminal.value).toBe("");
+  });
+
+  it("ends the terminal's composition with its field empty, and lets no other end through", () => {
+    // xterm.js keeps its composition view beside its input field.
+    const { rerender } = render(<Composing open={false} />);
+    const terminal = screen.getByTestId<HTMLTextAreaElement>("terminal");
+    const ends: string[] = [];
+    terminal.addEventListener("compositionend", () => ends.push(terminal.value));
+    terminal.focus();
+    terminal.value = "かな";
+
+    rerender(<Composing open={true} />);
+    expect(ends).toEqual([""]);
+    // The end that the webview sends as the focus leaves stays behind.
+    fireEvent(terminal, new CompositionEvent("compositionend", { data: "かな" }));
+    expect(ends).toEqual([""]);
+  });
+
+  it("tells a terminal that composes nothing of no end", () => {
+    const { rerender } = render(<Composing open={false} composing={false} />);
+    const terminal = screen.getByTestId<HTMLTextAreaElement>("terminal");
+    const ends = vi.fn();
+    terminal.addEventListener("compositionend", ends);
+    terminal.focus();
+
+    rerender(<Composing open={true} composing={false} />);
+    expect(ends).not.toHaveBeenCalled();
   });
 
   it("stays in a field that the dialog puts it into itself", async () => {
